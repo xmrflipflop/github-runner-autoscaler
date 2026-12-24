@@ -27,6 +27,7 @@ import (
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/system"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
@@ -225,18 +226,58 @@ func (p *Provisioner) verifyDaemon(ctx context.Context) error {
 	return nil
 }
 
-// verifyStrictLimits creates a disposable probe container with the configured
-// runner limits and verifies the limits are actually applied. It fails closed
-// when the daemon rejects the limits or does not enforce them. The probe uses
-// the configured runner image with an overridden entrypoint (a plain sleep)
-// because the image's real entrypoint requires a JIT configuration.
+// strictProbeName is the fixed name of the disposable strict-limit probe
+// container. A fixed name means a probe leaked by a crashed controller makes
+// the next probe fail loudly (name conflict) instead of accumulating.
+const strictProbeName = "autoscaler-strict-probe"
+
+// strictProbeScript prints the cgroup limits the probe container actually
+// runs under, for both cgroup v2 (unified) and v1 hierarchies. Files that do
+// not exist print nothing, which the parser reports as unenforced.
+const strictProbeScript = `
+if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+  echo "cgroup=v2"
+  [ -r /sys/fs/cgroup/memory.max ] && echo "memory=$(cat /sys/fs/cgroup/memory.max)"
+  [ -r /sys/fs/cgroup/cpu.max ] && echo "cpu=$(cat /sys/fs/cgroup/cpu.max)"
+  [ -r /sys/fs/cgroup/pids.max ] && echo "pids=$(cat /sys/fs/cgroup/pids.max)"
+else
+  echo "cgroup=v1"
+  [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ] && echo "memory=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes)"
+  if [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then
+    echo "cpu=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us) $(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)"
+  fi
+  [ -r /sys/fs/cgroup/pids/pids.max ] && echo "pids=$(cat /sys/fs/cgroup/pids/pids.max)"
+fi
+exit 0
+`
+
+// verifyStrictLimits proves the daemon actually enforces the configured
+// per-runner limits. Comparing the HostConfig echoed back by the daemon is
+// not sufficient: a nested rootless daemon without cgroup delegation accepts
+// and records the limits but cannot apply them. The probe therefore runs a
+// disposable container from the runner image with the exact runner
+// HostConfig and reads the cgroup values the kernel applies to it from inside
+// the container. Any limit that is missing or differs fails closed, naming
+// the unenforced resource.
+//
+// The probe image is ensured first so a missing image is reported as such
+// rather than as an opaque create failure. The probe is labelled
+// managed=false so reconciliation never adopts it, and it is always removed.
 func (p *Provisioner) verifyStrictLimits(ctx context.Context) error {
+	if err := p.EnsureImage(ctx); err != nil {
+		return fmt.Errorf("strict resource limit probe: runner image unavailable: %w", err)
+	}
+
 	hc := p.RunnerHostConfig()
+	// A private cgroup namespace makes the container's own cgroup the root
+	// of /sys/fs/cgroup, so the probe reads its effective limits directly.
+	hc.CgroupnsMode = container.CgroupnsModePrivate
 
 	resp, err := p.client.ContainerCreate(ctx,
 		&container.Config{
 			Image:      p.cfg.RunnerImage,
-			Entrypoint: []string{"/bin/sleep", "30"},
+			User:       runnerUser,
+			Entrypoint: []string{"/bin/sh", "-c", strictProbeScript},
 			Labels: map[string]string{
 				// The probe is deliberately not a managed runner: it must
 				// never be adopted or removed by the reconciliation logic.
@@ -244,46 +285,132 @@ func (p *Provisioner) verifyStrictLimits(ctx context.Context) error {
 				LabelInstance: p.instance,
 			},
 		},
-		hc, nil, nil, "autoscaler-strict-probe",
+		hc, nil, nil, strictProbeName,
 	)
 	if err != nil {
 		return fmt.Errorf("strict resource limit probe: cannot create probe container: %w", p.registry.RedactError(err))
 	}
 	defer func() {
-		cleanup := context.WithoutCancel(ctx)
-		stopTimeout := 2
-		_ = p.client.ContainerStop(cleanup, resp.ID, container.StopOptions{Timeout: &stopTimeout})
-		_ = p.client.ContainerRemove(cleanup, resp.ID, container.RemoveOptions{Force: true})
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := p.client.ContainerRemove(cleanup, resp.ID, container.RemoveOptions{Force: true}); err != nil && !errdefs.IsNotFound(err) {
+			p.logger.Warn("failed to remove strict limit probe container",
+				slog.String("container", shortID(resp.ID)),
+				slog.String("error", p.registry.RedactError(err).Error()))
+		}
 	}()
 
 	if err := p.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
 		return fmt.Errorf("strict resource limit probe: cannot start probe container: %w", p.registry.RedactError(err))
 	}
 
-	insp, err := p.client.ContainerInspect(ctx, resp.ID)
+	waitCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	statusCh, errCh := p.client.ContainerWait(waitCtx, resp.ID, container.WaitConditionNotRunning)
+	select {
+	case err := <-errCh:
+		return fmt.Errorf("strict resource limit probe: waiting for probe container: %w", p.registry.RedactError(err))
+	case st := <-statusCh:
+		if st.Error != nil {
+			return fmt.Errorf("strict resource limit probe: probe container wait error: %s", st.Error.Message)
+		}
+		if st.StatusCode != 0 {
+			return fmt.Errorf("strict resource limit probe: probe container exited with status %d", st.StatusCode)
+		}
+	}
+
+	logs, err := p.client.ContainerLogs(ctx, resp.ID, container.LogsOptions{ShowStdout: true, ShowStderr: true})
 	if err != nil {
-		return fmt.Errorf("strict resource limit probe: cannot inspect probe container: %w", p.registry.RedactError(err))
+		return fmt.Errorf("strict resource limit probe: cannot read probe output: %w", p.registry.RedactError(err))
+	}
+	defer func() { _ = logs.Close() }()
+	var stdout, stderr strings.Builder
+	if _, err := stdcopy.StdCopy(&stdout, &stderr, io.LimitReader(logs, 64*1024)); err != nil {
+		return fmt.Errorf("strict resource limit probe: cannot decode probe output: %w", err)
+	}
+
+	if err := checkEffectiveLimits(hc.Resources, stdout.String()); err != nil {
+		return fmt.Errorf("strict resource limit probe failed: %w; the daemon cannot independently enforce the configured runner limits (see docs/configuration.md)", err)
+	}
+
+	p.logger.Info("strict resource limits verified inside a probe container",
+		slog.Int64("memory_bytes", hc.Memory),
+		slog.Int64("nano_cpus", hc.NanoCPUs),
+		slog.Int64("pids_limit", derefInt64(hc.PidsLimit)),
+	)
+	return nil
+}
+
+// checkEffectiveLimits compares the requested resources with the cgroup
+// values reported by the probe (see strictProbeScript). Every requested
+// limit must be present and equal; "max" or a missing value means the limit
+// is not enforced.
+func checkEffectiveLimits(want container.Resources, probeOutput string) error {
+	got := map[string]string{}
+	for _, line := range strings.Split(probeOutput, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok {
+			got[k] = strings.TrimSpace(v)
+		}
+	}
+	if got["cgroup"] == "" {
+		return fmt.Errorf("probe produced no cgroup information")
 	}
 
 	var problems []string
-	if hc.Memory > 0 && insp.HostConfig.Memory != hc.Memory {
-		problems = append(problems, fmt.Sprintf("memory limit not applied (requested %d bytes, effective %d)", hc.Memory, insp.HostConfig.Memory))
+	if want.Memory > 0 {
+		if v, ok := got["memory"]; !ok || v == "" || v == "max" {
+			problems = append(problems, fmt.Sprintf("memory limit not enforced (requested %d bytes, effective %q)", want.Memory, v))
+		} else if n, err := strconv.ParseInt(v, 10, 64); err != nil || n != want.Memory {
+			problems = append(problems, fmt.Sprintf("memory limit mismatch (requested %d bytes, effective %q)", want.Memory, v))
+		}
 	}
-	if hc.NanoCPUs > 0 && insp.HostConfig.NanoCPUs != hc.NanoCPUs {
-		problems = append(problems, fmt.Sprintf("CPU quota not applied (requested %d, effective %d)", hc.NanoCPUs, insp.HostConfig.NanoCPUs))
+	if want.NanoCPUs > 0 {
+		v, ok := got["cpu"]
+		quota, period, perr := parseCPUMax(v)
+		switch {
+		case !ok || v == "" || perr != nil:
+			problems = append(problems, fmt.Sprintf("CPU limit not enforced (requested %d nano-CPUs, effective %q)", want.NanoCPUs, v))
+		case quota*1_000_000_000/period != want.NanoCPUs:
+			problems = append(problems, fmt.Sprintf("CPU limit mismatch (requested %d nano-CPUs, effective quota %d per %dus period)", want.NanoCPUs, quota, period))
+		}
 	}
-	if hc.PidsLimit != nil && (insp.HostConfig.PidsLimit == nil || *insp.HostConfig.PidsLimit != *hc.PidsLimit) {
-		problems = append(problems, "pids limit not applied")
+	if want.PidsLimit != nil && *want.PidsLimit > 0 {
+		if v, ok := got["pids"]; !ok || v == "" || v == "max" {
+			problems = append(problems, fmt.Sprintf("PIDs limit not enforced (requested %d, effective %q)", *want.PidsLimit, v))
+		} else if n, err := strconv.ParseInt(v, 10, 64); err != nil || n != *want.PidsLimit {
+			problems = append(problems, fmt.Sprintf("PIDs limit mismatch (requested %d, effective %q)", *want.PidsLimit, v))
+		}
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("strict resource limit probe failed: %s; the daemon cannot independently enforce the configured runner limits (see docs/configuration.md)", strings.Join(problems, "; "))
+		return errors.New(strings.Join(problems, "; "))
 	}
-
-	p.logger.Info("strict resource limits verified with probe container",
-		slog.Int64("memory_bytes", hc.Memory),
-		slog.Int64("nano_cpus", hc.NanoCPUs),
-	)
 	return nil
+}
+
+// parseCPUMax parses a "<quota> <period>" pair (cgroup v2 cpu.max, or the
+// v1 cfs quota/period pair). An unlimited quota ("max" or -1) is an error.
+func parseCPUMax(v string) (quota, period int64, err error) {
+	fields := strings.Fields(v)
+	if len(fields) != 2 {
+		return 0, 0, fmt.Errorf("malformed cpu limit %q", v)
+	}
+	quota, err = strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || quota <= 0 {
+		return 0, 0, fmt.Errorf("cpu quota unlimited or invalid: %q", fields[0])
+	}
+	period, err = strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || period <= 0 {
+		return 0, 0, fmt.Errorf("invalid cpu period %q", fields[1])
+	}
+	return quota, period, nil
+}
+
+func derefInt64(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 // infoIsRootless reports whether the daemon identifies itself as rootless.

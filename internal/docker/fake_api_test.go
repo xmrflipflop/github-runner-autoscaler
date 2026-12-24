@@ -18,6 +18,7 @@ import (
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
 )
 
 // fakeAPI is an in-memory dockerAPI recording the calls made against it.
@@ -99,6 +100,118 @@ func (f *fakeAPI) ContainerList(context.Context, container.ListOptions) ([]conta
 
 func (f *fakeAPI) Close() error { return nil }
 
+func strictConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg := testConfig(t)
+	cfg.RunnerResourceLimitMode = config.LimitModeStrict
+	cfg.RunnerMemoryMiB = 512
+	cfg.RunnerNanoCPUs = 500_000_000
+	cfg.RunnerPIDsLimit = 128
+	return cfg
+}
+
+// enforcedV2 is the probe output of a daemon that applies the strictConfig
+// limits: 512 MiB, 0.5 CPU (50000us per 100000us period), 128 PIDs.
+const enforcedV2 = "cgroup=v2\nmemory=536870912\ncpu=50000 100000\npids=128\n"
+
+func TestStrictProbeAcceptsEnforcedLimits(t *testing.T) {
+	api := &fakeAPI{imagePresent: true, probeStdout: enforcedV2}
+	p := newTestProvisioner(strictConfig(t))
+	p.client = api
+	if err := p.verifyStrictLimits(context.Background()); err != nil {
+		t.Fatalf("enforced limits rejected: %v", err)
+	}
+	// The probe runs the runner image with the exact runner HostConfig, as
+	// the unprivileged runner user, and is never a managed runner.
+	if api.createdCfg.User != runnerUser || api.createdCfg.Labels[LabelManaged] != "false" {
+		t.Fatalf("probe identity wrong: user=%q labels=%v", api.createdCfg.User, api.createdCfg.Labels)
+	}
+	if api.createdHC.Memory != 512*1024*1024 || len(api.createdHC.CapDrop) != 1 || api.createdHC.CapDrop[0] != "ALL" {
+		t.Fatalf("probe must use the hardened runner HostConfig, got %+v", api.createdHC)
+	}
+	if got := strings.Join(api.calls, ","); got != "image-inspect,create,start,wait,logs,remove" {
+		t.Fatalf("probe call sequence = %s", got)
+	}
+}
+
+// TestStrictProbeDetectsUnenforcedLimits is the regression test for strict
+// mode trusting the HostConfig echoed by the daemon: a daemon that records
+// the limits but does not apply them (no cgroup delegation) must be
+// rejected, naming the specific resource.
+func TestStrictProbeDetectsUnenforcedLimits(t *testing.T) {
+	cases := map[string]struct {
+		out  string
+		want string
+	}{
+		"memory unlimited":       {"cgroup=v2\nmemory=max\ncpu=50000 100000\npids=128\n", "memory limit not enforced"},
+		"memory mismatch":        {"cgroup=v2\nmemory=1073741824\ncpu=50000 100000\npids=128\n", "memory limit mismatch"},
+		"cpu unlimited":          {"cgroup=v2\nmemory=536870912\ncpu=max 100000\npids=128\n", "CPU limit not enforced"},
+		"cpu mismatch":           {"cgroup=v2\nmemory=536870912\ncpu=100000 100000\npids=128\n", "CPU limit mismatch"},
+		"pids unlimited":         {"cgroup=v2\nmemory=536870912\ncpu=50000 100000\npids=max\n", "PIDs limit not enforced"},
+		"pids controller absent": {"cgroup=v2\nmemory=536870912\ncpu=50000 100000\n", "PIDs limit not enforced"},
+		"no cgroup information":  {"", "no cgroup information"},
+		"v1 cpu unlimited":       {"cgroup=v1\nmemory=536870912\ncpu=-1 100000\npids=128\n", "CPU limit not enforced"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			api := &fakeAPI{imagePresent: true, probeStdout: tc.out}
+			p := newTestProvisioner(strictConfig(t))
+			p.client = api
+			err := p.verifyStrictLimits(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want it to contain %q", err, tc.want)
+			}
+			if len(api.removed) != 1 {
+				t.Fatal("probe container must be removed after a failed verification")
+			}
+		})
+	}
+}
+
+func TestStrictProbeAcceptsCgroupV1(t *testing.T) {
+	api := &fakeAPI{imagePresent: true, probeStdout: "cgroup=v1\nmemory=536870912\ncpu=50000 100000\npids=128\n"}
+	p := newTestProvisioner(strictConfig(t))
+	p.client = api
+	if err := p.verifyStrictLimits(context.Background()); err != nil {
+		t.Fatalf("enforced v1 limits rejected: %v", err)
+	}
+}
+
+func TestStrictProbePullsMissingImage(t *testing.T) {
+	api := &fakeAPI{imagePresent: false, probeStdout: enforcedV2}
+	p := newTestProvisioner(strictConfig(t))
+	p.client = api
+	if err := p.verifyStrictLimits(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !api.pulled || api.calls[0] != "image-inspect" || api.calls[1] != "image-pull" {
+		t.Fatalf("probe image must be ensured before the probe is created, calls = %v", api.calls)
+	}
+}
+
+func TestStrictProbeReportsNonZeroExit(t *testing.T) {
+	api := &fakeAPI{imagePresent: true, exitCode: 126}
+	p := newTestProvisioner(strictConfig(t))
+	p.client = api
+	err := p.verifyStrictLimits(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "exited with status 126") {
+		t.Fatalf("error = %v, want the probe exit status", err)
+	}
+}
+
+func TestStrictProbeReportsStartFailure(t *testing.T) {
+	api := &fakeAPI{imagePresent: true, startErr: errors.New("cgroup controller unavailable")}
+	p := newTestProvisioner(strictConfig(t))
+	p.client = api
+	err := p.verifyStrictLimits(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "cannot start probe container") || !strings.Contains(err.Error(), "cgroup controller unavailable") {
+		t.Fatalf("error = %v, want the start failure cause", err)
+	}
+	if len(api.removed) != 1 {
+		t.Fatal("probe container must be removed after a start failure")
+	}
+}
+
 // TestCreateRunnerStartFailureReturnsContainerID is the regression test for
 // ambiguous provisioning failures: a created-but-unstarted container must be
 // reported by ID so the controller tracks and removes it with confirmation.
@@ -117,5 +230,18 @@ func TestCreateRunnerStartFailureReturnsContainerID(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "jit-secret") {
 		t.Fatal("JIT config leaked into the error")
+	}
+}
+
+func TestAggregateModeRequiresNoProbe(t *testing.T) {
+	p := newTestProvisioner(testConfig(t))
+	hc := p.RunnerHostConfig()
+	if hc.Memory != 0 || hc.NanoCPUs != 0 || hc.PidsLimit != nil {
+		t.Fatalf("aggregate mode must not request per-runner limits, got %+v", hc.Resources)
+	}
+	// With no per-runner limits requested there is nothing to enforce: an
+	// unlimited probe result is acceptable.
+	if err := checkEffectiveLimits(hc.Resources, "cgroup=v2\nmemory=max\ncpu=max 100000\npids=max\n"); err != nil {
+		t.Fatalf("aggregate mode must not require per-runner enforcement: %v", err)
 	}
 }
