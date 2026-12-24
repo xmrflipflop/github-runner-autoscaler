@@ -1,0 +1,30 @@
+name: Debug rootless bind mount plugins
+on: workflow_dispatch
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends uidmap rootlesskit slirp4netns dbus-user-session >/dev/null 2>&1
+          BASE="$HOME/rdocker"; rm -rf "$BASE"; mkdir -p "$BASE/run" "$BASE/data" "$BASE/state" "$BASE/plugins"
+          export XDG_RUNTIME_DIR="$BASE/run"
+          SOCK="$BASE/run/docker.sock"
+          # Bind-mount a writable plugins dir over the hardcoded /run/docker/plugins
+          # using rootlesskit's --copy-up for /run and a bind for plugins.
+          sudo mkdir -p /run/docker
+          sudo chmod 0777 /run/docker
+          rootlesskit \
+            --state-dir="$BASE/state" \
+            --copy-up=/run \
+            dockerd --host="unix://$SOCK" --data-root="$BASE/data" --exec-root="$BASE/run/exec" --pidfile="$BASE/run/docker.pid" >"$BASE/dockerd.log" 2>&1 &
+          sleep 20
+          echo "== ping =="
+          curl -s --unix-socket "$SOCK" http://localhost/_ping 2>&1 | head -2 || echo "ping failed"
+          echo "== security =="
+          docker -H "unix://$SOCK" info --format '{{.SecurityOptions}}' 2>&1 | head -3
+          echo "== errors =="
+          grep -iE "error|fail|permission|denied" "$BASE/dockerd.log" | grep -iv "fsverity\|btrfs\|zfs\|erofs\|devmapper\|blockfile\|skip\|migration\|deprecat\|mkfs\|apparmor" | head -8
+          echo "== tail =="
+          tail -4 "$BASE/dockerd.log"
