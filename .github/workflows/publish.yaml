@@ -199,9 +199,9 @@ jobs:
           bash test/workflow/promote_test.sh
 
   # ---------------------------------------------------------------------------
-  # Gate: Docker integration tests in required (fail-closed) mode. The
-  # reusable workflow checks out github.sha, which prepare guarantees equals
-  # the commit being published.
+  # Gate: Docker integration tests in required (fail-closed) mode against
+  # the rootless DinD Compose stack, on the exact commit being published
+  # (prepare guarantees it equals github.sha).
   # ---------------------------------------------------------------------------
   integration:
     name: Integration tests
@@ -211,6 +211,7 @@ jobs:
     uses: ./.github/workflows/integration.yaml
     with:
       required: true
+      ref: ${{ needs.prepare.outputs.commit_sha }}
 
   # ---------------------------------------------------------------------------
   # Build ONCE and push ONCE to a unique candidate tag. The resulting index
