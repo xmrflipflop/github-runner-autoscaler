@@ -1,0 +1,25 @@
+# Example workflow: verify the self-hosted runner is operational.
+# Copy into your repository under .github/workflows/ and adjust the label
+# if you use a custom SCALESET_LABELS value.
+
+name: Self-hosted runner smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: docker-ci
+    timeout-minutes: 10
+
+    steps:
+      - name: Verify runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          id
+          uname -m
+          echo "Runner is operational"

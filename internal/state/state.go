@@ -1,0 +1,154 @@
+// Package state persists the minimal non-secret state required for safe
+// reconciliation across controller restarts. Only runner names, container
+// IDs and lifecycle phases are stored; secrets (JIT configs, keys, tokens)
+// are never written to disk.
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+// Phase is the lifecycle phase of a tracked runner.
+type Phase string
+
+const (
+	PhaseProvisioning Phase = "provisioning"
+	PhaseIdle         Phase = "idle"
+	PhaseRunning      Phase = "running"
+	PhaseCleaning     Phase = "cleaning"
+)
+
+// String returns the phase as a string.
+func (p Phase) String() string { return string(p) }
+
+// RunnerRecord describes one tracked runner container.
+type RunnerRecord struct {
+	Name        string `json:"name"`
+	ContainerID string `json:"container_id"`
+	JobID       string `json:"job_id,omitempty"`
+	Phase       Phase  `json:"phase"`
+	StartedAt   string `json:"started_at,omitempty"` // RFC3339, informational only
+}
+
+// Snapshot is the complete persisted state.
+type Snapshot struct {
+	InstanceID string         `json:"instance_id"`
+	Runners    []RunnerRecord `json:"runners"`
+}
+
+// Store persists snapshots atomically to a directory. A zero Store (or one
+// with an empty directory) keeps state in memory only, which is a valid
+// ephemeral deployment mode: reconciliation then relies solely on Docker
+// ownership labels and GitHub runner state.
+type Store struct {
+	mu    sync.Mutex
+	dir   string
+	snap  Snapshot
+	dirty bool
+}
+
+// Open loads state from dir (if present) and returns a store. If dir is
+// empty, the store is ephemeral (in-memory only).
+func Open(dir, instanceID string) (*Store, error) {
+	s := &Store{dir: dir, snap: Snapshot{InstanceID: instanceID}}
+	if dir == "" {
+		return s, nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("failed to create state directory: %w", err)
+	}
+	// #nosec G304 -- dir is operator-provided configuration (STATE_DIR);
+	// the filename is fixed.
+	data, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s, nil
+		}
+		return nil, fmt.Errorf("failed to read state file: %w", err)
+	}
+	var loaded Snapshot
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		// Corrupt state must not brick the controller: start fresh but keep
+		// the instance ID, and let Docker-label reconciliation recover.
+		return s, nil //nolint:nilerr // intentional: corrupt state degrades to fresh state
+	}
+	if loaded.InstanceID != "" && loaded.InstanceID != instanceID {
+		// State belongs to a different instance; ignore it rather than
+		// corrupting another controller's state.
+		return s, nil
+	}
+	s.snap = loaded
+	return s, nil
+}
+
+// InstanceID returns the stable instance identifier.
+func (s *Store) InstanceID() string { return s.snap.InstanceID }
+
+// Runners returns a copy of the tracked runners.
+func (s *Store) Runners() []RunnerRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]RunnerRecord, len(s.snap.Runners))
+	copy(out, s.snap.Runners)
+	return out
+}
+
+// Upsert adds or updates a runner record.
+func (s *Store) Upsert(rec RunnerRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, r := range s.snap.Runners {
+		if r.Name == rec.Name {
+			s.snap.Runners[i] = rec
+			s.dirty = true
+			return
+		}
+	}
+	s.snap.Runners = append(s.snap.Runners, rec)
+	s.dirty = true
+}
+
+// Delete removes a runner record by name.
+func (s *Store) Delete(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.snap.Runners[:0]
+	for _, r := range s.snap.Runners {
+		if r.Name != name {
+			kept = append(kept, r)
+		}
+	}
+	if len(kept) != len(s.snap.Runners) {
+		s.dirty = true
+	}
+	s.snap.Runners = kept
+}
+
+// Flush writes the state atomically if it changed. Writes use a temporary
+// file plus rename so a crash never leaves a partially written state file.
+func (s *Store) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dir == "" || !s.dirty {
+		return nil
+	}
+	data, err := json.MarshalIndent(s.snap, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(s.dir, "state.json.tmp")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(s.dir, "state.json")); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	s.dirty = false
+	return nil
+}

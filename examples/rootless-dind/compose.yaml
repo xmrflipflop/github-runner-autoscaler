@@ -1,0 +1,150 @@
+# github-runner-autoscaler — rootless DinD deployment.
+#
+# Uses only published images. No build directives, no local compilation.
+#
+# Prerequisites:
+#   - Docker Engine with Compose v2 on the host.
+#   - A GitHub App installed on the target repository/organisation.
+#   - The App private key saved at ./secrets/github-app.pem (mode 0600).
+#
+# Usage:
+#   cp .env.example .env   # then edit .env
+#   docker compose config --quiet
+#   docker compose pull
+#   docker compose up -d
+#   docker compose ps
+#   docker compose logs -f controller
+
+name: github-runner-autoscaler
+
+services:
+  # Dedicated rootless Docker daemon for CI runners. The outer container is
+  # privileged because rootless DinD requires user namespace creation; this
+  # is an unavoidable exception for this deployment method (see
+  # docs/threat-model.md). The daemon itself runs as the unprivileged
+  # "rootless" user (uid 1000) inside the container.
+  docker:
+    image: ${DIND_IMAGE:?Set DIND_IMAGE in .env}
+    restart: unless-stopped
+    privileged: true
+
+    # Run the upstream rootless entrypoint explicitly with a single Unix
+    # socket host. Passing dockerd arguments suppresses the entrypoint's
+    # default TCP listeners (2375/2376); no ports are published.
+    entrypoint: ["dockerd"]
+    command:
+      - "--host=unix:///run/ci-docker/docker.sock"
+
+    environment:
+      # Socket location expected by the controller and the rootless entrypoint.
+      XDG_RUNTIME_DIR: /run/user/1000
+      HOME: /home/rootless
+      # Do not auto-generate TLS material; Unix socket mode only.
+      DOCKER_TLS_CERTDIR: ""
+
+    volumes:
+      # Persistent image/storage layer for the nested daemon.
+      - docker-data:/home/rootless/.local/share/docker
+      # Private socket directory shared with the controller only. Not a host
+      # bind mount and not reachable from runner containers.
+      - docker-socket:/run/ci-docker
+
+    # Aggregate resource budget for all nested runners (see
+    # RUNNER_RESOURCE_LIMIT_MODE=aggregate in docs/configuration.md).
+    mem_limit: ${DIND_MEMORY:-8g}
+    cpus: ${DIND_CPUS:-4}
+    pids_limit: ${DIND_PIDS:-2048}
+
+    healthcheck:
+      # The dind image includes the docker CLI; probe the private socket.
+      test: ["CMD", "docker", "-H", "unix:///run/ci-docker/docker.sock", "info"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  controller:
+    image: ${CONTROLLER_IMAGE:?Set CONTROLLER_IMAGE in .env}
+    restart: unless-stopped
+
+    # Hardening: non-root, unprivileged, read-only filesystem, no
+    # capabilities, no privilege escalation.
+    user: "1000:1000"
+    privileged: false
+    read_only: true
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # No host network/pid/ipc namespaces, no published ports.
+    volumes:
+      - docker-socket:/run/ci-docker:ro
+      # GitHub App private key: read-only file mount. File-backed secrets are
+      # bound read-only inside the container; ownership requirements are
+      # documented in docs/authentication.md.
+      - ./secrets/github-app.pem:/run/secrets/github-app.pem:ro
+      # Minimal reconciliation state (optional; remove for ephemeral mode).
+      - controller-state:/var/lib/github-runner-autoscaler
+
+    environment:
+      # Explicit forwarding only; Compose does not pass .env through
+      # automatically.
+      GITHUB_URL: ${GITHUB_URL:?Set GITHUB_URL in .env}
+      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:?Set GITHUB_APP_CLIENT_ID in .env}
+      GITHUB_APP_INSTALLATION_ID: ${GITHUB_APP_INSTALLATION_ID:?Set GITHUB_APP_INSTALLATION_ID in .env}
+      GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github-app.pem
+
+      SCALESET_NAME: ${SCALESET_NAME:-docker-ci}
+      SCALESET_LABELS: ${SCALESET_LABELS:-docker-ci}
+      RUNNER_GROUP: ${RUNNER_GROUP:-Default}
+      CONTROLLER_INSTANCE_ID: ${CONTROLLER_INSTANCE_ID:-docker-ci-01}
+
+      MIN_IDLE_RUNNERS: ${MIN_IDLE_RUNNERS:-0}
+      MAX_RUNNERS: ${MAX_RUNNERS:-2}
+      MAX_CONCURRENT_PROVISIONING: ${MAX_CONCURRENT_PROVISIONING:-2}
+
+      RUNNER_IMAGE: ${RUNNER_IMAGE:?Set RUNNER_IMAGE in .env}
+
+      DOCKER_HOST: unix:///run/ci-docker/docker.sock
+      REQUIRE_ROOTLESS_DOCKER: ${REQUIRE_ROOTLESS_DOCKER:-true}
+      REQUIRE_RUNNER_IMAGE_DIGEST: ${REQUIRE_RUNNER_IMAGE_DIGEST:-true}
+      ALLOW_PAT_AUTH: "false"
+
+      RUNNER_REGISTRATION_TIMEOUT: ${RUNNER_REGISTRATION_TIMEOUT:-5m}
+      RUNNER_IDLE_TIMEOUT: ${RUNNER_IDLE_TIMEOUT:-10m}
+      RUNNER_MAX_LIFETIME: ${RUNNER_MAX_LIFETIME:-6h}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-45s}
+
+      RUNNER_RESOURCE_LIMIT_MODE: ${RUNNER_RESOURCE_LIMIT_MODE:-aggregate}
+      RUNNER_MEMORY_MIB: ${RUNNER_MEMORY_MIB:-0}
+      RUNNER_NANO_CPUS: ${RUNNER_NANO_CPUS:-0}
+      RUNNER_PIDS_LIMIT: ${RUNNER_PIDS_LIMIT:-0}
+
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      HEALTH_ADDR: ${HEALTH_ADDR:-127.0.0.1:8080}
+      STATE_DIR: /var/lib/github-runner-autoscaler
+
+    mem_limit: ${CONTROLLER_MEMORY:-512m}
+    cpus: ${CONTROLLER_CPUS:-1}
+    pids_limit: ${CONTROLLER_PIDS:-128}
+
+    stop_grace_period: 60s
+
+    # Application-native health checks: the distroless runtime has no shell
+    # or curl, so health status is read through a dependent sidecar-free
+    # mechanism: the controller exposes /healthz and /readyz on
+    # HEALTH_ADDR. Because the port is not published, Compose health checks
+    # use a temporary debug container pattern documented in
+    # docs/operations.md instead. Set HEALTH_ADDR to an address reachable
+    # from the host if you prefer a direct compose healthcheck.
+    depends_on:
+      docker:
+        condition: service_healthy
+
+volumes:
+  docker-data:
+  docker-socket:
+  controller-state:

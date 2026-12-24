@@ -1,0 +1,44 @@
+# Example workflow: verify cancellation handling.
+#
+# 1. Dispatch this workflow.
+# 2. While the long job is running, cancel the run from the GitHub UI
+#    (Actions tab -> the running workflow -> "Cancel run"), or with:
+#      gh run cancel <run-id> --repo <org>/<repo>
+# 3. Verify externally:
+#    - the runner container for the cancelled job is removed within the
+#      documented cleanup window (RUNNER_IDLE_TIMEOUT / registration
+#      timeout);
+#    - capacity is released:
+#        docker ps --filter label=io.github-runner-autoscaler.managed=true
+#    - a subsequent smoke test executes normally.
+
+name: Runner cancellation test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  long-running:
+    runs-on: docker-ci
+    timeout-minutes: 30
+    steps:
+      - name: Sleep long enough to cancel manually
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Sleeping 20 minutes; cancel this run to test cancellation."
+          sleep 1200
+          echo "slept"
+
+  after-cancel:
+    # Runs only if the long job completes (i.e. was NOT cancelled). Use this
+    # to confirm the scale set still functions after a cancellation cycle by
+    # dispatching the smoke test separately.
+    needs: long-running
+    runs-on: docker-ci
+    timeout-minutes: 5
+    steps:
+      - run: echo "long job completed without cancellation"

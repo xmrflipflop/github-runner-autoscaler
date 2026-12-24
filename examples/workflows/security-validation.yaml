@@ -1,0 +1,82 @@
+# Example workflow: validate runner security invariants from inside the
+# runner. Complements (does not replace) external Docker inspection
+# documented in docs/security-validation.md.
+#
+# Passing this workflow alone is NOT evidence that the host cannot be
+# compromised; it verifies the container-level guarantees only.
+
+name: Runner security validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-validation:
+    runs-on: docker-ci
+    timeout-minutes: 10
+
+    steps:
+      - name: Validate runner security posture
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Must not run as root.
+          test "$(id -u)" -ne 0
+
+          # Docker sockets must not be exposed.
+          test ! -S /var/run/docker.sock
+          test ! -S /run/docker.sock
+          test ! -S /run/ci-docker/docker.sock
+
+          # GitHub App credentials must not be mounted.
+          test ! -e /run/secrets/github-app.pem
+
+          # Privilege escalation must be prevented.
+          grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+
+          # Effective Linux capabilities must be absent.
+          grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+
+          # Bounding capabilities must be absent.
+          grep -Eq '^CapBnd:[[:space:]]+0+$' /proc/self/status
+
+          # Seccomp filtering must be enabled.
+          grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status
+
+          # Job workspace must be writable.
+          test -w "$GITHUB_WORKSPACE"
+
+          # Passwordless sudo exists in the official runner image; verify it
+          # cannot be used for privilege escalation under this profile.
+          if command -v sudo >/dev/null 2>&1; then
+            if sudo -n true 2>/dev/null; then
+              echo "::error::sudo escalation is possible; runner hardening failed"
+              exit 1
+            fi
+          fi
+
+          # Controller authentication material must not be present.
+          test -z "${GITHUB_APP_PRIVATE_KEY_FILE:-}"
+          test -z "${GITHUB_APP_CLIENT_ID:-}"
+          test -z "${DOCKER_CERT_DIR:-}"
+          test -z "${DOCKER_TLS_CERTDIR:-}"
+
+          # No unexpected host mounts: /home/runner is the only writable area.
+          if mount | grep -qE 'on /(etc|usr|var) '; then
+            echo "::error::unexpected host paths are mounted"
+            exit 1
+          fi
+
+          echo "Basic runner security checks passed"
+
+      - name: Summary
+        shell: bash
+        run: |
+          echo "Runner identity: $(id -u):$(id -g)"
+          echo "Kernel: $(uname -sr)"
+          echo "Note: container-level checks only; host-level guarantees are"
+          echo "verified externally (see docs/security-validation.md)."

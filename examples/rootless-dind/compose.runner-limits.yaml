@@ -1,0 +1,17 @@
+# Overlay: strict per-runner resource limits.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.runner-limits.yaml up -d
+#
+# Strict mode makes the controller apply per-runner cgroup limits through
+# the Docker API and refuse provisioning when enforcement is unavailable.
+# Nested rootless Docker may lack cgroup delegation depending on the host;
+# see docs/configuration.md for the supported behaviour matrix.
+
+services:
+  controller:
+    environment:
+      RUNNER_RESOURCE_LIMIT_MODE: strict
+      RUNNER_MEMORY_MIB: ${RUNNER_MEMORY_MIB:-2048}
+      RUNNER_NANO_CPUS: ${RUNNER_NANO_CPUS:-1000000000}
+      RUNNER_PIDS_LIMIT: ${RUNNER_PIDS_LIMIT:-256}

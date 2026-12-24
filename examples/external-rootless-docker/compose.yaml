@@ -1,0 +1,94 @@
+# github-runner-autoscaler — external rootless Docker deployment.
+#
+# The controller connects to an existing, dedicated rootless Docker daemon
+# instead of spawning a privileged DinD container. Use this when you can
+# provide a rootless daemon on a dedicated host or VM: it avoids the
+# privileged DinD exception and improves separation.
+#
+# Two connection modes are supported:
+#
+# 1. Unix socket (default): share a private socket directory with the
+#    controller through a volume. The daemon must place its socket where
+#    DOCKER_HOST points.
+#
+# 2. Mutual TLS: set DOCKER_HOST to tls://host:2376 and provide
+#    DOCKER_TLS_CERTDIR with ca.pem, cert.pem and key.pem mounted read-only.
+#    Certificate verification is mandatory; insecure plaintext TCP is
+#    rejected by the controller.
+#
+# No DinD container is defined in this file.
+
+name: github-runner-autoscaler-external
+
+services:
+  controller:
+    image: ${CONTROLLER_IMAGE:?Set CONTROLLER_IMAGE in .env}
+    restart: unless-stopped
+
+    user: "1000:1000"
+    privileged: false
+    read_only: true
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    volumes:
+      # Unix socket mode: the external daemon must expose its socket at
+      # /run/external-docker/docker.sock. For TLS mode, replace this with
+      # the certificate directory mount and remove the socket mount.
+      - ${EXTERNAL_DOCKER_SOCKET_DIR:?Set EXTERNAL_DOCKER_SOCKET_DIR}:/run/external-docker:ro
+      - ./secrets/github-app.pem:/run/secrets/github-app.pem:ro
+      - controller-state:/var/lib/github-runner-autoscaler
+
+    environment:
+      GITHUB_URL: ${GITHUB_URL:?Set GITHUB_URL in .env}
+      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:?Set GITHUB_APP_CLIENT_ID in .env}
+      GITHUB_APP_INSTALLATION_ID: ${GITHUB_APP_INSTALLATION_ID:?Set GITHUB_APP_INSTALLATION_ID in .env}
+      GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github-app.pem
+
+      SCALESET_NAME: ${SCALESET_NAME:-docker-ci}
+      SCALESET_LABELS: ${SCALESET_LABELS:-docker-ci}
+      RUNNER_GROUP: ${RUNNER_GROUP:-Default}
+      CONTROLLER_INSTANCE_ID: ${CONTROLLER_INSTANCE_ID:-docker-ci-01}
+
+      MIN_IDLE_RUNNERS: ${MIN_IDLE_RUNNERS:-0}
+      MAX_RUNNERS: ${MAX_RUNNERS:-2}
+      MAX_CONCURRENT_PROVISIONING: ${MAX_CONCURRENT_PROVISIONING:-2}
+
+      RUNNER_IMAGE: ${RUNNER_IMAGE:?Set RUNNER_IMAGE in .env}
+
+      # Unix socket mode:
+      DOCKER_HOST: unix:///run/external-docker/docker.sock
+      # TLS mode (mutual authentication, no published insecure ports):
+      # DOCKER_HOST: tls://ci-docker.internal:2376
+      # DOCKER_TLS_CERTDIR: /run/docker-tls
+      # DOCKER_CERT_DIR: /run/docker-tls
+      REQUIRE_ROOTLESS_DOCKER: ${REQUIRE_ROOTLESS_DOCKER:-true}
+      REQUIRE_RUNNER_IMAGE_DIGEST: ${REQUIRE_RUNNER_IMAGE_DIGEST:-true}
+      ALLOW_PAT_AUTH: "false"
+
+      RUNNER_REGISTRATION_TIMEOUT: ${RUNNER_REGISTRATION_TIMEOUT:-5m}
+      RUNNER_IDLE_TIMEOUT: ${RUNNER_IDLE_TIMEOUT:-10m}
+      RUNNER_MAX_LIFETIME: ${RUNNER_MAX_LIFETIME:-6h}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-45s}
+
+      RUNNER_RESOURCE_LIMIT_MODE: ${RUNNER_RESOURCE_LIMIT_MODE:-aggregate}
+      RUNNER_MEMORY_MIB: ${RUNNER_MEMORY_MIB:-0}
+      RUNNER_NANO_CPUS: ${RUNNER_NANO_CPUS:-0}
+      RUNNER_PIDS_LIMIT: ${RUNNER_PIDS_LIMIT:-0}
+
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      HEALTH_ADDR: ${HEALTH_ADDR:-127.0.0.1:8080}
+      STATE_DIR: /var/lib/github-runner-autoscaler
+
+    mem_limit: ${CONTROLLER_MEMORY:-512m}
+    cpus: ${CONTROLLER_CPUS:-1}
+    pids_limit: ${CONTROLLER_PIDS:-128}
+
+    stop_grace_period: 60s
+
+volumes:
+  controller-state:

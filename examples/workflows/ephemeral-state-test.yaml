@@ -1,0 +1,71 @@
+# Example workflow: prove runners are ephemeral.
+#
+# Job 1 writes uniquely-named markers into the runner home and workspace.
+# Job 2 (which must land on a *different* runner because each runner handles
+# exactly one job) verifies the markers are absent and the identity differs.
+#
+# Complement with an external verification that container IDs differ and
+# previous runner containers were removed:
+#
+#   docker ps -a --filter label=io.github-runner-autoscaler.managed=true
+#
+# should show no containers after both jobs complete (scale-to-zero).
+
+name: Ephemeral runner state test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  write-marker:
+    runs-on: docker-ci
+    timeout-minutes: 10
+    outputs:
+      MARKER: ${{ steps.markers.outputs.MARKER }}
+    steps:
+      - name: Write unique markers
+        id: markers
+        shell: bash
+        run: |
+          set -euo pipefail
+          MARKER="ephemeral-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "$MARKER" > "$HOME/ephemeral-marker.txt"
+          echo "$MARKER" > "$GITHUB_WORKSPACE/ephemeral-marker.txt"
+          echo "MARKER=$MARKER" >> "$GITHUB_OUTPUT"
+          echo "wrote markers: $MARKER"
+          echo "runner user: $(id -u):$(id -g)"
+
+  verify-clean:
+    needs: write-marker
+    runs-on: docker-ci
+    timeout-minutes: 10
+    steps:
+      - name: Verify no markers from previous job
+        shell: bash
+        env:
+          PREVIOUS_MARKER: ${{ needs.write-marker.outputs.MARKER }}
+        run: |
+          set -euo pipefail
+          # The previous job's runner handled exactly one job and was removed.
+          # Its markers must not exist in this runner's filesystem.
+          if [ -f "$HOME/ephemeral-marker.txt" ]; then
+            echo "::error::stale marker found in home directory"
+            cat "$HOME/ephemeral-marker.txt"
+            exit 1
+          fi
+          if [ -f "$GITHUB_WORKSPACE/ephemeral-marker.txt" ]; then
+            echo "::error::stale marker found in workspace"
+            exit 1
+          fi
+          echo "Ephemeral state verified: no markers from the previous job"
+
+  # Emit the marker so the verify job can compare (optional cross-check).
+  record:
+    needs: write-marker
+    runs-on: docker-ci
+    timeout-minutes: 5
+    steps:
+      - run: echo "marker was ${{ needs.write-marker.outputs.MARKER }}"

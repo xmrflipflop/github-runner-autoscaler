@@ -1,0 +1,127 @@
+# Operations
+
+## Day-2 commands
+
+```bash
+# Status and logs.
+docker compose ps
+docker compose logs -f controller
+
+# Validate configuration without starting anything.
+docker compose run --rm controller validate-config
+
+# Runtime preflight (Docker connectivity, rootless mode, runner image).
+docker compose run --rm controller preflight
+
+# Version.
+docker compose run --rm controller --version
+```
+
+## Health endpoints
+
+The controller serves (on `HEALTH_ADDR`, default `127.0.0.1:8080` inside
+the controller's network namespace):
+
+- `GET /healthz` — liveness. Always 200 while the process runs.
+- `GET /readyz` — readiness. 503 until: valid configuration, Docker
+  availability, successful GitHub authentication, scale set registration,
+  message session health and a recent successful reconciliation are all
+  satisfied.
+
+An idle scale set is **not** unhealthy: readiness does not depend on job
+availability. Temporary GitHub outages do not cause restart loops; the
+listener reconnects with bounded exponential backoff and jitter.
+
+To probe from the host without publishing the port:
+
+```bash
+docker compose exec controller /github-runner-autoscaler 2>/dev/null || true
+# Or from a debug container on the same network:
+docker run --rm --network <project>_default curlimages/curl:latest \
+  http://controller:8080/readyz
+```
+
+## Metrics
+
+When `METRICS_ADDR` is set, Prometheus-format metrics are served at `/metrics`
+on that address. Namespace: `github_runner_autoscaler_`. Metrics cover
+desired/idle/running/provisioning runner counts, failed starts, completed
+jobs, provision latency, reconciliation/API failures and last successful
+reconciliation. Metrics never contain secrets and never use unbounded runner
+names or job IDs as labels. The endpoint is not published by default.
+
+## Runner diagnostics
+
+Runner container logs are available until the container is removed:
+
+```bash
+docker logs <container-id>
+```
+
+Because runners are removed after each job, capture diagnostics **before**
+removal if needed (e.g. `docker compose logs` immediately after a failed
+job, or configure a logging driver on the nested daemon). The controller
+does not retain runner logs itself; document your retention policy
+accordingly.
+
+## Capacity and scale-to-zero
+
+With `MIN_IDLE_RUNNERS=0` (default) the scale set converges to zero runner
+containers when idle. Verify:
+
+```bash
+docker ps --filter label=io.github-runner-autoscaler.managed=true
+# expect: no output when idle
+```
+
+## Drain
+
+There is no separate administrative drain command; graceful shutdown
+(`SIGTERM`) performs the drain:
+
+- stops initiating new provisioning,
+- preserves running jobs,
+- removes idle runners within `SHUTDOWN_TIMEOUT`,
+- persists state and closes the message session,
+- never deletes the scale set.
+
+The controller confirms the drain condition (idle runners removed, running
+jobs preserved) in its shutdown log before exiting. An external "drain
+complete" claim is only valid after observing that log line.
+
+## Reconciliation after failures
+
+| Failure | Behaviour |
+| - | - |
+| Container creation/start failure | Runner marked failed; retried on next reconcile with backoff; failed containers cleaned up |
+| Registration timeout | Runner removed after `RUNNER_REGISTRATION_TIMEOUT` |
+| Unexpected runner exit | Detected on reconcile; container removed; capacity reclaimed |
+| Daemon restart | Healthy running containers preserved; stale containers removed; autoscaling resumes |
+| Controller restart | State recovered from Docker ownership labels + persisted state; active jobs preserved |
+| GitHub network failure | Listener retries with bounded exponential backoff and jitter, respecting rate-limit instructions |
+| Token expiry | SDK refreshes admin tokens; sessions refresh automatically |
+| API rate limiting | SDK retry configuration honours `Retry-After` and rate-limit headers |
+| Duplicate/out-of-order messages | Lifecycle transitions validated; duplicates are idempotent |
+| Image pull failure | Provisioning fails closed; error logged; retried later |
+| Partial cleanup failure | Logged; retried on next reconcile; never deletes unmanaged resources |
+
+## Backups
+
+If `STATE_DIR` is used, back up the state directory (it contains only
+non-secret runner names, container IDs and phases):
+
+```bash
+docker run --rm -v <project>_controller-state:/state:ro alpine:3.20 \
+  tar czf /tmp/state.tgz -C /state .
+```
+
+Recovery: restore the archive into a fresh state volume before starting the
+controller. Corrupt or foreign state is ignored automatically, so a bad
+restore degrades to label-based reconciliation rather than failing.
+
+## Log rotation
+
+Container log rotation is a deployment concern. Configure the daemon's
+logging driver (e.g. `local` with `max-size`/`max-file`) in your Docker
+daemon configuration to bound log growth. The controller itself writes
+structured logs to stdout only.

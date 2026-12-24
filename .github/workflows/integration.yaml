@@ -1,0 +1,44 @@
+name: Integration tests
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1" # weekly, Monday 05:00 UTC
+  push:
+    branches: [main]
+    paths:
+      - "internal/docker/**"
+      - "test/integration/**"
+      - ".github/workflows/integration.yaml"
+
+permissions:
+  contents: read
+
+# Integration tests create and remove containers against a real Docker
+# daemon. They run only on trusted branches (never on pull request code
+# from forks) and use the repository's own ephemeral runners.
+jobs:
+  integration:
+    name: Docker integration tests
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+
+      - name: Start rootless Docker daemon
+        run: |
+          # GitHub's ubuntu-latest images ship a rootful daemon; the
+          # integration suite requires a rootless one. Install rootless
+          # docker and point DOCKER_HOST at its socket.
+          dockerd-rootless-setuptool.sh install || true
+          systemctl --user start docker || true
+          echo "DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock" >> "$GITHUB_ENV"
+
+      - name: Run integration tests
+        run: go test -tags integration -count=1 -timeout 15m ./test/integration/...
+        env:
+          INTEGRATION_RUNNER_IMAGE: docker.io/library/alpine:3.20

@@ -1,0 +1,110 @@
+package state
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+const testRunner = "runner-1"
+
+func TestStoreAtomicRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir, "instance-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Upsert(RunnerRecord{Name: testRunner, ContainerID: "abc", Phase: PhaseIdle})
+	store.Upsert(RunnerRecord{Name: "runner-2", ContainerID: "def", Phase: PhaseRunning})
+	if err := store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// No temp files left behind.
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.Name() != "state.json" {
+			t.Fatalf("unexpected file in state dir: %s", e.Name())
+		}
+	}
+
+	reloaded, err := Open(dir, "instance-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runners := reloaded.Runners()
+	if len(runners) != 2 {
+		t.Fatalf("expected 2 runners, got %d", len(runners))
+	}
+	if runners[0].Name != "runner-1" || runners[1].Phase != PhaseRunning {
+		t.Fatalf("unexpected records: %+v", runners)
+	}
+}
+
+func TestStoreDelete(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir, "i")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Upsert(RunnerRecord{Name: "a", Phase: PhaseIdle})
+	store.Upsert(RunnerRecord{Name: "b", Phase: PhaseIdle})
+	store.Delete("a")
+	if len(store.Runners()) != 1 || store.Runners()[0].Name != "b" {
+		t.Fatalf("delete failed: %+v", store.Runners())
+	}
+}
+
+func TestStoreWrongInstanceIgnored(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := Open(dir, "instance-1")
+	store.Upsert(RunnerRecord{Name: testRunner, Phase: PhaseIdle})
+	_ = store.Flush()
+
+	other, err := Open(dir, "instance-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(other.Runners()) != 0 {
+		t.Fatal("state from another instance must be ignored")
+	}
+}
+
+func TestStoreCorruptStateStartsFresh(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(dir, "instance-1")
+	if err != nil {
+		t.Fatalf("corrupt state must not brick the controller: %v", err)
+	}
+	if len(store.Runners()) != 0 {
+		t.Fatal("expected fresh state")
+	}
+}
+
+func TestEphemeralStore(t *testing.T) {
+	store, err := Open("", "instance-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Upsert(RunnerRecord{Name: "a", Phase: PhaseIdle})
+	if err := store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.Runners()) != 1 {
+		t.Fatal("in-memory store should retain records")
+	}
+}
+
+func TestFlushOnlyWhenDirty(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := Open(dir, "i")
+	if err := store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state.json")); err == nil {
+		t.Fatal("flush without changes should not write")
+	}
+}

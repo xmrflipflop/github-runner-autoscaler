@@ -1,0 +1,109 @@
+# Deployment
+
+## Supported deployment methods
+
+1. **Rootless DinD** (default) — `examples/rootless-dind/`. Self-contained:
+   one privileged DinD container plus the hardened controller.
+2. **External rootless Docker** — `examples/external-rootless-docker/`.
+   Connects to an existing dedicated rootless daemon (Unix socket or mTLS);
+   avoids the privileged DinD exception.
+
+Both use only published images. No local compilation or image builds.
+
+## Controller container hardening
+
+The published image and Compose configuration enforce:
+
+```yaml
+user: "1000:1000"
+privileged: false
+read_only: true
+init: true
+cap_drop: [ALL]
+security_opt: ["no-new-privileges:true"]
+restart: unless-stopped
+mem_limit: 512m
+cpus: 1.0
+pids_limit: 128
+stop_grace_period: 60s
+```
+
+These are initial defaults, not universal requirements. They were validated
+against the controller's working set (no shell, no compiler, static binary);
+adjust only with documented justification.
+
+### Mounts
+
+Only explicitly required resources are mounted:
+
+- the private Docker API socket or TLS credentials,
+- the GitHub App private key (read-only),
+- minimal controller state (optional).
+
+Never mount: the host root filesystem, host `/proc` or `/sys`, the host
+Docker socket, host SSH credentials, host user home directories or unrelated
+application volumes. No host network, PID, IPC or user namespaces. No
+published ports by default.
+
+### Health checks
+
+The distroless runtime has no shell or curl. The controller exposes an
+application-native health endpoint (`/healthz`, `/readyz`) on `HEALTH_ADDR`.
+Because the port is not published, compose health checks are performed from
+a debug container or by the operator; see `examples/rootless-dind/verify.sh`
+and docs/operations.md.
+
+## DinD container exception
+
+The official rootless DinD container requires `privileged: true` under
+standard Docker configurations because rootlesskit creates user and network
+namespaces. This is an unavoidable, documented exception. Controller
+hardening options are deliberately **not** applied to the DinD container
+because they would prevent required namespace creation.
+
+## Socket security
+
+The controller has administrative access to the dedicated CI Docker daemon.
+Treat this as a privileged control-plane capability regardless of the
+controller's container user.
+
+- Runner containers never receive the host socket, the nested socket,
+  Docker API client certificates, or controller state/credentials.
+- Mounting a socket read-only does **not** restrict Docker API operations;
+  it is not an authorisation mechanism.
+
+## Deployment steps
+
+```bash
+cd examples/rootless-dind
+cp .env.example .env       # edit values
+mkdir -p secrets
+install -m 600 /path/to/github-app.pem secrets/github-app.pem
+
+docker compose config --quiet
+docker compose pull
+docker compose up -d
+docker compose ps
+docker compose logs -f controller
+```
+
+## File-backed Compose secrets
+
+The GitHub App key is mounted as a restrictive read-only file
+(`./secrets/github-app.pem:...:ro`). Compose file-backed secrets are bound
+read-only inside the container; the host file must be owned by a user
+readable by the container's uid (or world-readable with mode 0400/0444 as
+appropriate). Docker *secret* objects (Swarm-style) are not used because
+this deployment is standalone Compose; the file mount with mode 0600 on the
+host is the documented mechanism.
+
+## Verification
+
+After deployment:
+
+```bash
+./verify.sh          # infrastructure invariants
+# then run the smoke test and security validation workflows
+```
+
+See docs/security-validation.md for the full validation matrix.

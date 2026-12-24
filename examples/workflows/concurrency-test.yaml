@@ -1,0 +1,40 @@
+# Example workflow: verify MAX_RUNNERS concurrency behaviour.
+#
+# Dispatches a matrix larger than MAX_RUNNERS. Externally verify (on the
+# controller host) while the run is in progress:
+#
+#   # Running + provisioning containers never exceed MAX_RUNNERS:
+#   docker ps --filter label=io.github-runner-autoscaler.managed=true | wc -l
+#
+#   # After completion, the scale set returns to zero (MIN_IDLE_RUNNERS=0):
+#   docker ps -a --filter label=io.github-runner-autoscaler.managed=true
+#
+# Every job receives a separate runner; additional jobs remain queued.
+
+name: Runner concurrency test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  concurrent:
+    runs-on: docker-ci
+    timeout-minutes: 15
+    strategy:
+      # Do not cancel: we want all matrix jobs to queue, not be cancelled.
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        # Exceed MAX_RUNNERS (default 2) to force queuing.
+        idx: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Hold briefly so jobs overlap
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "matrix job ${{ matrix.idx }} on $(hostname)"
+          sleep 60
+          echo "done"

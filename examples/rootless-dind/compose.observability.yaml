@@ -1,0 +1,17 @@
+# Overlay: metrics collection.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.observability.yaml up -d
+#
+# The controller's metrics endpoint is NOT published to the host by
+# default. This overlay attaches a loopback-only scrape target description;
+# wire it into your Prometheus instance according to your network policy.
+# Metrics never contain secrets and never use unbounded labels.
+
+services:
+  controller:
+    environment:
+      # Metrics remain bound inside the controller's network namespace.
+      # Scrape via a sidecar or an agent running in the same network;
+      # do not publish the port to the host unless firewalled.
+      METRICS_ADDR: 127.0.0.1:9090

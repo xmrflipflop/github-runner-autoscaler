@@ -1,0 +1,134 @@
+# Configuration reference
+
+All configuration is environment-based. The controller validates everything
+before creating any external resource and fails closed on ambiguous or
+unsafe values. There are no configurable switches for disabling basic runner
+hardening.
+
+## GitHub configuration
+
+| Variable | Default | Description |
+| - | - | - |
+| `GITHUB_URL` | — (required) | Scale set registration URL: `https://github.com/<org>`, `https://github.com/<org>/<repo>`, or a GHES enterprise URL. Must be HTTPS. |
+| `GITHUB_APP_CLIENT_ID` | — | GitHub App client ID (App ID also works). |
+| `GITHUB_APP_INSTALLATION_ID` | — | GitHub App installation ID (positive integer). |
+| `GITHUB_APP_PRIVATE_KEY_FILE` | — | Path to the mounted PEM private key file. The key is read directly from the file; it is never a CLI argument, never embedded in an environment variable, never written to a temp file, never logged, never passed to runners. |
+| `ALLOW_PAT_AUTH` | `false` | Opt-in for personal access token authentication. Disabled by default; when enabled, a security warning is logged and the token is never exposed to runners. |
+| `GITHUB_APP_TOKEN_FILE` | — | Path to a mounted file containing a PAT (only when `ALLOW_PAT_AUTH=true`). |
+
+## Scale set configuration
+
+| Variable | Default | Description |
+| - | - | - |
+| `SCALESET_NAME` | `docker-ci` | Name of the scale set. Created if absent; discovered and reused otherwise. Never deleted automatically. |
+| `SCALESET_LABELS` | (scale set name) | Comma-separated labels for workflow targeting. |
+| `RUNNER_GROUP` | `Default` | Runner group the scale set belongs to. |
+| `CONTROLLER_INSTANCE_ID` | `docker-ci-01` | Stable instance identifier used for ownership labels and reconciliation. Must be unique per scale set; run one active controller per managed scale set. |
+
+## Capacity
+
+| Variable | Default | Description |
+| - | - | - |
+| `MIN_IDLE_RUNNERS` | `0` | Warm pool size. Default scales to zero when idle. |
+| `MAX_RUNNERS` | `2` | Hard controller capacity limit. |
+| `MAX_CONCURRENT_PROVISIONING` | `2` | Maximum simultaneous provisioning operations. |
+
+Desired capacity: `min(MAX_RUNNERS, assigned_jobs + MIN_IDLE_RUNNERS)`,
+computed from GitHub's authoritative statistics.
+
+## Images
+
+| Variable | Default | Description |
+| - | - | - |
+| `CONTROLLER_IMAGE` | — | This controller's image (deployment concern; set in Compose). |
+| `RUNNER_IMAGE` | — (required) | Official runner image. Must include an immutable `@sha256:` digest when `REQUIRE_RUNNER_IMAGE_DIGEST=true`. |
+| `DIND_IMAGE` | — | Rootless DinD image (deployment concern; set in Compose). |
+
+## Docker API
+
+| Variable | Default | Description |
+| - | - | - |
+| `DOCKER_HOST` | `unix:///run/ci-docker/docker.sock` | Dedicated daemon endpoint. Unix socket or `tls://` (mTLS) only. Plaintext `tcp://` is rejected. No automatic fallback to other endpoints. |
+| `REQUIRE_ROOTLESS_DOCKER` | `true` | Refuse to start unless the daemon identifies as rootless. |
+
+Standard Docker TLS environment variables (`DOCKER_CERT_DIR`,
+`DOCKER_TLS_CERTDIR`, etc.) are honoured by the Docker client when a
+`tls://` host is configured. Certificate verification is never disabled.
+
+## Security policy
+
+| Variable | Default | Description |
+| - | - | - |
+| `REQUIRE_RUNNER_IMAGE_DIGEST` | `true` | Enforce immutable digest references for the runner image. |
+| `ALLOW_PAT_AUTH` | `false` | See above. |
+
+## Runner lifecycle
+
+| Variable | Default | Description |
+| - | - | - |
+| `RUNNER_REGISTRATION_TIMEOUT` | `5m` | Runners stuck provisioning beyond this are removed. |
+| `RUNNER_IDLE_TIMEOUT` | `10m` | Idle runners beyond this are removed (scale-to-zero). |
+| `RUNNER_MAX_LIFETIME` | `6h` | Maximum runner lifetime. Running jobs are deferred, not killed. |
+| `SHUTDOWN_TIMEOUT` | `45s` | Graceful shutdown deadline for draining. |
+
+## Resource limits
+
+Aggregate limits (enforced by Compose on the DinD container):
+
+| Variable | Default |
+| - | - |
+| `DIND_CPUS` | `4` |
+| `DIND_MEMORY` | `8g` |
+| `DIND_PIDS` | `2048` |
+
+Controller limits:
+
+| Variable | Default |
+| - | - |
+| `CONTROLLER_CPUS` | `1` |
+| `CONTROLLER_MEMORY` | `512m` |
+| `CONTROLLER_PIDS` | `128` |
+
+Per-runner limits:
+
+| Variable | Default | Description |
+| - | - | - |
+| `RUNNER_RESOURCE_LIMIT_MODE` | `aggregate` | `aggregate` or `strict` (see below). |
+| `RUNNER_MEMORY_MIB` | `0` | Required (>0) in strict mode. |
+| `RUNNER_NANO_CPUS` | `0` | Required (>0) in strict mode. |
+| `RUNNER_PIDS_LIMIT` | `0` | Required (>0) in strict mode. |
+
+### Enforcement modes
+
+**aggregate** — relies on the verified outer DinD resource budget. Individual
+runners do **not** have independently enforced limits; one runner may consume
+resources intended for others. This is the default and is documented as such.
+
+**strict** — requires per-runner cgroup enforcement through the Docker API
+and refuses to provision runners when enforcement is unavailable. It never
+silently omits requested limits. Nested rootless Docker may lack cgroup
+delegation depending on the host kernel and cgroup v2 configuration; the
+controller detects daemon `PidsLimit` support at startup and fails closed.
+
+## Observability
+
+| Variable | Default | Description |
+| - | - | - |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
+| `LOG_FORMAT` | `json` | `json` (default) or `text`. Structured JSON by default. |
+| `METRICS_ADDR` | (empty) | When set, enables the metrics endpoint. Bind to loopback or a firewalled address; metrics are never published by default. |
+| `HEALTH_ADDR` | `127.0.0.1:8080` | Liveness/readiness endpoint address inside the controller's network namespace. |
+| `STATE_DIR` | (empty) | Directory for minimal reconciliation state. Empty means ephemeral mode. |
+
+## Validation commands
+
+```bash
+# Sanitised configuration dump (no secrets) and validation.
+github-runner-autoscaler validate-config
+
+# Runtime preflight: Docker connectivity, rootless mode, API version,
+# runner image availability and digest enforcement.
+github-runner-autoscaler preflight
+```
+
+Both exit non-zero with actionable, redacted error messages.

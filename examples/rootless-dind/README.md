@@ -1,0 +1,94 @@
+# Rootless DinD deployment example
+
+Deploys the `github-runner-autoscaler` controller alongside a dedicated
+rootless Docker-in-Docker daemon, using only published images. No local
+compilation or image builds are required.
+
+## Architecture
+
+```text
+Host rootful Docker daemon
+    |
+    +-- docker (docker:<ver>-dind-rootless, privileged — required for
+    |   user namespace creation; runs dockerd as unprivileged uid 1000)
+    |     - private Unix socket at /run/ci-docker/docker.sock (named volume)
+    |     - no published TCP ports
+    |     |
+    |     +-- ephemeral hardened runner containers (created/destroyed per job)
+    |
+    +-- controller (ghcr.io/<owner>/github-runner-autoscaler, non-root,
+        read-only, no capabilities)
+          - connects to the nested daemon over the private socket volume
+          - authenticates to GitHub with the mounted App private key
+```
+
+When idle, only the `docker` and `controller` containers remain.
+
+## Prerequisites
+
+- Docker Engine with Compose v2 (`docker compose version`).
+- A GitHub App with:
+  - **Repository permissions**: *Administration: Read & write* (needed to
+    create/manage the scale set), *Self-hosted scale sets: Read & write*.
+  - Installed on the target repository or organisation.
+- The App private key saved to `secrets/github-app.pem` (mode `0600`).
+- An approved, digest-pinned runner image reference (`RUNNER_IMAGE`).
+
+## Deploy
+
+```bash
+cd examples/rootless-dind
+cp .env.example .env
+# Edit .env: GITHUB_URL, GITHUB_APP_CLIENT_ID, GITHUB_APP_INSTALLATION_ID,
+# CONTROLLER_IMAGE (digest), RUNNER_IMAGE (digest).
+
+mkdir -p secrets
+# Save your GitHub App private key (PEM) here:
+install -m 600 /path/to/github-app.pem secrets/github-app.pem
+
+docker compose config --quiet
+docker compose pull
+docker compose up -d
+docker compose ps
+docker compose logs -f controller
+```
+
+## Verify
+
+```bash
+./verify.sh
+```
+
+The script checks the deployed infrastructure against the security
+invariants in `docs/security-validation.md` without dumping sensitive
+configuration.
+
+## Optional overlays
+
+Strict per-runner resource limits:
+
+```bash
+docker compose -f compose.yaml -f compose.runner-limits.yaml up -d
+```
+
+Metrics collection:
+
+```bash
+docker compose -f compose.yaml -f compose.observability.yaml up -d
+```
+
+Overlays are optional: all essential security controls are present in the
+default configuration.
+
+## Notes and limitations
+
+- The `docker` (DinD) container is **privileged**. This is unavoidable for
+  rootless DinD under standard Docker configurations: rootlesskit needs to
+  create user/network namespaces. Do not apply controller hardening options
+  to it. See `docs/threat-model.md` for the residual risk.
+- Runner containers cannot run Docker builds, container actions, service
+  containers or jobs requiring sudo (see `docs/threat-model.md`).
+- Updating the DinD image interrupts all nested runners; treat it as a
+  separate maintenance operation (`docs/upgrades.md`).
+- The scale set is **never** deleted by the controller on shutdown. Deleting
+  it is an explicit administrative operation.

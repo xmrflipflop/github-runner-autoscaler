@@ -1,0 +1,40 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gosec
+    - bodyclose
+    - errorlint
+    - goconst
+    - misspell
+    - nilerr
+    - unconvert
+    - whitespace
+  settings:
+    gosec:
+      excludes:
+        - G104
+    errcheck:
+      exclude-functions:
+        - (io.Closer).Close
+        - (*os.File).Close
+  exclusions:
+    paths:
+      - test/e2e
+      - examples
+
+formatters:
+  enable:
+    - gofmt
+
+issues:
+  exclude-dirs:
+    - test/e2e

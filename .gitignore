@@ -1,0 +1,23 @@
+# Build artifacts
+/bin/
+/dist/
+*.test
+coverage.out
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+
+# Editor and OS noise
+.vscode/
+.idea/
+.DS_Store
+*.swp
+
+# Go workspace files
+go.work
+go.work.sum

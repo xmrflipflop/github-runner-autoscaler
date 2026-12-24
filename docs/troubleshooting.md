@@ -1,0 +1,81 @@
+# Troubleshooting
+
+## Controller refuses to start: "daemon does not identify as rootless"
+
+The configured Docker daemon is not rootless (or `REQUIRE_ROOTLESS_DOCKER`
+is true and the daemon lacks the `name=rootless` security option). Fix the
+daemon (use the rootless DinD image or an external rootless daemon), or set
+`REQUIRE_ROOTLESS_DOCKER=false` only after reading
+`docs/threat-model.md` and accepting the documented risks.
+
+## Controller refuses to start: "insecure plaintext TCP endpoints are rejected"
+
+`DOCKER_HOST` uses `tcp://`. Use a Unix socket (`unix://...`) or mutual TLS
+(`tls://...` with `DOCKER_TLS_VERIFY=1` and certificates). Never disable TLS
+verification to work around deployment issues.
+
+## Runner image digest enforcement fails
+
+`REQUIRE_RUNNER_IMAGE_DIGEST=true` requires `RUNNER_IMAGE` to be a
+`repo@sha256:<64 hex>` reference. Obtain the digest:
+
+```bash
+docker buildx imagetools inspect ghcr.io/actions/actions-runner:<version>
+```
+
+and set `RUNNER_IMAGE=ghcr.io/actions/actions-runner@sha256:<digest>`.
+
+## Scale set not created / permission errors
+
+Verify the GitHub App has *Administration: Read & write* and *Self-hosted
+scale sets: Read & write*, and is installed on the target repository or
+organisation. Check `GITHUB_APP_INSTALLATION_ID` matches the installation.
+
+## Runners never start
+
+1. `docker compose logs -f controller` — look for provisioning errors.
+2. `docker compose run --rm controller preflight` — verifies Docker and the
+   runner image.
+3. Check the nested daemon: `docker compose exec docker docker -H
+   unix:///run/ci-docker/docker.sock info`.
+4. Confirm the runner image is pullable from the nested daemon.
+
+## Jobs stay queued
+
+- Capacity may be exhausted (`MAX_RUNNERS`); check
+  `docker ps --filter label=io.github-runner-autoscaler.managed=true`.
+- The scale set label may not match `runs-on` in the workflow
+  (`SCALESET_LABELS`).
+- The runner group may not match (`RUNNER_GROUP`).
+
+## Stale containers accumulate
+
+The controller removes only containers carrying its ownership labels
+(`io.github-runner-autoscaler.managed=true` and the matching instance).
+Unmanaged containers are never deleted by design. If you renamed
+`CONTROLLER_INSTANCE_ID`, old containers from the previous instance are
+outside its ownership scope; remove them manually after inspection.
+
+## Controller restart lost tracking
+
+Reconciliation relies on Docker ownership labels and (optionally)
+`STATE_DIR`. Without persisted state, running containers are re-adopted by
+label; exited ones are removed. If `STATE_DIR` is configured and corrupted,
+the controller starts fresh rather than trusting bad state — verify the
+state volume if recovery looks wrong.
+
+## High memory / CPU on the host
+
+Aggregate mode shares the DinD budget. Reduce `DIND_MEMORY`/`DIND_CPUS`, or
+switch to `RUNNER_RESOURCE_LIMIT_MODE=strict` with per-runner limits (see
+the `compose.runner-limits.yaml` overlay) if the nested daemon supports
+cgroup enforcement.
+
+## Getting more information
+
+```bash
+LOG_LEVEL=debug docker compose up -d --force-recreate controller
+docker compose logs -f controller
+```
+
+Debug logs are redacted; they never contain secrets.
