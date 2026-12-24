@@ -1,0 +1,16 @@
+name: Debug rootless dockerd error
+on: workflow_dispatch
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends uidmap rootlesskit slirp4netns dbus-user-session >/dev/null 2>&1
+          RUNTIME_DIR="/run/user/$(id -u)"; mkdir -p "$RUNTIME_DIR"; export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+          SOCK="$RUNTIME_DIR/docker.sock"
+          rootlesskit --state-dir="$RUNTIME_DIR/rk-state" dockerd --host="unix://$SOCK" >"$RUNTIME_DIR/dockerd.log" 2>&1 &
+          sleep 15
+          echo "== FULL dockerd.log =="
+          cat "$RUNTIME_DIR/dockerd.log"
