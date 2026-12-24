@@ -20,12 +20,15 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/distribution/reference"
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/system"
 	"github.com/docker/docker/client"
 	"github.com/docker/go-connections/nat"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/security"
 )
@@ -56,10 +59,29 @@ var RunnerEnvAllowlist = []string{
 	"ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE",
 }
 
+// dockerAPI is the subset of the Docker client used by the provisioner.
+// *client.Client implements it; tests substitute a fake to exercise failure
+// paths (partial creation, probe enforcement mismatches) without a daemon.
+type dockerAPI interface {
+	Info(ctx context.Context) (system.Info, error)
+	ServerVersion(ctx context.Context) (types.Version, error)
+	ImageInspect(ctx context.Context, imageID string, opts ...client.ImageInspectOption) (image.InspectResponse, error)
+	ImagePull(ctx context.Context, ref string, options image.PullOptions) (io.ReadCloser, error)
+	ContainerCreate(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error)
+	ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error
+	ContainerWait(ctx context.Context, containerID string, condition container.WaitCondition) (<-chan container.WaitResponse, <-chan error)
+	ContainerLogs(ctx context.Context, containerID string, options container.LogsOptions) (io.ReadCloser, error)
+	ContainerStop(ctx context.Context, containerID string, options container.StopOptions) error
+	ContainerRemove(ctx context.Context, containerID string, options container.RemoveOptions) error
+	ContainerInspect(ctx context.Context, containerID string) (container.InspectResponse, error)
+	ContainerList(ctx context.Context, options container.ListOptions) ([]container.Summary, error)
+	Close() error
+}
+
 // Provisioner creates, starts, inspects and removes hardened runner
 // containers against a dedicated Docker daemon.
 type Provisioner struct {
-	client       *client.Client
+	client       dockerAPI
 	cfg          *config.Config
 	registry     *security.SecretRegistry
 	logger       *slog.Logger
@@ -383,10 +405,19 @@ func decodePullResponse(reader io.Reader) error {
 	}
 }
 
+// runnerUser is runner:docker in the official actions-runner image.
+const runnerUser = "1001:123"
+
 // CreateRunner provisions a new hardened runner container for one job and
 // starts it. The JIT config is sensitive: it is passed only as the runner's
 // JITCONFIG environment variable, is registered for transient redaction, is
 // never logged and is never mounted as a file.
+//
+// When the container was created but could not be started, the container ID
+// is returned together with the error: the container exists and the caller
+// owns its cleanup (removal is retried until confirmed). An empty ID with an
+// error means the daemon reported no container; if the create response was
+// lost the container is found later through its ownership labels.
 func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, jobID string) (string, error) {
 	// Transient: the JIT config is single-use and expires with the runner,
 	// so it is not retained for the whole process lifetime.
@@ -420,7 +451,7 @@ func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, j
 	resp, err := p.client.ContainerCreate(ctx,
 		&container.Config{
 			Image:      p.cfg.RunnerImage,
-			User:       "1001:123", // runner:docker in the official actions-runner image
+			User:       runnerUser,
 			Entrypoint: []string{"/home/runner/run.sh"},
 			Env:        env,
 			Labels:     labels,
@@ -432,10 +463,9 @@ func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, j
 	}
 
 	if err := p.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		// Clean up the created-but-unstarted container so failed startups do
-		// not leak containers.
-		_ = p.removeContainer(context.WithoutCancel(ctx), resp.ID)
-		return "", fmt.Errorf("failed to start runner container %q: %w", runnerName, p.registry.RedactError(err))
+		// The container exists: return its ID so the controller tracks it
+		// and removes it with confirmation instead of losing it.
+		return resp.ID, fmt.Errorf("failed to start runner container %q: %w", runnerName, p.registry.RedactError(err))
 	}
 
 	p.logger.Info("runner container started",

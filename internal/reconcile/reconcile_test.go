@@ -123,13 +123,14 @@ func TestTrackerCountsAndConcurrency(t *testing.T) {
 		t.Fatalf("counts wrong: total=%d inflight=%d idle=%d busy=%d", tr.Total(), tr.InFlight(), tr.IdleCount(), tr.BusyCount())
 	}
 
-	// PlanScaleUp must respect the hard capacity limit: max 4, 3 existing.
-	names := tr.PlanScaleUp(10, time.Now())
-	if len(names) != 1 {
-		t.Fatalf("expected 1 new runner (max 4, 3 existing), got %d", len(names))
+	// ScaleUpGap must respect the hard capacity limit: max 4, 3 existing
+	// (two of them still provisioning).
+	gap := tr.ScaleUpGap(10)
+	if gap != 1 {
+		t.Fatalf("expected 1 new runner (max 4, 3 existing), got %d", gap)
 	}
-	for _, n := range names {
-		if err := tr.Add(&Runner{Name: n, Phase: PhaseProvisioning, CreatedAt: time.Now()}); err != nil {
+	for range gap {
+		if err := tr.Add(&Runner{Name: tr.NextRunnerName("runner"), Phase: PhaseProvisioning, CreatedAt: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -137,8 +138,8 @@ func TestTrackerCountsAndConcurrency(t *testing.T) {
 		t.Fatalf("capacity exceeded: %d", tr.Total())
 	}
 	// At capacity, no further planning.
-	if got := tr.PlanScaleUp(10, time.Now()); len(got) != 0 {
-		t.Fatalf("expected no more runners at capacity, got %d", len(got))
+	if got := tr.ScaleUpGap(10); got != 0 {
+		t.Fatalf("expected no more runners at capacity, got %d", got)
 	}
 }
 
@@ -153,8 +154,9 @@ func TestExpiry(t *testing.T) {
 		if err := tr.Move(name, PhaseIdle); err != nil {
 			t.Fatal(err)
 		}
-		r, _ := tr.Get(name)
-		r.StartedAt = started
+		if err := tr.SetContainer(name, "cid-"+name, started); err != nil {
+			t.Fatal(err)
+		}
 	}
 	addIdle("stale-idle", now.Add(-20*time.Minute))
 	addIdle("fresh-idle", now)
@@ -167,8 +169,6 @@ func TestExpiry(t *testing.T) {
 	if err := tr.Move("old", PhaseRunning); err != nil {
 		t.Fatal(err)
 	}
-	r, _ := tr.Get("old")
-	r.CreatedAt = now.Add(-8 * time.Hour)
 
 	idle := tr.ExpireIdle(10*time.Minute, now)
 	if len(idle) != 1 || idle[0] != "stale-idle" {
@@ -233,23 +233,104 @@ func TestNextRunnerNameUnique(t *testing.T) {
 	}
 }
 
-// TestActiveExcludesFailedAndUnknown verifies that failed and unknown
-// records do not consume capacity, so a provisioning failure cannot
-// permanently block the scale set.
-func TestActiveExcludesFailedAndUnknown(t *testing.T) {
-	tr := NewTracker(CapacityPolicy{MaxRunners: 3}, config.LimitModeAggregate)
-	_ = tr.Add(&Runner{Name: "a", Phase: PhaseProvisioning, CreatedAt: time.Now()})
-	_ = tr.Move("a", PhaseIdle)
-	_ = tr.Add(&Runner{Name: "b", Phase: PhaseProvisioning, CreatedAt: time.Now()})
-	_ = tr.Move("b", PhaseFailed)
-	_ = tr.Add(&Runner{Name: "c", Phase: PhaseProvisioning, CreatedAt: time.Now()})
-	_ = tr.Move("c", PhaseUnknown)
+// TestPhysicalCapacity verifies that every record which may hold a
+// container counts against MAX_RUNNERS (including unknown and cleaning
+// records with a container and ambiguous provisioning records), while
+// records confirmed to hold no container do not.
+func TestPhysicalCapacity(t *testing.T) {
+	tr := NewTracker(CapacityPolicy{MaxRunners: 10}, config.LimitModeAggregate)
+	now := time.Now()
+	add := func(name string, phase Phase, containerID string) {
+		t.Helper()
+		if err := tr.Add(&Runner{Name: name, Phase: PhaseProvisioning, CreatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		if containerID != "" {
+			if err := tr.SetContainer(name, containerID, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if phase != PhaseProvisioning {
+			if err := tr.Move(name, phase); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	add("provisioning-ambiguous", PhaseProvisioning, "")
+	add("idle", PhaseIdle, "cid-idle")
+	add("unknown-with-container", PhaseUnknown, "cid-unknown")
+	add("unknown-without-container", PhaseUnknown, "")
+	add("cleaning-with-container", PhaseCleaning, "cid-cleaning")
+	add("cleaning-without-container", PhaseCleaning, "")
+	add("failed", PhaseFailed, "")
+	if err := tr.Recover("recovered-unknown", "cid-recovered", PhaseIdle, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
 
-	if tr.Total() != 3 {
+	if tr.Total() != 8 {
 		t.Fatalf("Total should count all records, got %d", tr.Total())
 	}
-	if tr.Active() != 1 {
-		t.Fatalf("Active should exclude failed and unknown, got %d", tr.Active())
+	if got := tr.Physical(); got != 5 {
+		t.Fatalf("Physical = %d, want 5 (ambiguous provisioning, idle, two unknown and one cleaning with containers)", got)
+	}
+}
+
+// TestScaleUpGapCountsUnknownContainers is the tracker-level regression for
+// the capacity accounting defect: recovered unknown containers must occupy
+// capacity, so no additional runners are planned when they already fill
+// MAX_RUNNERS.
+func TestScaleUpGapCountsUnknownContainers(t *testing.T) {
+	tr := NewTracker(CapacityPolicy{MaxRunners: 2}, config.LimitModeAggregate)
+	for _, name := range []string{"u1", "u2"} {
+		if err := tr.Recover(name, "cid-"+name, PhaseUnknown, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := tr.ScaleUpGap(5); got != 0 {
+		t.Fatalf("ScaleUpGap = %d, want 0 with two unknown containers at MAX_RUNNERS=2", got)
+	}
+}
+
+// TestGetReturnsSnapshot verifies callers cannot mutate tracked state
+// through values returned by Get or All.
+func TestGetReturnsSnapshot(t *testing.T) {
+	tr := NewTracker(CapacityPolicy{MaxRunners: 2}, config.LimitModeAggregate)
+	in := &Runner{Name: "r", Phase: PhaseProvisioning, CreatedAt: time.Now()}
+	if err := tr.Add(in); err != nil {
+		t.Fatal(err)
+	}
+	in.Phase = PhaseRunning // mutating the argument after Add must not leak in
+
+	r, _ := tr.Get("r")
+	r.Phase = PhaseRunning
+	r.JobID = "mutated"
+	for _, snap := range tr.All() {
+		snap.ContainerID = "mutated"
+	}
+
+	got, _ := tr.Get("r")
+	if got.Phase != PhaseProvisioning || got.JobID != "" || got.ContainerID != "" {
+		t.Fatalf("tracked state mutated through a snapshot: %+v", got)
+	}
+}
+
+// TestMarkRunningIsAtomic verifies the phase change and job assignment
+// happen together and respect the lifecycle graph.
+func TestMarkRunningIsAtomic(t *testing.T) {
+	tr := NewTracker(CapacityPolicy{MaxRunners: 2}, config.LimitModeAggregate)
+	_ = tr.Add(&Runner{Name: "r", Phase: PhaseProvisioning, CreatedAt: time.Now()})
+	if err := tr.MarkRunning("r", "job"); err == nil {
+		t.Fatal("provisioning->running must be rejected")
+	}
+	if got, _ := tr.Get("r"); got.JobID != "" {
+		t.Fatalf("rejected transition must not record the job, got %q", got.JobID)
+	}
+	_ = tr.Move("r", PhaseIdle)
+	if err := tr.MarkRunning("r", "job"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := tr.Get("r"); got.Phase != PhaseRunning || got.JobID != "job" {
+		t.Fatalf("MarkRunning result wrong: %+v", got)
 	}
 }
 
@@ -261,10 +342,9 @@ func TestSurplusIdle(t *testing.T) {
 	add := func(name string, phase Phase, started time.Time) {
 		t.Helper()
 		_ = tr.Add(&Runner{Name: name, Phase: PhaseProvisioning, CreatedAt: started.Add(-time.Hour)})
+		_ = tr.SetContainer(name, "cid-"+name, started)
 		if phase != PhaseProvisioning {
 			_ = tr.Move(name, phase)
-			r, _ := tr.Get(name)
-			r.StartedAt = started
 		}
 	}
 	add("run-1", PhaseRunning, now.Add(-3*time.Minute))
