@@ -8,6 +8,7 @@
 #   raw/<hex>.json        output of `--raw` for a digest
 # Every invocation is appended to $FAKE_DOCKER_LOG.
 # FAKE_DOCKER_FAIL=auth makes every inspect fail with an auth error.
+# FAKE_DOCKER_WARN=<text> makes every inspect print a warning on stderr.
 set -euo pipefail
 
 : "${FAKE_REGISTRY:?}"
@@ -43,6 +44,9 @@ case "$sub" in
 inspect)
 	ref="$1"
 	shift
+	if [[ -n "${FAKE_DOCKER_WARN:-}" ]]; then
+		echo "WARNING: $FAKE_DOCKER_WARN" >&2
+	fi
 	if [[ "${FAKE_DOCKER_FAIL:-}" == "auth" ]]; then
 		die "failed to authorize: 401 Unauthorized"
 	fi

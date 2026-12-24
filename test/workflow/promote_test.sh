@@ -31,7 +31,7 @@ setup() {
 	TMP="$(mktemp -d)"
 	export FAKE_REGISTRY="$TMP/registry"
 	export FAKE_DOCKER_LOG="$TMP/docker.log"
-	unset FAKE_DOCKER_FAIL
+	unset FAKE_DOCKER_FAIL FAKE_DOCKER_WARN
 	mkdir -p "$FAKE_REGISTRY/tags" "$FAKE_REGISTRY/images" "$FAKE_REGISTRY/raw" "$TMP/bin"
 	: >"$FAKE_DOCKER_LOG"
 	cp "$HERE/fake-docker.sh" "$TMP/bin/docker"
@@ -214,6 +214,33 @@ test_registry_error_is_not_treated_as_absent() {
 	assert_eq "$rc" 1 "auth failure must be fatal, not 'create'"
 }
 
+test_stderr_warnings_do_not_corrupt_lookups() {
+	export FAKE_DOCKER_WARN="current commit information was not captured"
+	set_tag 1.0.0 "$D_NEW"
+	assert_eq "$(registry_digest "$IMAGE:1.0.0" 2>/dev/null)" "$D_NEW"
+	assert_eq "$(image_label "$IMAGE:1.0.0" org.opencontainers.image.version 2>/dev/null)" 9.9.9
+}
+
+# --- CLI entry point (as invoked by publish.yaml) -------------------------
+
+test_cli_validate_inputs_edge_without_version() {
+	local out
+	out=$(env -u VERSION CHANNEL=edge PRERELEASE=false COMMIT_SHA="$SHA" "$ROOT/.github/scripts/promote.sh" validate-inputs)
+	assert_eq "$out" false
+	out=$(CHANNEL=release VERSION=2.0.0-beta.1 PRERELEASE=false COMMIT_SHA="$SHA" "$ROOT/.github/scripts/promote.sh" validate-inputs)
+	assert_eq "$out" true "SemVer prerelease suffix implies prerelease"
+	! CHANNEL=release VERSION="" PRERELEASE=false COMMIT_SHA="$SHA" "$ROOT/.github/scripts/promote.sh" validate-inputs >/dev/null 2>&1 ||
+		fail "release without version must fail"
+}
+
+test_cli_promote() {
+	local out
+	out=$(IMAGE="$IMAGE" DIGEST="$D_NEW" CHANNEL=edge VERSION="" PRERELEASE=false COMMIT_SHA="$SHA" \
+		"$ROOT/.github/scripts/promote.sh" promote 2>/dev/null)
+	assert_eq "$(tr '\n' ' ' <<<"$out")" "sha-$SHA edge "
+	"$ROOT/.github/scripts/promote.sh" verify-tags "$IMAGE" "$D_NEW" "sha-$SHA" edge 2>/dev/null
+}
+
 # --- latest / floating monotonicity ---------------------------------------
 
 test_latest_newer_version_is_allowed() {
@@ -362,6 +389,18 @@ test_platforms_exact_amd64_arm64_with_attestations() {
 	local out
 	out=$(validate_platforms "$IMAGE" "$D_NEW")
 	assert_eq "$out" "[{\"platform\":\"linux/amd64\",\"arch\":\"amd64\",\"digest\":\"$D_AMD\"},{\"platform\":\"linux/arm64\",\"arch\":\"arm64\",\"digest\":\"$D_ARM\"}]"
+}
+
+test_platforms_real_published_index() {
+	# Raw index of ghcr.io/xmrflipflop/github-runner-autoscaler:0.1.0 as
+	# served by GHCR (buildx output incl. attestation manifests); its sha256
+	# is sha256:56166822f53797440420627e363c4f03fcda563edca57ec0a8b22a2abb6db18c.
+	local real="sha256:56166822f53797440420627e363c4f03fcda563edca57ec0a8b22a2abb6db18c"
+	cp "$HERE/testdata/ghcr-index-0.1.0.json" "$FAKE_REGISTRY/raw/${real#sha256:}.json"
+	local out
+	out=$(validate_platforms "$IMAGE" "$real")
+	assert_eq "$(jq -r '[.[].platform] | join(",")' <<<"$out")" "linux/amd64,linux/arm64"
+	assert_eq "$(jq -r '.[0].digest' <<<"$out")" "sha256:4945059a288dcef05e6f8cdd6df9ce0b72facd2395d05dceb69b23f26ea8bf88"
 }
 
 test_platforms_missing_arm64_fails() {

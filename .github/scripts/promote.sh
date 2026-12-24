@@ -233,14 +233,18 @@ compute_tags() {
 # failure (auth, network, ...), which callers must treat as fatal: an
 # unreadable registry is never interpreted as "tag absent".
 _inspect() {
-	local ref="$1" out rc=0
+	local ref="$1" out errout errfile rc=0
 	shift
-	out=$(docker buildx imagetools inspect "$ref" "$@" 2>&1 </dev/null) || rc=$?
+	# stderr is kept apart so warnings can never corrupt JSON on stdout.
+	errfile=$(mktemp)
+	out=$(docker buildx imagetools inspect "$ref" "$@" 2>"$errfile" </dev/null) || rc=$?
+	errout=$(cat "$errfile")
+	rm -f "$errfile"
 	if ((rc != 0)); then
-		if grep -qiE '(^|[^a-z])(not found|manifest unknown|name unknown)' <<<"$out"; then
+		if grep -qiE '(^|[^a-z])(not found|manifest unknown|name unknown)' <<<"$errout"; then
 			return "$NOT_FOUND"
 		fi
-		err "registry lookup failed for $ref: $out"
+		err "registry lookup failed for $ref: $errout"
 		return 1
 	fi
 	printf '%s\n' "$out"
@@ -464,15 +468,18 @@ _require_env() {
 	done
 }
 
-# Inputs arrive through the environment (checked by _require_env).
+# Inputs arrive through the environment (checked by _require_env). VERSION
+# may be empty or unset (edge channel); validate_inputs decides whether that
+# is acceptable for the channel.
 # shellcheck disable=SC2153
 main() {
 	set -euo pipefail
 	local cmd="${1:-}"
 	shift || true
+	VERSION="${VERSION:-}"
 	case "$cmd" in
 	validate-inputs)
-		_require_env CHANNEL VERSION PRERELEASE COMMIT_SHA
+		_require_env CHANNEL PRERELEASE COMMIT_SHA
 		validate_inputs "$CHANNEL" "$VERSION" "$PRERELEASE" "$COMMIT_SHA"
 		effective_prerelease "$CHANNEL" "$VERSION" "$PRERELEASE"
 		;;
@@ -481,7 +488,7 @@ main() {
 		validate_platforms "$1" "$2"
 		;;
 	promote)
-		_require_env IMAGE DIGEST CHANNEL VERSION COMMIT_SHA PRERELEASE
+		_require_env IMAGE DIGEST CHANNEL COMMIT_SHA PRERELEASE
 		promote "$IMAGE" "$DIGEST" "$CHANNEL" "$VERSION" "$COMMIT_SHA" "$PRERELEASE"
 		;;
 	verify-tags)
