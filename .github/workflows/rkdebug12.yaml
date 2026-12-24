@@ -1,0 +1,22 @@
+name: Debug buildkit daemon apparmor
+on: workflow_dispatch
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends uidmap rootlesskit slirp4netns dbus-user-session >/dev/null 2>&1
+          BASE="$HOME/rdocker"; rm -rf "$BASE"; mkdir -p "$BASE/run" "$BASE/data" "$BASE/state"
+          export XDG_RUNTIME_DIR="$BASE/run"
+          sudo mkdir -p /run/docker && sudo chmod 0777 /run/docker
+          SOCK="$BASE/run/docker.sock"
+          rootlesskit --state-dir="$BASE/state" --copy-up=/run dockerd --host="unix://$SOCK" --data-root="$BASE/data" --exec-root="$BASE/run/exec" --pidfile="$BASE/run/docker.pid" --iptables=false --ip6tables=false --bridge=none >"$BASE/dockerd.log" 2>&1 &
+          for i in $(seq 1 60); do curl -fsS --unix-socket "$SOCK" http://localhost/_ping >/dev/null 2>&1 && break; sleep 1; done
+          echo "== daemon up =="; curl -s --unix-socket "$SOCK" http://localhost/_ping; echo
+          mkdir -p "$BASE/ctx"
+          printf 'FROM alpine:3.20\nRUN echo hi\n' > "$BASE/ctx/Dockerfile"
+          echo "== build with BUILDKIT_APPARMOR_PROFILE=unconfined =="
+          BUILDKIT_APPARMOR_PROFILE=unconfined docker -H "unix://$SOCK" buildx build --progress=plain -t testbuild "$BASE/ctx" 2>&1 | tail -18
+          echo "== exit: $? =="
