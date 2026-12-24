@@ -28,8 +28,10 @@ When idle, only the `docker` and `controller` containers remain.
 
 - Docker Engine with Compose v2 (`docker compose version`).
 - A GitHub App with:
-  - **Repository permissions**: *Administration: Read & write* (needed to
-    create/manage the scale set), *Self-hosted scale sets: Read & write*.
+  - **Repository-level scale sets:** repository permission *Administration:
+    Read & write* (needed to create/manage the scale set).
+  - **Organisation-level scale sets:** organisation permission *Self-hosted
+    runners: Read & write*.
   - Installed on the target repository or organisation.
 - The App private key saved to `secrets/github-app.pem` (mode `0600`).
 - An approved, digest-pinned runner image reference (`RUNNER_IMAGE`).

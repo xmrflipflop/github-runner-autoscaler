@@ -89,8 +89,10 @@ is **not** a hostile multi-tenant sandbox.
 
 - Docker Engine with Compose v2 on the deployment host.
 - A GitHub App with:
-  - **Repository permissions:** *Administration: Read & write*, *Self-hosted
-    scale sets: Read & write*.
+  - **Repository-level scale sets:** repository permission *Administration:
+    Read & write* (*Metadata: Read-only* is granted automatically).
+  - **Organisation-level scale sets:** organisation permission *Self-hosted
+    runners: Read & write*.
   - Installed on the target repository or organisation.
 - The App private key (PEM) available to save into the deployment directory.
 
@@ -132,8 +134,10 @@ services are required.
 ## GitHub App setup
 
 1. Create a GitHub App (Settings → Developer settings → GitHub Apps).
-2. Set repository permissions: *Administration: Read & write* and *Self-hosted
-   scale sets: Read & write* (see [docs/authentication.md](docs/authentication.md)).
+2. Set permissions (see [docs/authentication.md](docs/authentication.md)):
+   repository permission *Administration: Read & write* for repository-level
+   scale sets, or organisation permission *Self-hosted runners: Read & write*
+   for organisation-level scale sets.
 3. Generate a private key and download the PEM.
 4. Install the App on the target repository or organisation and note the
    installation ID and client ID.
