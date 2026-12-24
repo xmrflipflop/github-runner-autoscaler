@@ -31,17 +31,27 @@ compromised.** It verifies container-level guarantees only.
 
 ### 2. On the host (infrastructure)
 
-`examples/rootless-dind/verify.sh` inspects the deployed infrastructure:
+`examples/rootless-dind/verify.sh` inspects the deployed infrastructure and
+exits non-zero when any check fails:
 
 - Compose configuration valid, no `build:` directives.
-- Controller: non-root, unprivileged, read-only filesystem, no added
-  capabilities, drops ALL, `no-new-privileges`, no published ports, no host
-  Docker socket mount, no home-directory mounts.
-- DinD: running, no published ports, private socket volume present.
-- Reports the number of managed runner containers (scale-to-zero check).
+- Controller: running, numeric non-root uid and gid, unprivileged, read-only
+  filesystem, `CapDrop` ALL with empty `CapAdd`, `no-new-privileges`, no
+  published ports or host networking, no host Docker socket, only the
+  expected mounts (read-only socket volume, state volume, App key).
+- DinD: running, no published ports, private socket volume present; the
+  nested daemon is reachable, identifies as rootless and has no TCP
+  listener.
+- Every runner on the nested daemon: `managed=true` label, uid 1001,
+  `CapDrop` ALL, empty `CapAdd`, `no-new-privileges`, unprivileged, no
+  published ports; any container on the nested daemon without the
+  ownership label fails.
 
-It validates intended configuration and effective runtime behaviour without
-dumping sensitive configuration.
+A missing controller, DinD container or nested daemon is a failure, not a
+warning. Runner checks on an idle stack are reported as `NOT EXECUTED` and
+counted separately: they are neither passes nor failures. The script is
+ShellCheck-clean and covered by `examples/rootless-dind/verify_test.sh`
+(stubbed `docker`, run in the Security workflow).
 
 ### 3. External Docker inspection (trusted operator)
 
@@ -83,6 +93,54 @@ cosign verify-attestation \
 gh attestation verify --owner xmrflipflop \
   oci:ghcr.io/xmrflipflop/github-runner-autoscaler@sha256:DIGEST
 ```
+
+## Automated test suites
+
+| Suite | Command | What it exercises | Where it runs |
+| - | - | - | - |
+| Unit + race | `go test ./...`, `go test -race ./...` | Capacity accounting, lifecycle graph, event-loop serialisation (real `serve`/event loop goroutines with fakes), ambiguous provisioning, cleanup retries, shutdown ordering, strict-limit probe parsing, API version negotiation, probe ordering, test summary tool | CI on every PR |
+| Integration | `INTEGRATION_REQUIRED=true go test -tags integration ./test/integration/...` | Real container create/label/remove, refusal to remove unmanaged containers, failed-startup cleanup, strict mode (enforced, or refused naming the resource) | `integration.yaml` against the rootless DinD Compose stack started from empty volumes; release gate in `publish.yaml`. Required mode fails on any skip or when nothing executed. |
+| E2E | `go test -tags e2e ./test/e2e/...` | Real GitHub jobs on the official runner image: dispatch and completion, scale to zero, `MAX_RUNNERS` under load, cancellation, controller restart mid-job, stale runner recovery, effective in-runner security controls | `e2e.yaml` (manual `workflow_dispatch`) against a dedicated test installation; see the workflow header for required secrets |
+| Scripts | `bash examples/rootless-dind/verify_test.sh`, `bash test/workflow/promote_test.sh`, `shellcheck` | `verify.sh` decisions; tag promotion guards (immutable tags, `latest` monotonicity, prereleases) | Security and CI workflows; publish gate |
+
+## Claims classification
+
+Each property is classified as:
+
+- **configured**: present in the code or example configuration;
+- **tested**: exercised by an executed automated test (the column names it);
+- **unsupported**: deliberately rejected;
+- **unverified**: implemented, but not yet exercised end to end against
+  real infrastructure.
+
+| Property | Status | Evidence / gap |
+| - | - | - |
+| `MAX_RUNNERS` bounds physical runners, including recovered unknown containers and ambiguous creations | tested (unit, race) | `TestRecoveredUnknownContainersHoldCapacity`, `TestAmbiguousCreateRecoveredThroughLabels`, `TestServeSerialisesConcurrentWork`; E2E `TestMaxConcurrency` unverified |
+| Capacity released only after confirmed container removal | tested (unit) | `TestStartFailureRetainsContainerID`, `TestCleanupRetryOnRedeliveredCompletion`, `TestDrainRetainsUnconfirmedCleanup` |
+| Unknown runners never resolved from container age | tested (unit) | `TestReconcileNeverResolvesUnknownFromStartTime` |
+| Serialised lifecycle decisions, no shared mutable tracker state | tested (unit, race) | `TestServeSerialisesConcurrentWork`, `TestGetReturnsSnapshot` |
+| Continuous reconciliation of capacity and pending cleanup | tested (unit) | `TestTickRetriesProvisioningWithoutNewMessages`, `TestTickRetriesCleanupOfRunningContainer` |
+| Reconcile loop stopped before shutdown state is written | tested (unit) | `TestServeJoinsEventLoopBeforeDrain` |
+| Controller accepts current Docker daemons (API negotiated down) | tested (unit + real Docker 29.9.1 API) | `TestVerifyDaemonAcceptsNewerDaemon`; manual check against a real daemon |
+| Fresh Compose deployment from empty volumes (init, rootless DinD) | unverified | Asserted by the `integration.yaml` release gate; not yet executed |
+| Container create/remove and ownership labels on a rootless daemon | configured, unverified | Integration suite exists in required mode; first run against the DinD stack pending |
+| Strict mode verifies effective cgroup enforcement | tested (unit); unverified on real daemons | `TestStrictProbe*`; integration `TestStrictModeResourceLimits` logs which outcome the daemon produced |
+| Strict mode on nested rootless DinD without cgroup delegation | unsupported (refused at startup) | Probe names the unenforced resource |
+| Per-runner limits in `aggregate` mode | unsupported (documented) | Only the outer DinD budget applies |
+| Runner hardening (no capabilities, `no-new-privileges`, uid 1001, unprivileged) | configured, tested (unit HostConfig); in-runner effect unverified | `TestRunnerHostConfig*`; E2E `TestRunnerSecurity` and `security-validation.yaml` not yet executed |
+| A real GitHub Actions job runs on the hardened runner container | unverified | E2E `TestDispatchAndJobCompletion` not yet executed |
+| Plaintext TCP Docker endpoints | unsupported (rejected) | `TestNewDockerClientRejectsPlaintextTCP` |
+| `verify.sh` detects misconfiguration | tested (stubbed docker); unverified on a real stack | `verify_test.sh` (46 cases) |
+| Image built once, scanned per platform, signed, attested and verified before promotion | configured, unverified | `publish.yaml` has not run since the rewrite |
+| Promotion guards (immutable tags, `latest` monotonicity, prereleases) | tested (script) | `test/workflow/promote_test.sh` (34 cases) |
+| Anonymous GHCR pull of promoted tags | configured, unverified | Final step of `publish.yaml`; depends on the package staying public |
+| Renovate tracks example image tags and digests | configured, validated | `renovate-config-validator --strict` and a local extract dry run; requires the Mend Renovate App to be installed |
+
+**Production readiness is not claimed** until (a) the release gate has
+validated a fresh Compose deployment with empty volumes and (b) a real GitHub
+Actions workflow has executed successfully on the hardened runner container
+(E2E or the example workflows). Until then, treat the rows marked
+*unverified* as open.
 
 ## Ephemeral state validation
 
@@ -133,3 +191,28 @@ long-running job. Cancel it, then verify:
 Use validation as evidence of the controls described in the threat model,
 not as a substitute for isolation boundaries where stronger guarantees are
 required.
+## Appendix: second-round review evidence log
+
+For each review item: the fix, the regression test and why it fails against
+the previous implementation, the execution result, and what remains
+unverified. "Old" results were obtained by running equivalent tests against
+the previous commit (`820b042`).
+
+| # | Fix | Regression test (old result) | Execution result | Remaining limitations |
+| - | - | - | - | - |
+| 1 | Compose `init` runs as root with only CHOWN/FOWNER, no network, read-only; sets socket/state volume roots to 1000:1000 0700; no `0777` | `integration.yaml` release gate asserts init exits 0, DinD healthy, ownership/modes and rootless daemon from empty volumes (old init ran as uid 1000 and could not chmod root-owned volumes) | Workflow passes actionlint; compose config validates | Not executed; needs a Docker host. Ubuntu 23.10+ runners need `kernel.apparmor_restrict_unprivileged_userns=0` (set by the job) |
+| 2 | Probe ordering pull→create→start→wait→exit 0, remove deferred last; errors name the failed stage; AppArmor only when the message matches | `test/integration/probe` `TestRunOrdering` etc. (old ordering: all 6 cases fail with remove before start) | Pass | — |
+| 3 | `INTEGRATION_REQUIRED=true` turns skips into failures; `test/tools/testsummary` reports counts and fails on zero executed or any skip; gate runs against the DinD Compose stack | Required mode with no daemon: 6 tests fail with the cause (old: silently skipped) | Verified locally without a daemon | Gate itself not yet executed |
+| 4 | `MAX_RUNNERS` bounds `Tracker.Physical()` | `TestRecoveredUnknownContainersHoldCapacity` (old: "2 runners were created" with two unknown containers at MAX_RUNNERS=2) | Pass | — |
+| 5 | Removed unknown→idle inference from start time | `TestReconcileNeverResolvesUnknownFromStartTime` (old: "phase = idle") | Pass | Unknown idle runners stay until GitHub assigns them a job or they exit |
+| 6 | Single event loop; tracker returns copies | `TestServeSerialisesConcurrentWork` under `-race` (old concurrent Scale + reconcile: 6 data races, read of `ContainerID` at `reconcileDocker` vs write in `scaleTo`) | Pass with `-race -count=3` | — |
+| 7 | Tick reconciles capacity, retries all cleaning records with bounded backoff, loop joined before drain; removal failures no longer returned from `Scale` (which stops the scaleset listener) | `TestTickRetriesProvisioningWithoutNewMessages`, `TestTickRetriesCleanupOfRunningContainer` (old: running cleaning container never retried), `TestServeJoinsEventLoopBeforeDrain`, `TestCleanupRetryOnRedeliveredCompletion` (old: error returned from Scale) | Pass | — |
+| 8 | `CreateRunner` returns the ID on start failure; known IDs removed with confirmation; ID-less failures hold capacity until labels resolve them; drain keeps unconfirmed cleanups | `TestStartFailureRetainsContainerID`, `TestCreateRunnerStartFailureReturnsContainerID`, `TestAmbiguousCreateRecoveredThroughLabels`, `TestDrainRetainsUnconfirmedCleanup` (old drain: "unconfirmed cleanup dropped") | Pass | — |
+| 9 | Push once to a unique candidate tag, assert platforms, Trivy per platform digest, sign, SPDX + provenance attestations, verify, promote the same digest | Workflow structure; guard tests | actionlint clean | Workflow not yet executed |
+| 10 | Consumer tags created only by the final `promote` job via `.github/scripts/promote.sh` | `promote_test.sh` `promote_conflict_writes_nothing` | 34/34 pass; 5 fail with guards disabled | Not yet executed in CI |
+| 11 | `COMMIT_SHA` resolved once; immutable-tag and `latest` monotonicity guards; prerelease handling; anonymous pull + verify | `promote_test.sh` (immutable digest conflict, semver-older latest, prerelease tags) | Pass | Anonymous pull requires a public package |
+| 12 | Renovate custom managers for `.env.example` images (`tag@digest`), `examples/` un-ignored, `chore(deps)` → patch via Release Please changelog section | `renovate-config-validator --strict` (old config: invalid `matchManagers: ["docker"]`); local extract dry run lists runner, DinD and controller images and Dockerfile ARG images | Pass | Mend Renovate App must be installed; PR titles not observed |
+| 13 | Strict probe reads effective cgroup limits inside a probe container; image ensured first | `TestStrictProbeDetectsUnenforcedLimits` (each resource), `TestStrictProbePullsMissingImage`; integration `TestStrictModeResourceLimits` (old: HostConfig echo accepted) | Unit pass | Not yet run on a real daemon |
+| 14 | Real E2E suite (7 tests) and opt-in `e2e.yaml`; no unconditional skips | Offline `TestUnit*` helpers; live tests fail on missing prerequisites once opted in | Offline tests pass | Never executed against GitHub; requires a dedicated test installation |
+| 15 | `verify.sh` rewritten, ShellCheck-clean, stubbed test harness, ShellCheck in CI | `verify_test.sh` (old script: exited after two lines on any stack; with `-e` removed it passed a stack with a root controller, host socket and non-rootless daemon) | 46/46 pass | Not yet run against a real stack |
+| — | API version check uses the negotiated version | `TestVerifyDaemonAcceptsNewerDaemon`; real Docker 29.9.1 daemon (old: "negotiated Docker API version \"1.56\" is outside the supported range") | Pass | Found while implementing; outside the original review |

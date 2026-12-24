@@ -107,8 +107,14 @@ bash test/workflow/promote_test.sh
 - Unit tests: `go test ./...`
 - Publish promotion guards: `bash test/workflow/promote_test.sh`
 - Race tests: `make test-race`
-- Integration tests (require a rootless Docker daemon): `make test-integration`
-- E2E tests (require a dedicated GitHub test installation): `make test-e2e`
+- Integration tests (require a rootless Docker daemon): `make test-integration`.
+  Set `INTEGRATION_REQUIRED=true` to turn every skip into a failure (CI and
+  the release gate always do).
+- E2E tests (require a dedicated GitHub test installation): `make test-e2e`.
+  The live tests skip when no `E2E_*` variable is set; once any is set (or
+  `E2E_REQUIRED=true`), missing prerequisites fail. The contract is
+  documented in `test/e2e/e2e_test.go` and `.github/workflows/e2e.yaml`.
+  Offline helper tests: `go test -tags e2e -run TestUnit ./test/e2e/...`.
 
 Privileged and E2E tests must never run against shared or sensitive
 infrastructure; use a dedicated disposable environment.

@@ -11,7 +11,9 @@ with rootless DinD (default) or an external rootless daemon.
 
 ## Key upstream facts (verified 2026-12)
 
-- `github.com/actions/scaleset` **v0.5.0** is the pinned release. Its API:
+- `github.com/actions/scaleset` **v0.5.0** is the pinned release. In its
+  `listener`, an error returned from `Scale` stops `Listener.Run` (the
+  message is redelivered only after a restart). Its API:
   `NewClientWithGitHubApp`, `EnsureScaleSet` pattern via
   `GetRunnerScaleSet`/`CreateRunnerScaleSet`, `MessageSessionClient`,
   `GenerateJitRunnerConfig`, and the `listener` package (`listener.New`,
@@ -151,12 +153,34 @@ go mod verify
   other workflows.
 - `.github/workflows/edge.yaml` publishes the `edge` + `sha-<sha>` tags on
   push to `main` (trusted branches only; never from fork PR code).
-- `publish.yaml` builds the image ONCE, runs the validation gate (unit, race,
-  integration, govulncheck, Trivy), signs with Cosign (keyless OIDC),
-  generates SBOM + provenance attestations, and only then promotes the SAME
-  immutable digest to version tags and `latest`. `latest` is updated only for
-  successful non-prerelease releases; a concurrency group serialises publishes
-  so `latest` cannot be overwritten out of order.
+- `publish.yaml` job graph: `prepare` (resolve `COMMIT_SHA` once; it must
+  equal `github.sha`) -> `test` + `integration` (reusable
+  `integration.yaml`, `required: true`, against the rootless DinD Compose
+  stack) -> `build` (push ONCE to `candidate-<sha>-<run_id>-<attempt>`,
+  assert exactly linux/amd64 + linux/arm64) -> `scan` (Trivy per platform
+  digest) -> `sign` (Cosign keyless, syft SPDX attestations, build
+  provenance) -> `verify` (cosign verify / verify-attestation, gh
+  attestation verify) -> `promote` (`.github/scripts/promote.sh`:
+  `imagetools create` from the digest; then anonymous pull + verify).
+  No consumer tag exists before `promote`.
+- Promotion guards (tested by `test/workflow/promote_test.sh`): immutable
+  `sha-<sha>`/`<version>` tags never move to a different digest (except
+  `sha-<sha>` already built from the same commit by the other channel);
+  `latest`/`<major>`/`<major.minor>` are never moved to a semver-older
+  version (skipped with a warning for backports); prereleases (also
+  detected from a SemVer suffix) get only `<version>`. Concurrency groups
+  are per channel (`publish-image-<channel>`) so an edge publish cannot
+  cancel a queued release.
+- Integration gate: `INTEGRATION_REQUIRED=true` turns every skip into a
+  failure; `test/tools/testsummary` fails when nothing executed or anything
+  skipped. The Compose `init` service runs as root with only CHOWN/FOWNER,
+  no network, and sets the socket/state volume roots to 1000:1000 0700.
+- Renovate tracks `examples/*/.env.example` images in `image:tag@digest`
+  form (config:recommended ignores `examples/` by default; `ignorePaths`
+  overrides it). Runtime dependency PRs use `chore(deps)`, which
+  `release-please-config.json` maps to a visible "Dependencies" section
+  (patch release); Actions/CI-only bumps use `ci(deps)` and never release.
+  The Mend Renovate GitHub App must be installed; config alone never runs.
 - All GitHub Actions are pinned to full commit SHAs. Verify with actionlint.
 - Dependency updates use **Renovate** (`renovate.json`), not Dependabot.
 - The old tag-based `.github/workflows/release.yaml` was removed; do not
@@ -166,5 +190,8 @@ go mod verify
 
 - No usable Docker daemon for builds: sandbox lacks user namespaces and
   iptables/nftables permissions, so rootless dockerd and buildkit mounts
-  fail. Image builds and integration tests must run in CI or a proper host.
+  fail (a daemon answers `docker info` but cannot extract image layers).
+  Image builds, Compose, integration and E2E tests must run in CI or a
+  proper host.
+- Go is not on PATH: use `export PATH=$HOME/sdk/go1.27.5/bin:$HOME/go/bin:$PATH`.
 - `gh` CLI is authenticated as `xmrflipflop` with repo/workflow scopes.

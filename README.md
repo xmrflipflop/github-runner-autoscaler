@@ -10,6 +10,17 @@ execution without Kubernetes.
 > official `ghcr.io/actions/actions-runner` image, but is maintained
 > independently.
 
+## Project status
+
+The controller and its deployment examples are under active hardening. Unit,
+race and script tests run on every change; the Docker integration gate and
+the end-to-end suite against real GitHub jobs are implemented but **have not
+yet completed a run**, and the rewritten image publishing pipeline has not
+yet published a release. Production readiness is not claimed until a fresh
+Compose deployment and a real workflow on the hardened runner have been
+validated. See the [claims classification](docs/security-validation.md#claims-classification)
+for what is configured, tested, unsupported and unverified.
+
 ## Why?
 
 - **Ephemeral by construction.** Every job gets a freshly provisioned runner
@@ -66,7 +77,7 @@ When idle, only the `docker` and `controller` containers remain running.
 | Docker API | Private Unix socket or mTLS only; plaintext TCP rejected; no host socket mounted anywhere |
 | Rootless enforcement | Controller refuses to start against a non-rootless daemon by default |
 | Image integrity | Runner image must be a digest reference when `REQUIRE_RUNNER_IMAGE_DIGEST=true` |
-| Capacity | Hard `MAX_RUNNERS` limit; in-flight provisioning counted; duplicate messages cannot cause runaway creation |
+| Capacity | Hard `MAX_RUNNERS` limit on runner containers that exist or may exist (including ambiguous creations and recovered containers of unknown state); capacity released only after confirmed removal; all lifecycle decisions serialised in one event loop |
 | Ownership | Every managed container carries `io.github-runner-autoscaler.*` labels; unmanaged resources are never deleted |
 | Secrets | Redaction registry scrubs keys, tokens and JIT configs from logs and errors |
 
@@ -187,8 +198,10 @@ docker run --rm ghcr.io/xmrflipflop/github-runner-autoscaler@sha256:... --versio
 
 ```bash
 # Inside a runner (workflow): examples/workflows/security-validation.yaml
-# On the host: examples/rootless-dind/verify.sh
-# Full procedures: docs/security-validation.md
+# On the host: examples/rootless-dind/verify.sh (non-zero exit on any failure)
+# Integration (rootless daemon): INTEGRATION_REQUIRED=true make test-integration
+# End to end (dedicated GitHub test installation): make test-e2e
+# Full procedures and test suites: docs/security-validation.md
 ```
 
 ## Release process and image publishing
@@ -219,25 +232,35 @@ All images are multi-platform (`linux/amd64`, `linux/arm64`) and published to
    using its outputs. (GitHub does not let a `GITHUB_TOKEN`-created tag trigger
    another workflow, so publishing is invoked explicitly rather than relying
    on a tag-push trigger.)
-4. `publish.yaml` builds the image **once**, runs the validation gate
-   (unit, race, integration, govulncheck, Trivy), signs it with Cosign
-   (keyless, GitHub OIDC), generates SBOM and provenance attestations, and
-   only then promotes the **same immutable digest** to the version tags and
-   `latest`.
+4. `publish.yaml` runs the validation gate (unit, race, govulncheck, source
+   scan, and the integration suite in required mode against the rootless
+   DinD Compose stack), pushes the image **once** to a unique candidate tag,
+   checks it contains exactly `linux/amd64` and `linux/arm64`, scans each
+   platform with Trivy, signs it with Cosign (keyless, GitHub OIDC), attaches
+   SPDX SBOM and build provenance attestations, verifies the signature and
+   attestations, and only then promotes the **same immutable digest** to the
+   consumer tags.
 
 ### Security properties
 
 - Images are **never** published from untrusted pull request code: the
   publishing workflows have no `pull_request` trigger and run only on trusted
   branches.
-- `latest` and version tags are updated **only after** every validation and
-  signing step succeeds; any failure leaves the previous digest untouched.
-- Pre-releases never overwrite `latest`.
-- A concurrency group serialises publishes so an older release can never
-  overwrite `latest` out of order.
+- No consumer tag exists before every validation, signing and verification
+  step succeeds; any failure leaves the previous tags untouched.
+- Immutable tags (`sha-<sha>`, `<version>`) are never moved to a different
+  digest; `latest`, `<major>` and `<major.minor>` are never moved to an older
+  version; pre-releases get only their exact version tag. These guards are
+  covered by `test/workflow/promote_test.sh`.
+- Publishes are serialised per channel.
 - All GitHub Actions are pinned to full commit SHAs; workflow permissions are
-  least-privilege.
-- Published images are publicly pullable from GHCR without authentication.
+  least-privilege per job.
+- The final publish step verifies the promoted tags can be pulled and their
+  signatures verified without credentials (requires the GHCR package to be
+  public).
+
+The rewritten pipeline has not yet completed a publish; see the
+[claims classification](docs/security-validation.md#claims-classification).
 
 ### Verifying an image
 
@@ -259,7 +282,10 @@ Previous immutable digests remain available for rollback (see
 ### Dependency management
 
 [Renovate](renovate.json) proposes dependency updates (Go modules, GitHub
-Actions, Docker base images) as reviewable pull requests. Approved updates
+Actions, Docker base images and the image pins in the example `.env.example`
+files) as reviewable pull requests. It runs only when the Mend Renovate
+GitHub App is installed on the repository; see
+[docs/upgrades.md](docs/upgrades.md). Approved updates
 flow into subsequent releases through the normal Conventional Commit flow.
 Images are never deployed to consumer infrastructure automatically.
 
