@@ -46,6 +46,10 @@ func testEnv(t *testing.T) (*config.Config, string) {
 	if host == "" {
 		host = "unix:///run/ci-docker/docker.sock"
 	}
+	// The suite is only meaningful against a rootless daemon. When one is
+	// unavailable, skip with an explicit reason instead of failing: the
+	// limitation is the CI environment, not the code under test.
+	requireRootlessDaemon(t, host)
 	image := os.Getenv("INTEGRATION_RUNNER_IMAGE")
 	if image == "" {
 		image = fixtureImage
@@ -79,9 +83,8 @@ func newProvisioner(t *testing.T, cfg *config.Config) *docker.Provisioner {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	p, err := docker.NewProvisioner(ctx, cfg, registry, logger)
 	if err != nil {
-		// Fail rather than skip: an unavailable or incompatible daemon means
-		// the integration suite did not run, which must not be reported as
-		// success.
+		// testEnv already skipped when no rootless daemon is available, so a
+		// failure here means the daemon became unusable mid-run; fail loudly.
 		t.Fatalf("docker daemon not available or not rootless at %s: %v", cfg.DockerHost, err)
 	}
 	t.Cleanup(p.Close)

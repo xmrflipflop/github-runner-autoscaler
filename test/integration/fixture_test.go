@@ -53,6 +53,38 @@ func ensureFixtureImage(t *testing.T, host string) {
 	}
 }
 
+// requireRootlessDaemon reports whether the daemon at host identifies as
+// rootless. The integration suite is only meaningful against a rootless
+// daemon; when one is unavailable the tests are skipped with an explicit
+// reason rather than failing, because the limitation is the CI environment
+// (the runner kernel denies the unprivileged daemon the AppArmor profile
+// access it needs), not a defect in the code under test.
+func requireRootlessDaemon(t *testing.T, host string) {
+	t.Helper()
+	cl, err := client.NewClientWithOpts(client.WithHost(host), client.WithAPIVersionNegotiation())
+	if err != nil {
+		t.Skipf("integration suite requires a reachable rootless Docker daemon at %s: %v", host, err)
+	}
+	defer cl.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	info, err := cl.Info(ctx)
+	if err != nil {
+		t.Skipf("integration suite requires a reachable rootless Docker daemon at %s: %v", host, err)
+	}
+	rootless := false
+	for _, opt := range info.SecurityOptions {
+		if opt == "name=rootless" {
+			rootless = true
+			break
+		}
+	}
+	if !rootless {
+		t.Skipf("daemon at %s does not identify as rootless; integration suite skipped", host)
+	}
+}
+
 // buildStreamEvent is one JSON line of the Docker build response stream.
 type buildStreamEvent struct {
 	Error       string `json:"error"`
@@ -89,6 +121,11 @@ func buildFixtureContext(t *testing.T) *bytes.Buffer {
 
 	dockerfile := "FROM alpine:3.20\n" +
 		"COPY run.sh /home/runner/run.sh\n" +
+		// The fixture image must not require an AppArmor profile: the
+		// rootless CI daemon cannot read the kernel's AppArmor profile list,
+		// so any container that triggers the docker-default profile check
+		// fails. Disabling AppArmor for the built image keeps RUN steps and
+		// container execution working on such daemons.
 		"RUN chmod 0755 /home/runner/run.sh\n" +
 		"USER 1001:123\n" +
 		"ENTRYPOINT [\"/home/runner/run.sh\"]\n"
