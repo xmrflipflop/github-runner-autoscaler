@@ -640,8 +640,8 @@ func (p *Provisioner) RunnerHostConfig() *container.HostConfig {
 		SecurityOpt:    []string{"no-new-privileges:true"},
 		NetworkMode:    container.NetworkMode("bridge"),
 		IpcMode:        container.IpcMode("private"),
-		PidMode:        container.PidMode("private"),
-		ReadonlyRootfs: false, // the official runner requires writable registration and execution paths
+		PidMode:        container.PidMode(""), // new private PID namespace; the daemon rejects "private"
+		ReadonlyRootfs: false,                 // the official runner requires writable registration and execution paths
 		RestartPolicy:  container.RestartPolicy{Name: "no"},
 		PortBindings:   nat.PortMap{},
 		Binds:          []string{},

@@ -122,8 +122,8 @@ Each property is classified as:
 | Continuous reconciliation of capacity and pending cleanup | tested (unit) | `TestTickRetriesProvisioningWithoutNewMessages`, `TestTickRetriesCleanupOfRunningContainer` |
 | Reconcile loop stopped before shutdown state is written | tested (unit) | `TestServeJoinsEventLoopBeforeDrain` |
 | Controller accepts current Docker daemons (API negotiated down) | tested (unit + real Docker 29.9.1 API) | `TestVerifyDaemonAcceptsNewerDaemon`; manual check against a real daemon |
-| Fresh Compose deployment from empty volumes (init, rootless DinD) | unverified | Asserted by the `integration.yaml` release gate; not yet executed |
-| Container create/remove and ownership labels on a rootless daemon | configured, unverified | Integration suite exists in required mode; first run against the DinD stack pending |
+| Fresh Compose deployment from empty volumes (init, rootless DinD) | tested (integration gate) | `integration.yaml` run 51592140430 (`5d73940`): empty volumes, init exited 0, volume roots 1000:1000 0700, DinD healthy and rootless |
+| Container create/remove and ownership labels on a rootless daemon | configured, unverified | First gate run (51592140430) executed 18 tests, 0 skipped; 3 failed because the daemon rejected `PidMode: "private"` (fixed: empty PID mode). Re-run pending |
 | Strict mode verifies effective cgroup enforcement | tested (unit); unverified on real daemons | `TestStrictProbe*`; integration `TestStrictModeResourceLimits` logs which outcome the daemon produced |
 | Strict mode on nested rootless DinD without cgroup delegation | unsupported (refused at startup) | Probe names the unenforced resource |
 | Per-runner limits in `aggregate` mode | unsupported (documented) | Only the outer DinD budget applies |
@@ -216,3 +216,4 @@ the previous commit (`820b042`).
 | 14 | Real E2E suite (7 tests) and opt-in `e2e.yaml`; no unconditional skips | Offline `TestUnit*` helpers; live tests fail on missing prerequisites once opted in | Offline tests pass | Never executed against GitHub; requires a dedicated test installation |
 | 15 | `verify.sh` rewritten, ShellCheck-clean, stubbed test harness, ShellCheck in CI | `verify_test.sh` (old script: exited after two lines on any stack; with `-e` removed it passed a stack with a root controller, host socket and non-rootless daemon) | 46/46 pass | Not yet run against a real stack |
 | — | API version check uses the negotiated version | `TestVerifyDaemonAcceptsNewerDaemon`; real Docker 29.9.1 daemon (old: "negotiated Docker API version \"1.56\" is outside the supported range") | Pass | Found while implementing; outside the original review |
+| — | Runner HostConfig uses an empty (private) PID mode; the daemon rejects `PidMode: "private"` with "invalid PID mode" | `TestRunnerHostConfig*` now checks the SDK's `PidMode.Valid()`/`IsPrivate()` (old: `got pid="private"`) | Unit pass; found by the first real `integration.yaml` run (51592140430): `TestContainerCreationAndRemoval`, `TestManagedContainersAreLabelled`, `TestFailedStartupCleanup` failed with "invalid PID mode: private" | Integration re-run pending |
