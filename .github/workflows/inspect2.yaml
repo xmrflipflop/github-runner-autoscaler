@@ -1,0 +1,16 @@
+name: Inspect rootless options
+on: workflow_dispatch
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "== apt policy docker-ce =="
+          apt-cache policy docker-ce 2>/dev/null | head
+          echo "== check rootless package =="
+          apt-cache search rootless 2>/dev/null | head
+          echo "== docker-ce contents for setuptool =="
+          apt-file list docker-ce 2>/dev/null | grep -i rootless || echo "apt-file not available"
+          echo "== uidmap/rootlesskit present? =="
+          which rootlesskit uidmap newuidmap newgidmap 2>&1
+          dpkg -l | grep -iE "uidmap|rootlesskit|slirp4netns" || echo "none of uidmap/rootlesskit/slirp4netns"
