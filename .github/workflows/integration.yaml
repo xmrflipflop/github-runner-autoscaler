@@ -33,12 +33,17 @@ jobs:
         run: |
           # GitHub's ubuntu-latest images ship a rootful daemon; the
           # integration suite requires a rootless one. Install rootless
-          # docker and point DOCKER_HOST at its socket.
-          dockerd-rootless-setuptool.sh install || true
-          systemctl --user start docker || true
+          # docker and point DOCKER_HOST at its socket. Failures here are
+          # fatal: a suite that cannot reach its daemon must not report
+          # success.
+          dockerd-rootless-setuptool.sh install
+          systemctl --user start docker
           echo "DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock" >> "$GITHUB_ENV"
 
       - name: Run integration tests
         run: go test -tags integration -count=1 -timeout 15m ./test/integration/...
         env:
-          INTEGRATION_RUNNER_IMAGE: docker.io/library/alpine:3.20
+          # The suite builds a compatible fixture image locally (with
+          # /home/runner/run.sh) when this is unset. Set it to run against
+          # the digest-pinned official runner image instead.
+          INTEGRATION_RUNNER_IMAGE: ""

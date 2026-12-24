@@ -67,16 +67,21 @@ docker inspect <runner> --format '{{.HostConfig.PortBindings}}'
 Verify release images before deployment:
 
 ```bash
-# Signature (keyless, GitHub OIDC).
+# Signature (keyless, GitHub OIDC). Restricted to the trusted publishing
+# workflow so a signature from any other workflow is rejected.
 cosign verify \
   --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp='https://github.com/xmrflipflop/github-runner-autoscaler/' \
+  --certificate-identity='https://github.com/xmrflipflop/github-runner-autoscaler/.github/workflows/publish.yaml@refs/heads/main' \
   ghcr.io/xmrflipflop/github-runner-autoscaler@sha256:DIGEST
 
 # Provenance attestation.
 cosign verify-attestation \
   --type https://slsa.dev/provenance/v1 \
   ghcr.io/xmrflipflop/github-runner-autoscaler@sha256:DIGEST
+
+# Alternatively, verify the build provenance with the GitHub CLI.
+gh attestation verify --owner xmrflipflop \
+  oci:ghcr.io/xmrflipflop/github-runner-autoscaler@sha256:DIGEST
 ```
 
 ## Ephemeral state validation

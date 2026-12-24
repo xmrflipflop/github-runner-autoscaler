@@ -21,6 +21,8 @@ const (
 	PhaseIdle         Phase = "idle"
 	PhaseRunning      Phase = "running"
 	PhaseCleaning     Phase = "cleaning"
+	PhaseFailed       Phase = "failed"
+	PhaseUnknown      Phase = "unknown"
 )
 
 // String returns the phase as a string.

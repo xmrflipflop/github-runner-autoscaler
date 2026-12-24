@@ -191,6 +191,78 @@ docker run --rm ghcr.io/xmrflipflop/github-runner-autoscaler@sha256:... --versio
 # Full procedures: docs/security-validation.md
 ```
 
+## Release process and image publishing
+
+Releases are fully automated with [Release Please](https://github.com/googleapis/release-please-action)
+and [Conventional Commits](https://www.conventionalcommits.org/). No manual
+Git tags are created.
+
+### Tagging strategy
+
+| Tag | Meaning | Updated by |
+| - | - | - |
+| `edge` | Latest successfully validated build from `main`. | `edge.yaml` (push to main) |
+| `sha-<full-commit-sha>` | Traceable development build. | `edge.yaml` and release publishes |
+| `latest` | Latest successfully validated **stable** release. | Release publish (stable only) |
+| `0.1.0`, `0.1`, `0` | Semantic version tags. | Release publish |
+
+All images are multi-platform (`linux/amd64`, `linux/arm64`) and published to
+`ghcr.io/xmrflipflop/github-runner-autoscaler`.
+
+### How a release happens
+
+1. Conventional commits (`feat:`, `fix:`, `feat!:` …) land on `main`.
+2. `release-please.yaml` opens/updates a **release pull request** that bumps
+   the version and maintains `CHANGELOG.md`.
+3. Merging the release PR makes Release Please create the Git tag and GitHub
+   release, then **directly invokes** the reusable `publish.yaml` workflow
+   using its outputs. (GitHub does not let a `GITHUB_TOKEN`-created tag trigger
+   another workflow, so publishing is invoked explicitly rather than relying
+   on a tag-push trigger.)
+4. `publish.yaml` builds the image **once**, runs the validation gate
+   (unit, race, integration, govulncheck, Trivy), signs it with Cosign
+   (keyless, GitHub OIDC), generates SBOM and provenance attestations, and
+   only then promotes the **same immutable digest** to the version tags and
+   `latest`.
+
+### Security properties
+
+- Images are **never** published from untrusted pull request code: the
+  publishing workflows have no `pull_request` trigger and run only on trusted
+  branches.
+- `latest` and version tags are updated **only after** every validation and
+  signing step succeeds; any failure leaves the previous digest untouched.
+- Pre-releases never overwrite `latest`.
+- A concurrency group serialises publishes so an older release can never
+  overwrite `latest` out of order.
+- All GitHub Actions are pinned to full commit SHAs; workflow permissions are
+  least-privilege.
+- Published images are publicly pullable from GHCR without authentication.
+
+### Verifying an image
+
+```bash
+# Verify the Cosign signature (restricted to the trusted publishing workflow).
+cosign verify \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity='https://github.com/xmrflipflop/github-runner-autoscaler/.github/workflows/publish.yaml@refs/heads/main' \
+  ghcr.io/xmrflipflop/github-runner-autoscaler@sha256:<digest>
+
+# Verify the build provenance attestation.
+gh attestation verify --owner xmrflipflop \
+  oci:ghcr.io/xmrflipflop/github-runner-autoscaler@sha256:<digest>
+```
+
+Previous immutable digests remain available for rollback (see
+[docs/upgrades.md](docs/upgrades.md)).
+
+### Dependency management
+
+[Renovate](renovate.json) proposes dependency updates (Go modules, GitHub
+Actions, Docker base images) as reviewable pull requests. Approved updates
+flow into subsequent releases through the normal Conventional Commit flow.
+Images are never deployed to consumer infrastructure automatically.
+
 ## Upgrade and rollback
 
 See [docs/upgrades.md](docs/upgrades.md). In short: update `CONTROLLER_IMAGE`

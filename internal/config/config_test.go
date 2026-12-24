@@ -7,6 +7,12 @@ import (
 	"testing"
 )
 
+// Shared Docker host fixtures used across validation tests.
+const (
+	plainTCP = "tcp://docker:2375"
+	tlsHost  = "tls://docker:2376"
+)
+
 func validEnv(t *testing.T) Env {
 	t.Helper()
 	dir := t.TempDir()
@@ -84,7 +90,8 @@ func TestLoadValidationFailures(t *testing.T) {
 		{"tag runner image rejected", func(e Env) { e["RUNNER_IMAGE"] = "ghcr.io/actions/actions-runner:latest" }, "digest"},
 		{"negative max runners", func(e Env) { e["MAX_RUNNERS"] = "-1" }, "MAX_RUNNERS"},
 		{"min above max", func(e Env) { e["MIN_IDLE_RUNNERS"] = "5"; e["MAX_RUNNERS"] = "2" }, "MIN_IDLE_RUNNERS"},
-		{"tcp docker host rejected", func(e Env) { e["DOCKER_HOST"] = "tcp://docker:2375" }, "plaintext TCP"},
+		{"tcp docker host rejected", func(e Env) { e["DOCKER_HOST"] = plainTCP }, "DOCKER_TLS_VERIFY"},
+		{"tls host without verify rejected", func(e Env) { e["DOCKER_HOST"] = tlsHost }, "DOCKER_TLS_VERIFY"},
 		{"strict mode without limits", func(e Env) { e["RUNNER_RESOURCE_LIMIT_MODE"] = "strict" }, "strict requires"},
 		{"invalid limit mode", func(e Env) { e["RUNNER_RESOURCE_LIMIT_MODE"] = "whatever" }, "RUNNER_RESOURCE_LIMIT_MODE"},
 		{"negative runner memory", func(e Env) { e["RUNNER_MEMORY_MIB"] = "-5" }, "must not be negative"},
@@ -162,19 +169,34 @@ func TestHasDigest(t *testing.T) {
 }
 
 func TestValidateDockerHost(t *testing.T) {
-	cases := map[string]bool{
-		"unix:///run/ci-docker/docker.sock": true,
-		"unix:///custom/path.sock":          true,
-		"tls://docker:2376":                 true,
-		"tcp://docker:2375":                 false,
-		"tcp4://docker:2375":                false,
-		"ssh://user@host":                   false,
-		"":                                  false,
+	dir := t.TempDir()
+	for _, f := range []string{"ca.pem", "cert.pem", "key.pem"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for host, want := range cases {
-		err := validateDockerHost(host)
-		if (err == nil) != want {
-			t.Errorf("validateDockerHost(%q) err=%v, want allowed=%v", host, err, want)
+	cases := []struct {
+		host     string
+		verify   string
+		certPath string
+		want     bool
+	}{
+		{"unix:///run/ci-docker/docker.sock", "", "", true},
+		{"unix:///custom/path.sock", "", "", true},
+		{tlsHost, "1", dir, true},
+		{"tcp://docker:2376", "1", dir, true},
+		{plainTCP, "", "", false},             // plaintext rejected
+		{plainTCP, "1", "", false},            // no cert path
+		{"tcp4://docker:2375", "", "", false}, // plaintext rejected
+		{tlsHost, "", "", false},              // no verify
+		{tlsHost, "1", "/nonexistent", false}, // missing certs
+		{"ssh://user@host", "", "", false},
+		{"", "", "", false},
+	}
+	for _, tc := range cases {
+		err := validateDockerHost(tc.host, tc.verify, tc.certPath)
+		if (err == nil) != tc.want {
+			t.Errorf("validateDockerHost(%q, verify=%q, certs=%q) err=%v, want allowed=%v", tc.host, tc.verify, tc.certPath, err, tc.want)
 		}
 	}
 }

@@ -87,8 +87,10 @@ func New(ctx context.Context, cfg *config.Config, registry *security.SecretRegis
 
 // EnsureScaleSet discovers an existing scale set by name within the
 // configured runner group, or creates it when absent. It validates the
-// returned scale set's runner group and labels. Existing scale sets are
-// never deleted or recreated automatically.
+// returned scale set's runner group, labels and runner update policy against
+// the configured expectations. Existing scale sets are never deleted or
+// recreated automatically; a mismatch fails closed so a changed or foreign
+// scale set is never adopted silently.
 func (c *Client) EnsureScaleSet(ctx context.Context, cfg *config.Config) (*scaleset.RunnerScaleSet, error) {
 	groupID, err := c.runnerGroupID(ctx, cfg.RunnerGroup)
 	if err != nil {
@@ -97,10 +99,8 @@ func (c *Client) EnsureScaleSet(ctx context.Context, cfg *config.Config) (*scale
 
 	existing, err := c.inner.GetRunnerScaleSet(ctx, groupID, cfg.ScaleSetName)
 	if err == nil {
-		// Validate ownership expectations.
-		if existing.RunnerGroupID != groupID {
-			return nil, fmt.Errorf("scale set %q belongs to runner group %d, expected group %d (id=%d)",
-				cfg.ScaleSetName, existing.RunnerGroupID, groupID, existing.ID)
+		if err := validateScaleSet(existing, groupID, cfg); err != nil {
+			return nil, err
 		}
 		return existing, nil
 	}
@@ -126,6 +126,47 @@ func (c *Client) EnsureScaleSet(ctx context.Context, cfg *config.Config) (*scale
 		return nil, fmt.Errorf("failed to create scale set %q: %w", cfg.ScaleSetName, err)
 	}
 	return created, nil
+}
+
+// validateScaleSet checks a discovered scale set against the configured
+// ownership expectations: runner group, labels and the immutable runner
+// update policy. Any mismatch is rejected rather than adopted.
+func validateScaleSet(ss *scaleset.RunnerScaleSet, groupID int, cfg *config.Config) error {
+	if ss.RunnerGroupID != groupID {
+		return fmt.Errorf("scale set %q belongs to runner group %d, expected group %d (id=%d)",
+			cfg.ScaleSetName, ss.RunnerGroupID, groupID, ss.ID)
+	}
+	if !ss.RunnerSetting.DisableUpdate {
+		return fmt.Errorf("scale set %q (id=%d) allows runner updates; this controller requires DisableUpdate=true so runners cannot be silently upgraded out from under it",
+			cfg.ScaleSetName, ss.ID)
+	}
+	expected := make(map[string]bool, len(cfg.ScaleSetLabels))
+	for _, l := range cfg.ScaleSetLabels {
+		expected[l] = true
+	}
+	if len(expected) == 0 {
+		expected[cfg.ScaleSetName] = true
+	}
+	for _, l := range ss.Labels {
+		if !expected[l.Name] {
+			return fmt.Errorf("scale set %q (id=%d) carries unexpected label %q; refusing to adopt a scale set whose configuration drifted",
+				cfg.ScaleSetName, ss.ID, l.Name)
+		}
+	}
+	for _, l := range cfg.ScaleSetLabels {
+		found := false
+		for _, existing := range ss.Labels {
+			if existing.Name == l {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("scale set %q (id=%d) is missing expected label %q; refusing to adopt a scale set whose configuration drifted",
+				cfg.ScaleSetName, ss.ID, l)
+		}
+	}
+	return nil
 }
 
 func (c *Client) runnerGroupID(ctx context.Context, name string) (int, error) {

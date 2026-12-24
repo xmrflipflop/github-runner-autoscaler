@@ -1,0 +1,42 @@
+name: Publish edge image
+
+# Publishes the edge channel: the latest successfully validated build from
+# main. Runs only on trusted branch pushes (never on pull request code from
+# forks), so no image is ever published from untrusted pull requests.
+#
+# The edge channel updates the mutable `edge` tag and an immutable
+# `sha-<commit>` tag. It never touches `latest` or semantic version tags;
+# those are reserved for Release Please releases (see release-please.yaml).
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+# Only one edge publish runs at a time; a newer push waits for the current
+# one to finish so tags cannot be updated out of order.
+concurrency:
+  group: publish-edge
+  cancel-in-progress: false
+
+jobs:
+  edge:
+    name: Publish edge image
+    # Trusted branches only: never run for fork pull requests.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/publish.yaml
+    with:
+      channel: edge
+      prerelease: false
+    secrets: inherit

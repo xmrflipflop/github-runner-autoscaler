@@ -14,6 +14,11 @@ FROM --platform=$BUILDPLATFORM ${GO_BUILDER} AS build
 ARG VERSION=dev
 ARG COMMIT=none
 ARG DATE=unknown
+# TARGETARCH is provided by buildx for multi-platform builds. Declaring it
+# here makes the dependency explicit and prevents an empty GOARCH (which
+# would silently produce a host-architecture binary) when the argument is
+# not supplied.
+ARG TARGETARCH
 
 # Prevent unexpected Go toolchain downloads during the release build.
 ENV GOTOOLCHAIN=local
@@ -26,15 +31,20 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download && go mod verify
 COPY cmd ./cmd
 COPY internal ./internal
 
-# Static binary: no libc dependency, runs on distroless/static.
+# Static binary: no libc dependency, runs on distroless/static. TARGETARCH
+# is required so a multi-platform build never silently produces a
+# host-architecture binary; the build fails loudly if it is empty.
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
+    test -n "${TARGETARCH}" || { echo "TARGETARCH is required for multi-platform builds"; exit 1; } \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
     go build -trimpath \
     -ldflags "-s -w \
       -X main.version=${VERSION} \
       -X main.commit=${COMMIT} \
-      -X main.date=${DATE}" \
+      -X main.date=${DATE} \
+      -X github.com/xmrflipflop/github-runner-autoscaler/internal/github.Version=${VERSION} \
+      -X github.com/xmrflipflop/github-runner-autoscaler/internal/github.Commit=${COMMIT}" \
     -o /out/github-runner-autoscaler \
     ./cmd/github-runner-autoscaler
 

@@ -23,10 +23,12 @@ The controller serves (on `HEALTH_ADDR`, default `127.0.0.1:8080` inside
 the controller's network namespace):
 
 - `GET /healthz` — liveness. Always 200 while the process runs.
-- `GET /readyz` — readiness. 503 until: valid configuration, Docker
-  availability, successful GitHub authentication, scale set registration,
-  message session health and a recent successful reconciliation are all
-  satisfied.
+- `GET /readyz` — readiness. 503 until the controller completes its startup
+  sequence: valid configuration, Docker availability, successful GitHub
+  authentication, scale set registration, runner image verification, restart
+  reconciliation and message session establishment. The controller marks
+  itself ready only after all of these succeed; readiness is never reported
+  merely because the process started.
 
 An idle scale set is **not** unhealthy: readiness does not depend on job
 availability. Temporary GitHub outages do not cause restart loops; the

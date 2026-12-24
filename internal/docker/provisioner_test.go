@@ -3,6 +3,7 @@ package docker
 import (
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/docker/docker/api/types/container"
@@ -164,5 +165,89 @@ func TestRunnerEnvAllowlist(t *testing.T) {
 	}
 	if len(required) != 0 {
 		t.Errorf("missing required variables: %v", required)
+	}
+}
+
+func TestDecodePullResponseSuccess(t *testing.T) {
+	stream := `{"status":"Pulling from library/alpine","id":"latest"}
+{"status":"Downloaded newer image","id":"sha256:abc"}
+`
+	if err := decodePullResponse(strings.NewReader(stream)); err != nil {
+		t.Fatalf("expected success, got %v", err)
+	}
+}
+
+func TestDecodePullResponseError(t *testing.T) {
+	stream := `{"status":"Pulling from library/alpine","id":"latest"}
+{"error":"unauthorized: authentication required"}
+`
+	err := decodePullResponse(strings.NewReader(stream))
+	if err == nil {
+		t.Fatal("expected pull error to be reported")
+	}
+	if !strings.Contains(err.Error(), "unauthorized") {
+		t.Fatalf("error message missing detail: %v", err)
+	}
+}
+
+func TestDecodePullResponseErrorDetail(t *testing.T) {
+	stream := `{"errorDetail":{"message":"manifest unknown"},"status":"error"}`
+	err := decodePullResponse(strings.NewReader(stream))
+	if err == nil {
+		t.Fatal("expected errorDetail to be reported")
+	}
+	if !strings.Contains(err.Error(), "manifest unknown") {
+		t.Fatalf("error message missing detail: %v", err)
+	}
+}
+
+func TestDecodePullResponseMalformed(t *testing.T) {
+	stream := `{"status":"ok"}
+not json at all
+`
+	if err := decodePullResponse(strings.NewReader(stream)); err == nil {
+		t.Fatal("expected malformed stream to be reported")
+	}
+}
+
+func TestNewDockerClientRejectsPlaintextTCP(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DockerHost = "tcp://docker:2375"
+	cfg.DockerTLSVerify = ""
+	cfg.DockerCertPath = ""
+	if _, err := newDockerClient(cfg); err == nil {
+		t.Fatal("plaintext TCP must be rejected")
+	}
+}
+
+func TestNewDockerClientRejectsTLSWithoutVerify(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DockerHost = "tls://docker:2376"
+	cfg.DockerTLSVerify = ""
+	cfg.DockerCertPath = ""
+	if _, err := newDockerClient(cfg); err == nil {
+		t.Fatal("TLS without DOCKER_TLS_VERIFY must be rejected")
+	}
+}
+
+func TestNewDockerClientAcceptsUnixSocket(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DockerHost = "unix:///run/ci-docker/docker.sock"
+	cl, err := newDockerClient(cfg)
+	if err != nil {
+		t.Fatalf("unix socket client construction failed: %v", err)
+	}
+	if err := cl.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+}
+
+func TestNewDockerClientTLSRequiresCerts(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DockerHost = "tcp://docker:2376"
+	cfg.DockerTLSVerify = "1"
+	cfg.DockerCertPath = ""
+	if _, err := newDockerClient(cfg); err == nil {
+		t.Fatal("TLS without a certificate directory must be rejected")
 	}
 }

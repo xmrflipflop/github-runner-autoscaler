@@ -37,12 +37,21 @@ func TestLifecycleTransitions(t *testing.T) {
 	valid := []struct{ from, to Phase }{
 		{PhaseProvisioning, PhaseIdle},
 		{PhaseProvisioning, PhaseFailed},
+		{PhaseProvisioning, PhaseCleaning},
+		{PhaseProvisioning, PhaseUnknown},
 		{PhaseIdle, PhaseRunning},
 		{PhaseIdle, PhaseCleaning},
+		{PhaseIdle, PhaseUnknown},
 		{PhaseRunning, PhaseCleaning},
 		{PhaseRunning, PhaseFailed},
+		{PhaseRunning, PhaseUnknown},
 		{PhaseCleaning, PhaseFailed},
+		{PhaseCleaning, PhaseCleaning}, // idempotent cleanup retry
 		{PhaseFailed, PhaseCleaning},
+		{PhaseUnknown, PhaseIdle},
+		{PhaseUnknown, PhaseRunning},
+		{PhaseUnknown, PhaseCleaning},
+		{PhaseUnknown, PhaseFailed},
 	}
 	for _, tc := range valid {
 		if err := Transition(tc.from, tc.to); err != nil {
@@ -55,6 +64,8 @@ func TestLifecycleTransitions(t *testing.T) {
 		{PhaseIdle, PhaseProvisioning},
 		{PhaseCleaning, PhaseIdle},
 		{PhaseFailed, PhaseIdle},
+		{PhaseFailed, PhaseRunning},
+		{PhaseUnknown, PhaseProvisioning},
 	}
 	for _, tc := range invalid {
 		if err := Transition(tc.from, tc.to); err == nil {
@@ -210,5 +221,99 @@ func TestNextRunnerNameUnique(t *testing.T) {
 			t.Fatalf("duplicate runner name %q", name)
 		}
 		seen[name] = true
+	}
+	// Names must survive a tracker reset: two independent trackers (simulating
+	// controller restarts) must not produce colliding names.
+	tr2 := NewTracker(CapacityPolicy{MaxRunners: 5}, config.LimitModeAggregate)
+	for range 50 {
+		name := tr2.NextRunnerName("runner")
+		if seen[name] {
+			t.Fatalf("runner name %q collides across tracker instances", name)
+		}
+	}
+}
+
+// TestActiveExcludesFailedAndUnknown verifies that failed and unknown
+// records do not consume capacity, so a provisioning failure cannot
+// permanently block the scale set.
+func TestActiveExcludesFailedAndUnknown(t *testing.T) {
+	tr := NewTracker(CapacityPolicy{MaxRunners: 3}, config.LimitModeAggregate)
+	_ = tr.Add(&Runner{Name: "a", Phase: PhaseProvisioning, CreatedAt: time.Now()})
+	_ = tr.Move("a", PhaseIdle)
+	_ = tr.Add(&Runner{Name: "b", Phase: PhaseProvisioning, CreatedAt: time.Now()})
+	_ = tr.Move("b", PhaseFailed)
+	_ = tr.Add(&Runner{Name: "c", Phase: PhaseProvisioning, CreatedAt: time.Now()})
+	_ = tr.Move("c", PhaseUnknown)
+
+	if tr.Total() != 3 {
+		t.Fatalf("Total should count all records, got %d", tr.Total())
+	}
+	if tr.Active() != 1 {
+		t.Fatalf("Active should exclude failed and unknown, got %d", tr.Active())
+	}
+}
+
+// TestSurplusIdle verifies active scale-down selects only idle runners and
+// never running ones, oldest idle first.
+func TestSurplusIdle(t *testing.T) {
+	now := time.Now()
+	tr := NewTracker(CapacityPolicy{MaxRunners: 5}, config.LimitModeAggregate)
+	add := func(name string, phase Phase, started time.Time) {
+		t.Helper()
+		_ = tr.Add(&Runner{Name: name, Phase: PhaseProvisioning, CreatedAt: started.Add(-time.Hour)})
+		if phase != PhaseProvisioning {
+			_ = tr.Move(name, phase)
+			r, _ := tr.Get(name)
+			r.StartedAt = started
+		}
+	}
+	add("run-1", PhaseRunning, now.Add(-3*time.Minute))
+	add("idle-old", PhaseIdle, now.Add(-10*time.Minute))
+	add("idle-new", PhaseIdle, now.Add(-1*time.Minute))
+
+	// Desired 2 with 3 active: retire the oldest idle runner only.
+	got := tr.SurplusIdle(2)
+	if len(got) != 1 || got[0] != "idle-old" {
+		t.Fatalf("expected oldest idle retired, got %v", got)
+	}
+	// Desired >= active: nothing retired.
+	if got := tr.SurplusIdle(3); len(got) != 0 {
+		t.Fatalf("expected no retirement at capacity, got %v", got)
+	}
+	// Desired 0 with a running runner: running is never retired.
+	if got := tr.SurplusIdle(0); len(got) != 2 {
+		t.Fatalf("expected both idle retired, running preserved, got %v", got)
+	}
+}
+
+// TestExpireFailed verifies failed records are garbage-collected after the
+// retention window.
+func TestExpireFailed(t *testing.T) {
+	now := time.Now()
+	tr := NewTracker(CapacityPolicy{MaxRunners: 5}, config.LimitModeAggregate)
+	_ = tr.Add(&Runner{Name: "old-fail", Phase: PhaseProvisioning, CreatedAt: now.Add(-1 * time.Hour)})
+	_ = tr.Move("old-fail", PhaseFailed)
+	_ = tr.Add(&Runner{Name: "new-fail", Phase: PhaseProvisioning, CreatedAt: now})
+	_ = tr.Move("new-fail", PhaseFailed)
+
+	got := tr.ExpireFailed(10*time.Minute, now)
+	if len(got) != 1 || got[0] != "old-fail" {
+		t.Fatalf("expected only old failed record expired, got %v", got)
+	}
+}
+
+// TestRecoverZeroStartedAtIsUnknown verifies that recovering a container
+// whose start time cannot be determined yields the unknown phase.
+func TestRecoverZeroStartedAtIsUnknown(t *testing.T) {
+	tr := NewTracker(CapacityPolicy{MaxRunners: 5}, config.LimitModeAggregate)
+	if err := tr.Recover("r1", "cid1", PhaseIdle, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	r, ok := tr.Get("r1")
+	if !ok {
+		t.Fatal("runner not tracked")
+	}
+	if r.Phase != PhaseUnknown {
+		t.Fatalf("phase = %s, want unknown for zero start time", r.Phase)
 	}
 }

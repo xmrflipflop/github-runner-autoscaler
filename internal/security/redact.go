@@ -9,43 +9,98 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Redacted is the placeholder substituted for any secret value found in
 // output.
 const Redacted = "[REDACTED]"
 
+// transientSecretTTL bounds how long volatile secrets (for example JIT
+// runner configurations) are retained in the registry. Retaining them for
+// the whole process lifetime would grow memory without bound and keep
+// credentials in memory long after they are useless. Persistent secrets
+// (private keys, PATs) never expire.
+const transientSecretTTL = 2 * time.Hour
+
+// secretEntry is one registered secret with an optional expiry.
+type secretEntry struct {
+	value   string
+	expires time.Time // zero means never expires
+}
+
 // SecretRegistry tracks sensitive values so they can be scrubbed from log
-// output and error strings before anything leaves the process.
+// output and error strings before anything leaves the process. It is safe for
+// concurrent use; transient secrets expire automatically.
 type SecretRegistry struct {
-	secrets []string
+	mu      sync.RWMutex
+	secrets []secretEntry
+	now     func() time.Time // injectable for tests; defaults to time.Now
 }
 
 // NewSecretRegistry returns an empty registry.
 func NewSecretRegistry() *SecretRegistry {
-	return &SecretRegistry{}
+	return &SecretRegistry{now: time.Now}
 }
 
 // Add registers sensitive values. Empty or very short values are ignored to
 // avoid corrupting ordinary output; real secrets (keys, tokens, JIT configs)
-// are much longer. Values are stored only for the lifetime of the process.
+// are much longer. Values are stored for the lifetime of the process.
 func (r *SecretRegistry) Add(values ...string) {
+	r.add(values, 0)
+}
+
+// AddTransient registers sensitive values that expire after the transient
+// TTL. Use this for short-lived secrets such as JIT runner configurations so
+// the registry does not accumulate credentials indefinitely.
+func (r *SecretRegistry) AddTransient(values ...string) {
+	r.add(values, transientSecretTTL)
+}
+
+func (r *SecretRegistry) add(values []string, ttl time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var expires time.Time
+	if ttl > 0 {
+		expires = r.currentTime().Add(ttl)
+	}
 	for _, v := range values {
 		if len(v) < 4 {
 			continue
 		}
-		r.secrets = append(r.secrets, v)
+		r.secrets = append(r.secrets, secretEntry{value: v, expires: expires})
 	}
 }
 
+func (r *SecretRegistry) currentTime() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// expiredLocked reports whether the entry has passed its expiry.
+func (r *SecretRegistry) expiredLocked(e secretEntry) bool {
+	return !e.expires.IsZero() && r.currentTime().After(e.expires)
+}
+
 // Redact replaces every registered secret appearing in s with the redaction
-// placeholder.
+// placeholder. Expired transient secrets are dropped while redacting.
 func (r *SecretRegistry) Redact(s string) string {
-	for _, secret := range r.secrets {
-		if strings.Contains(s, secret) {
-			s = strings.ReplaceAll(s, secret, Redacted)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kept := r.secrets[:0]
+	for _, e := range r.secrets {
+		if r.expiredLocked(e) {
+			continue
+		}
+		kept = append(kept, e)
+		if strings.Contains(s, e.value) {
+			s = strings.ReplaceAll(s, e.value, Redacted)
 		}
 	}
+	r.secrets = kept
 	return s
 }
 
@@ -110,8 +165,48 @@ func redactAttr(registry *SecretRegistry, a slog.Attr) slog.Attr {
 		if v.Kind() == slog.KindString {
 			a.Value = slog.StringValue(registry.Redact(v.String()))
 		}
+	case slog.KindAny:
+		// Structured attribute values (maps, slices, structs) are walked
+		// recursively so secrets nested inside them are also redacted.
+		a.Value = slog.AnyValue(redactValue(registry, a.Value.Any()))
 	}
 	return a
+}
+
+// redactValue recursively redacts registered secrets from structured values.
+// Strings are redacted in place; maps and slices are walked element-wise.
+// Other types are returned unchanged.
+func redactValue(registry *SecretRegistry, v any) any {
+	switch t := v.(type) {
+	case string:
+		return registry.Redact(t)
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			out[k] = redactValue(registry, val)
+		}
+		return out
+	case map[any]any:
+		out := make(map[any]any, len(t))
+		for k, val := range t {
+			out[k] = redactValue(registry, val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, val := range t {
+			out[i] = redactValue(registry, val)
+		}
+		return out
+	case []string:
+		out := make([]string, len(t))
+		for i, val := range t {
+			out[i] = registry.Redact(val)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // Level parses a slog level name ("debug", "info", "warn", "error").

@@ -23,7 +23,7 @@ architecture reduces blast radius compared with persistent runners; it is
 | Nested Docker compromise | Rootless daemon and dedicated infrastructure; the nested daemon has no host socket access |
 | Controller compromise | Minimal distroless image, non-root, read-only filesystem, no capabilities, restricted mounts; the controller's Docker API access is a privileged control-plane capability regardless of container user |
 | Cross-job persistence | Fresh containers per job; no shared writable workspaces or tool caches; workspace is per-job and destroyed with the container |
-| Supply chain compromise | Pinned dependencies (go.mod + go.sum), digest-pinned base images, signed images (Sigstore Cosign + GitHub OIDC), SBOM and provenance attestations, Dependabot review flow |
+| Supply chain compromise | Pinned dependencies (go.mod + go.sum), digest-pinned base images, signed images (Sigstore Cosign + GitHub OIDC), SBOM and provenance attestations, Renovate review flow |
 | Network lateral movement | Documented and verified external network controls (see below); the Compose file publishes no ports |
 | Resource exhaustion | `MAX_RUNNERS` capacity limit, per-container pids/memory budgets, aggregate DinD limits |
 | Privileged DinD compromise | **Explicit residual risk** (below) |

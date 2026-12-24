@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -54,6 +55,10 @@ type Config struct {
 	// Docker API
 	DockerHost            string
 	RequireRootlessDocker bool
+
+	// Docker TLS (mutual TLS for remote endpoints)
+	DockerTLSVerify string // "1"/"true" enables certificate verification
+	DockerCertPath  string // directory with ca.pem, cert.pem, key.pem
 
 	// Security policy
 	RequireRunnerImageDigest bool
@@ -188,6 +193,11 @@ func Load(env Env) (*Config, error) {
 	c.RequireRunnerImageDigest, err = envBool(env, "REQUIRE_RUNNER_IMAGE_DIGEST", true)
 	if err != nil {
 		return nil, err
+	}
+	c.DockerTLSVerify = env.getString("DOCKER_TLS_VERIFY", "")
+	c.DockerCertPath = env.getString("DOCKER_CERT_PATH", "")
+	if c.DockerCertPath == "" {
+		c.DockerCertPath = env.getString("DOCKER_TLS_CERTDIR", "")
 	}
 
 	c.RunnerRegistrationTimeout, err = env.getDuration("RUNNER_REGISTRATION_TIMEOUT", 5*time.Minute)
@@ -352,7 +362,7 @@ func (c *Config) Validate() error {
 
 	if c.DockerHost == "" {
 		fail("DOCKER_HOST is required")
-	} else if err := validateDockerHost(c.DockerHost); err != nil {
+	} else if err := validateDockerHost(c.DockerHost, c.DockerTLSVerify, c.DockerCertPath); err != nil {
 		fail("DOCKER_HOST: %v", err)
 	}
 
@@ -467,20 +477,37 @@ func hasDigest(image string) bool {
 	return true
 }
 
-func validateDockerHost(host string) error {
-	if strings.HasPrefix(host, "tcp://") || strings.HasPrefix(host, "tcp4://") || strings.HasPrefix(host, "tcp6://") {
-		return fmt.Errorf("insecure plaintext TCP endpoints are rejected; use a Unix socket or an mTLS endpoint (tls:// with DOCKER_TLS_VERIFY=1)")
+func validateDockerHost(host, tlsVerify, certPath string) error {
+	isRemote := strings.HasPrefix(host, "tcp://") || strings.HasPrefix(host, "tcp4://") ||
+		strings.HasPrefix(host, "tcp6://") || strings.HasPrefix(host, "tls://")
+	if isRemote {
+		// Remote endpoints must use mutual TLS with verification. Plaintext
+		// TCP is never accepted.
+		if !strings.EqualFold(tlsVerify, "1") && !strings.EqualFold(tlsVerify, "true") {
+			return fmt.Errorf("remote endpoints require DOCKER_TLS_VERIFY=1 (mutual TLS with certificate verification); plaintext TCP is rejected")
+		}
+		if certPath == "" {
+			return fmt.Errorf("remote endpoints require DOCKER_CERT_PATH (or DOCKER_TLS_CERTDIR) pointing at a directory with ca.pem, cert.pem and key.pem")
+		}
+		// #nosec G304 -- operator-provided configuration path; the filenames
+		// are fixed. Presence is checked, contents are read by the client.
+		for _, f := range []string{"ca.pem", "cert.pem", "key.pem"} {
+			if _, err := os.Stat(filepath.Join(certPath, f)); err != nil {
+				return fmt.Errorf("TLS certificate file %s is missing or unreadable: %w", filepath.Join(certPath, f), err)
+			}
+		}
+		return nil
 	}
 	if strings.HasPrefix(host, "unix://") || strings.HasPrefix(host, "unix:") {
 		return nil
 	}
-	if strings.HasPrefix(host, "tls://") || strings.HasPrefix(host, "npipe://") {
+	if strings.HasPrefix(host, "npipe://") {
 		return nil
 	}
 	if strings.HasPrefix(host, "ssh://") {
 		return fmt.Errorf("ssh endpoints are not supported")
 	}
-	return fmt.Errorf("unsupported scheme in %q; expected unix:// or tls://", host)
+	return fmt.Errorf("unsupported scheme in %q; expected unix://, tls:// or verified tcp://", host)
 }
 
 // Sanitised returns a copy-safe description of non-secret configuration for

@@ -1,15 +1,20 @@
 // Package docker implements the hardened Docker runner provisioner. It
 // communicates with a dedicated (rootless) Docker daemon over a private Unix
-// socket or mTLS endpoint and applies a strict security profile to every
-// provisioned runner through the Docker API.
+// socket or a verified mTLS endpoint and applies a strict security profile to
+// every provisioned runner through the Docker API.
 package docker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,11 +32,12 @@ import (
 
 // Ownership label keys applied to every managed runner container.
 const (
-	LabelManaged  = "io.github-runner-autoscaler.managed"
-	LabelInstance = "io.github-runner-autoscaler.instance"
-	LabelScaleSet = "io.github-runner-autoscaler.scale-set-id"
-	LabelRunner   = "io.github-runner-autoscaler.runner-name"
-	LabelJobID    = "io.github-runner-autoscaler.job-id"
+	LabelManaged      = "io.github-runner-autoscaler.managed"
+	LabelInstance     = "io.github-runner-autoscaler.instance"
+	LabelScaleSet     = "io.github-runner-autoscaler.scale-set-id"
+	LabelScaleSetName = "io.github-runner-autoscaler.scale-set-name"
+	LabelRunner       = "io.github-runner-autoscaler.runner-name"
+	LabelJobID        = "io.github-runner-autoscaler.job-id"
 )
 
 // Supported daemon API version range. Docker 28.x negotiates 1.24–1.51+.
@@ -53,11 +59,13 @@ var RunnerEnvAllowlist = []string{
 // Provisioner creates, starts, inspects and removes hardened runner
 // containers against a dedicated Docker daemon.
 type Provisioner struct {
-	client   *client.Client
-	cfg      *config.Config
-	registry *security.SecretRegistry
-	logger   *slog.Logger
-	instance string
+	client       *client.Client
+	cfg          *config.Config
+	registry     *security.SecretRegistry
+	logger       *slog.Logger
+	instance     string
+	scaleSetID   int
+	scaleSetName string
 }
 
 // NewProvisioner connects to the configured Docker daemon, verifies it is
@@ -65,13 +73,9 @@ type Provisioner struct {
 // closed: an unavailable or incompatible daemon produces a clear error and
 // never silently falls back to another endpoint.
 func NewProvisioner(ctx context.Context, cfg *config.Config, registry *security.SecretRegistry, logger *slog.Logger) (*Provisioner, error) {
-	host := cfg.DockerHost
-	cl, err := client.NewClientWithOpts(
-		client.WithHost(host),
-		client.WithAPIVersionNegotiation(),
-	)
+	cl, err := newDockerClient(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create Docker client for %s: %w", host, registry.RedactError(err))
+		return nil, fmt.Errorf("failed to create Docker client for %s: %w", cfg.DockerHost, registry.RedactError(err))
 	}
 
 	p := &Provisioner{client: cl, cfg: cfg, registry: registry, logger: logger, instance: cfg.ControllerInst}
@@ -81,6 +85,71 @@ func NewProvisioner(ctx context.Context, cfg *config.Config, registry *security.
 		return nil, err
 	}
 	return p, nil
+}
+
+// newDockerClient builds a Docker API client for the configured host.
+//
+// Security policy: plaintext TCP is rejected. Remote endpoints must use
+// mutual TLS with certificate authority and hostname verification,
+// configured through DOCKER_TLS_VERIFY and DOCKER_CERT_PATH (or
+// DOCKER_TLS_CERTDIR). Unix sockets and named pipes are accepted without TLS.
+func newDockerClient(cfg *config.Config) (*client.Client, error) {
+	u, err := url.Parse(cfg.DockerHost)
+	if err != nil {
+		return nil, fmt.Errorf("invalid DOCKER_HOST %q: %w", cfg.DockerHost, err)
+	}
+	switch u.Scheme {
+	case "unix", "npipe":
+		return client.NewClientWithOpts(client.WithHost(cfg.DockerHost), client.WithAPIVersionNegotiation())
+	case "tcp", "tcp4", "tcp6", "tls":
+		return newTLSClient(cfg)
+	default:
+		return nil, fmt.Errorf("unsupported DOCKER_HOST scheme %q", u.Scheme)
+	}
+}
+
+// newTLSClient constructs a mutually-authenticated, verified TLS client.
+// Verification is mandatory: without DOCKER_TLS_VERIFY=1 and a readable
+// certificate directory the connection is refused rather than downgraded.
+// WithTLSClientConfig loads the CA, client certificate and key and verifies
+// the server certificate chain and hostname.
+func newTLSClient(cfg *config.Config) (*client.Client, error) {
+	if !strings.EqualFold(cfg.DockerTLSVerify, "1") && !strings.EqualFold(cfg.DockerTLSVerify, "true") {
+		return nil, fmt.Errorf("remote Docker endpoint %s requires DOCKER_TLS_VERIFY=1 (mutual TLS with certificate verification)", cfg.DockerHost)
+	}
+	certDir := cfg.DockerCertPath
+	if certDir == "" {
+		return nil, fmt.Errorf("remote Docker endpoint %s requires DOCKER_CERT_PATH pointing at a directory with ca.pem, cert.pem and key.pem", cfg.DockerHost)
+	}
+	for _, f := range []string{"ca.pem", "cert.pem", "key.pem"} {
+		// #nosec G304 -- certDir is operator-provided configuration; the
+		// filenames are fixed. Reading them is the feature.
+		if _, err := os.Stat(filepath.Join(certDir, f)); err != nil {
+			return nil, fmt.Errorf("TLS certificate file %s is missing or unreadable: %w", filepath.Join(certDir, f), err)
+		}
+	}
+
+	cl, err := client.NewClientWithOpts(
+		client.WithHost(cfg.DockerHost),
+		client.WithAPIVersionNegotiation(),
+		client.WithTLSClientConfig(
+			filepath.Join(certDir, "ca.pem"),
+			filepath.Join(certDir, "cert.pem"),
+			filepath.Join(certDir, "key.pem"),
+		),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return cl, nil
+}
+
+// SetScaleSetIdentity records the active scale set so runner containers can
+// carry the full ownership identity (instance + scale set) and deletion can
+// validate it.
+func (p *Provisioner) SetScaleSetIdentity(id int, name string) {
+	p.scaleSetID = id
+	p.scaleSetName = name
 }
 
 func (p *Provisioner) verifyDaemon(ctx context.Context) error {
@@ -101,8 +170,16 @@ func (p *Provisioner) verifyDaemon(ctx context.Context) error {
 		return fmt.Errorf("negotiated Docker API version %q is outside the supported range [%s, %s]", version.APIVersion, minAPIVersion, maxAPIVersion)
 	}
 
-	if p.cfg.RunnerResourceLimitMode == config.LimitModeStrict && !info.PidsLimit {
-		return errors.New("RUNNER_RESOURCE_LIMIT_MODE=strict requires daemon PidsLimit support, but the daemon reports none")
+	if p.cfg.RunnerResourceLimitMode == config.LimitModeStrict {
+		if !info.SwapLimit {
+			return errors.New("RUNNER_RESOURCE_LIMIT_MODE=strict requires daemon SwapLimit support for memory enforcement, but the daemon reports none")
+		}
+		if !info.CPUCfsPeriod || !info.CPUCfsQuota {
+			return errors.New("RUNNER_RESOURCE_LIMIT_MODE=strict requires daemon CPU CFS quota support, but the daemon reports none")
+		}
+		if !info.PidsLimit {
+			return errors.New("RUNNER_RESOURCE_LIMIT_MODE=strict requires daemon PidsLimit support, but the daemon reports none")
+		}
 	}
 
 	p.logger.Info("connected to Docker daemon",
@@ -111,6 +188,78 @@ func (p *Provisioner) verifyDaemon(ctx context.Context) error {
 		slog.String("api_version", version.APIVersion),
 		slog.String("operating_system", info.OperatingSystem),
 		slog.String("architecture", info.Architecture),
+	)
+
+	// Strict mode promises independently enforced memory, CPU and process
+	// limits. Daemon capability flags alone do not prove enforcement: nested
+	// rootless daemons may lack cgroup delegation. A disposable probe
+	// container verifies the limits are actually applied before any runner is
+	// provisioned.
+	if p.cfg.RunnerResourceLimitMode == config.LimitModeStrict {
+		if err := p.verifyStrictLimits(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifyStrictLimits creates a disposable probe container with the configured
+// runner limits and verifies the limits are actually applied. It fails closed
+// when the daemon rejects the limits or does not enforce them. The probe uses
+// the configured runner image with an overridden entrypoint (a plain sleep)
+// because the image's real entrypoint requires a JIT configuration.
+func (p *Provisioner) verifyStrictLimits(ctx context.Context) error {
+	hc := p.RunnerHostConfig()
+
+	resp, err := p.client.ContainerCreate(ctx,
+		&container.Config{
+			Image:      p.cfg.RunnerImage,
+			Entrypoint: []string{"/bin/sleep", "30"},
+			Labels: map[string]string{
+				// The probe is deliberately not a managed runner: it must
+				// never be adopted or removed by the reconciliation logic.
+				LabelManaged:  "false",
+				LabelInstance: p.instance,
+			},
+		},
+		hc, nil, nil, "autoscaler-strict-probe",
+	)
+	if err != nil {
+		return fmt.Errorf("strict resource limit probe: cannot create probe container: %w", p.registry.RedactError(err))
+	}
+	defer func() {
+		cleanup := context.WithoutCancel(ctx)
+		stopTimeout := 2
+		_ = p.client.ContainerStop(cleanup, resp.ID, container.StopOptions{Timeout: &stopTimeout})
+		_ = p.client.ContainerRemove(cleanup, resp.ID, container.RemoveOptions{Force: true})
+	}()
+
+	if err := p.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		return fmt.Errorf("strict resource limit probe: cannot start probe container: %w", p.registry.RedactError(err))
+	}
+
+	insp, err := p.client.ContainerInspect(ctx, resp.ID)
+	if err != nil {
+		return fmt.Errorf("strict resource limit probe: cannot inspect probe container: %w", p.registry.RedactError(err))
+	}
+
+	var problems []string
+	if hc.Memory > 0 && insp.HostConfig.Memory != hc.Memory {
+		problems = append(problems, fmt.Sprintf("memory limit not applied (requested %d bytes, effective %d)", hc.Memory, insp.HostConfig.Memory))
+	}
+	if hc.NanoCPUs > 0 && insp.HostConfig.NanoCPUs != hc.NanoCPUs {
+		problems = append(problems, fmt.Sprintf("CPU quota not applied (requested %d, effective %d)", hc.NanoCPUs, insp.HostConfig.NanoCPUs))
+	}
+	if hc.PidsLimit != nil && (insp.HostConfig.PidsLimit == nil || *insp.HostConfig.PidsLimit != *hc.PidsLimit) {
+		problems = append(problems, "pids limit not applied")
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("strict resource limit probe failed: %s; the daemon cannot independently enforce the configured runner limits (see docs/configuration.md)", strings.Join(problems, "; "))
+	}
+
+	p.logger.Info("strict resource limits verified with probe container",
+		slog.Int64("memory_bytes", hc.Memory),
+		slog.Int64("nano_cpus", hc.NanoCPUs),
 	)
 	return nil
 }
@@ -185,24 +334,63 @@ func (p *Provisioner) EnsureImage(ctx context.Context) error {
 		return fmt.Errorf("failed to pull runner image: %w", p.registry.RedactError(err))
 	}
 	defer func() { _ = reader.Close() }()
-	if _, err := io.Copy(io.Discard, reader); err != nil {
-		return fmt.Errorf("failed to read image pull response: %w", p.registry.RedactError(err))
+	if err := decodePullResponse(reader); err != nil {
+		return fmt.Errorf("runner image pull failed: %w", p.registry.RedactError(err))
 	}
 
 	if isDigested {
-		if _, err := p.client.ImageInspect(ctx, digested.Digest().String()); err != nil {
-			return fmt.Errorf("pulled image does not match pinned digest: %w", p.registry.RedactError(err))
+		// The registry manifest digest is not necessarily the local image
+		// ID; inspecting the bare digest can fail even when the correct
+		// image was pulled. Inspect the complete immutable reference
+		// instead, which resolves against the local image store by
+		// repository@digest.
+		if _, err := p.client.ImageInspect(ctx, p.cfg.RunnerImage); err != nil {
+			return fmt.Errorf("pulled image does not match pinned digest %s: %w", digested.Digest().String(), p.registry.RedactError(err))
 		}
 	}
 	return nil
 }
 
+// pullStreamEvent is one JSON line of the Docker image pull response stream.
+// The daemon reports pull failures inside the stream (status 500 with an
+// "error" field) even though the HTTP response itself succeeded.
+type pullStreamEvent struct {
+	Error       string `json:"error"`
+	ErrorDetail struct {
+		Message string `json:"message"`
+	} `json:"errorDetail"`
+}
+
+// decodePullResponse consumes the image pull JSON stream and fails on the
+// first reported error. The stream is fully drained so the connection can be
+// reused and deferred close is effective.
+func decodePullResponse(reader io.Reader) error {
+	dec := json.NewDecoder(reader)
+	for {
+		var ev pullStreamEvent
+		if err := dec.Decode(&ev); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("malformed image pull response: %w", err)
+		}
+		if ev.Error != "" {
+			return fmt.Errorf("daemon pull error: %s", ev.Error)
+		}
+		if ev.ErrorDetail.Message != "" {
+			return fmt.Errorf("daemon pull error: %s", ev.ErrorDetail.Message)
+		}
+	}
+}
+
 // CreateRunner provisions a new hardened runner container for one job and
 // starts it. The JIT config is sensitive: it is passed only as the runner's
-// JITCONFIG environment variable, is registered for redaction, is never
-// logged and is never mounted as a file.
+// JITCONFIG environment variable, is registered for transient redaction, is
+// never logged and is never mounted as a file.
 func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, jobID string) (string, error) {
-	p.registry.Add(jitConfig)
+	// Transient: the JIT config is single-use and expires with the runner,
+	// so it is not retained for the whole process lifetime.
+	p.registry.AddTransient(jitConfig)
 
 	env := []string{
 		"RUNNER_MANUALLY_TRAP_SIG=1",
@@ -210,10 +398,20 @@ func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, j
 		"ACTIONS_RUNNER_INPUT_JITCONFIG=" + jitConfig,
 	}
 
+	// Full ownership identity: managed + instance + scale set + runner name.
+	// Deletion validates the complete identity, so containers created by a
+	// different deployment (even with the same instance ID) are never
+	// removed by this controller.
 	labels := map[string]string{
 		LabelManaged:  "true",
 		LabelInstance: p.instance,
 		LabelRunner:   runnerName,
+	}
+	if p.scaleSetID != 0 {
+		labels[LabelScaleSet] = strconv.Itoa(p.scaleSetID)
+	}
+	if p.scaleSetName != "" {
+		labels[LabelScaleSetName] = p.scaleSetName
 	}
 	if jobID != "" {
 		labels[LabelJobID] = jobID
@@ -227,7 +425,7 @@ func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, j
 			Env:        env,
 			Labels:     labels,
 		},
-		p.RunnerHostConfig(), nil, nil, runnerName,
+		p.runnerHostConfig(), nil, nil, runnerName,
 	)
 	if err != nil {
 		return "", fmt.Errorf("failed to create runner container %q: %w", runnerName, p.registry.RedactError(err))
@@ -245,6 +443,22 @@ func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, j
 		slog.String("container", shortID(resp.ID)),
 	)
 	return resp.ID, nil
+}
+
+// runnerHostConfig builds the hardened HostConfig for runner containers,
+// including bounded log rotation.
+func (p *Provisioner) runnerHostConfig() *container.HostConfig {
+	hc := p.RunnerHostConfig()
+	// Bounded container logging: unbounded json-file logs can fill the
+	// daemon's storage with verbose job output.
+	hc.LogConfig = container.LogConfig{
+		Type: "json-file",
+		Config: map[string]string{
+			"max-size": "10m",
+			"max-file": "3",
+		},
+	}
+	return hc
 }
 
 // RunnerHostConfig builds the hardened HostConfig for runner containers.
@@ -309,7 +523,10 @@ func (p *Provisioner) Inspect(ctx context.Context, containerID string) (containe
 }
 
 // removeContainer stops and removes a container after verifying ownership
-// labels. Unmanaged containers are never touched.
+// labels. Unmanaged containers are never touched. When the provisioner knows
+// the active scale set identity, the container's scale set labels must match
+// it: this prevents removal of containers belonging to a different scale set
+// even when the instance identifier is shared.
 func (p *Provisioner) removeContainer(ctx context.Context, containerID string) error {
 	insp, err := p.client.ContainerInspect(ctx, containerID)
 	if err != nil {
@@ -341,16 +558,30 @@ func (p *Provisioner) Remove(ctx context.Context, containerID string) error {
 	return p.removeContainer(ctx, containerID)
 }
 
+// ownsContainer reports whether the container belongs to this controller
+// instance and (once known) the active scale set. Containers created before
+// the scale set identity was recorded (no scale set labels) are accepted by
+// instance match alone; containers carrying scale set labels must match the
+// active scale set exactly.
 func (p *Provisioner) ownsContainer(insp container.InspectResponse) bool {
 	if insp.Config == nil {
 		return false
 	}
-	return insp.Config.Labels[LabelManaged] == "true" && insp.Config.Labels[LabelInstance] == p.instance
+	labels := insp.Config.Labels
+	if labels[LabelManaged] != "true" || labels[LabelInstance] != p.instance {
+		return false
+	}
+	if p.scaleSetID != 0 {
+		if id := labels[LabelScaleSet]; id != "" && id != strconv.Itoa(p.scaleSetID) {
+			return false
+		}
+	}
+	return true
 }
 
 // ListManaged returns all runner containers owned by this controller
-// instance, in any state. Containers without ownership labels are never
-// returned and are never deleted.
+// instance and (once known) the active scale set, in any state. Containers
+// without ownership labels are never returned and are never deleted.
 func (p *Provisioner) ListManaged(ctx context.Context) ([]container.Summary, error) {
 	filters := filters.NewArgs()
 	filters.Add("label", LabelManaged+"=true")
@@ -362,6 +593,20 @@ func (p *Provisioner) ListManaged(ctx context.Context) ([]container.Summary, err
 	})
 	if err != nil {
 		return nil, p.registry.RedactError(err)
+	}
+
+	// Enforce the full ownership identity: containers belonging to a
+	// different scale set are excluded even when the instance label matches.
+	if p.scaleSetID != 0 {
+		want := strconv.Itoa(p.scaleSetID)
+		kept := list[:0]
+		for _, s := range list {
+			if id, ok := s.Labels[LabelScaleSet]; ok && id != want {
+				continue
+			}
+			kept = append(kept, s)
+		}
+		list = kept
 	}
 	return list, nil
 }

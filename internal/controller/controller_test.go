@@ -20,12 +20,33 @@ import (
 
 const testInstance = "test-instance"
 
+// Shared test constants (kept as constants to satisfy goconst and keep the
+// fixtures consistent across tests).
+const (
+	testJobID        = "job-1"
+	testResultOK     = "succeeded"
+	testStateExited  = "exited"
+	testLabelManaged = "io.github-runner-autoscaler.managed"
+	testLabelInst    = "io.github-runner-autoscaler.instance"
+	testLabelRunner  = "io.github-runner-autoscaler.runner-name"
+)
+
+// managedLabels builds the ownership label set used in test fixtures.
+func managedLabels(runnerName string) map[string]string {
+	return map[string]string{
+		testLabelManaged: "true",
+		testLabelInst:    testInstance,
+		testLabelRunner:  runnerName,
+	}
+}
+
 // fakeProvisioner records container operations without Docker.
 type fakeProvisioner struct {
 	mu         sync.Mutex
 	created    map[string]string // runner name -> container ID
 	removed    []string
 	createErr  error
+	removeErr  error
 	startedAt  time.Time
 	listResult []container.Summary
 }
@@ -50,6 +71,9 @@ func (f *fakeProvisioner) CreateRunner(_ context.Context, name, _, _ string) (st
 func (f *fakeProvisioner) Remove(_ context.Context, containerID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.removeErr != nil {
+		return f.removeErr
+	}
 	f.removed = append(f.removed, containerID)
 	return nil
 }
@@ -182,7 +206,7 @@ func TestJobCompletedRemovesRunner(t *testing.T) {
 	completed := &scaleset.RunnerScaleSetMessage{
 		MessageID: 2,
 		JobCompletedMessages: []*scaleset.JobCompleted{
-			{RunnerName: runnerName, JobID: "job-1", Result: "succeeded"},
+			{RunnerName: runnerName, JobID: testJobID, Result: testResultOK},
 		},
 		Statistics: &scaleset.RunnerScaleSetStatistic{},
 	}
@@ -215,7 +239,7 @@ func TestDuplicateJobCompletedIsIdempotent(t *testing.T) {
 	completed := &scaleset.RunnerScaleSetMessage{
 		MessageID: 2,
 		JobCompletedMessages: []*scaleset.JobCompleted{
-			{RunnerName: runnerName, JobID: "job-1"},
+			{RunnerName: runnerName, JobID: testJobID},
 		},
 	}
 	if err := c.Scale(context.Background(), completed); err != nil {
@@ -267,7 +291,7 @@ func TestRecoverPreservesRunningContainers(t *testing.T) {
 		{
 			ID:     "cid-running",
 			State:  "running",
-			Labels: map[string]string{"io.github-runner-autoscaler.managed": "true", "io.github-runner-autoscaler.instance": "test-instance", "io.github-runner-autoscaler.runner-name": "runner-recovered"},
+			Labels: managedLabels("runner-recovered"),
 		},
 	}
 
@@ -281,8 +305,12 @@ func TestRecoverPreservesRunningContainers(t *testing.T) {
 	if !ok {
 		t.Fatal("recovered runner not tracked")
 	}
-	if r.Phase != reconcile.PhaseIdle {
-		t.Fatalf("recovered phase = %s, want idle", r.Phase)
+	// A discovered running container with no persisted running state is
+	// recovered as unknown, never idle: it may be executing a legitimate job
+	// whose events were lost across the restart. It is never removed
+	// automatically until its state is confirmed.
+	if r.Phase != reconcile.PhaseUnknown {
+		t.Fatalf("recovered phase = %s, want unknown (safe classification)", r.Phase)
 	}
 }
 
@@ -291,8 +319,8 @@ func TestRecoverRemovesStaleContainers(t *testing.T) {
 	fake.listResult = []container.Summary{
 		{
 			ID:     "cid-dead",
-			State:  "exited",
-			Labels: map[string]string{"io.github-runner-autoscaler.managed": "true", "io.github-runner-autoscaler.instance": "test-instance", "io.github-runner-autoscaler.runner-name": "runner-dead"},
+			State:  testStateExited,
+			Labels: managedLabels("runner-dead"),
 		},
 	}
 
@@ -326,3 +354,331 @@ func (f *failingProvisioner) CreateRunner(context.Context, string, string, strin
 }
 
 func listenerInitialMessageID() int { return -1 }
+
+// TestFailedProvisioningReleasesCapacity verifies that a provisioning
+// failure does not permanently consume runner capacity: after a failure the
+// controller can still provision a replacement runner on the next scale
+// pass.
+func TestFailedProvisioningReleasesCapacity(t *testing.T) {
+	c, fake := testController(t)
+	c.cfg.MaxRunners = 2
+
+	// First pass: provisioning fails.
+	c.provision = &failingProvisioner{}
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.Scale(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if c.tracker.Active() != 0 {
+		t.Fatalf("failed runner must not consume capacity, active = %d", c.tracker.Active())
+	}
+
+	// Second pass: provisioning succeeds again. The failed record must not
+	// block capacity. Reset the backoff state so the retry gate does not
+	// interfere with this test's focus on capacity accounting.
+	c.provision = fake
+	c.mu.Lock()
+	c.provisionFailures = 0
+	c.mu.Unlock()
+	if err := c.Scale(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if c.tracker.Active() != 1 {
+		t.Fatalf("expected recovery to provision a runner after failure, active = %d", c.tracker.Active())
+	}
+	if len(fake.created) != 1 {
+		t.Fatalf("expected one created runner, got %d", len(fake.created))
+	}
+}
+
+// TestCleanupRetryOnRedeliveredCompletion verifies that a completion message
+// redelivered after a failed Docker removal resumes cleanup instead of
+// rejecting the cleaning->cleaning transition.
+func TestCleanupRetryOnRedeliveredCompletion(t *testing.T) {
+	c, fake := testController(t)
+
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.Scale(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var runnerName string
+	for name := range fake.created {
+		runnerName = name
+	}
+
+	completed := &scaleset.RunnerScaleSetMessage{
+		MessageID: 2,
+		JobCompletedMessages: []*scaleset.JobCompleted{
+			{RunnerName: runnerName, JobID: testJobID},
+		},
+	}
+
+	// First delivery: removal fails. The record must stay in cleaning and
+	// the error must propagate so GitHub redelivers.
+	fake.removeErr = errors.New("docker busy")
+	err := c.Scale(context.Background(), completed)
+	if err == nil {
+		t.Fatal("expected removal failure to be reported for redelivery")
+	}
+	r, ok := c.tracker.Get(runnerName)
+	if !ok {
+		t.Fatal("runner record must be retained while cleanup is pending")
+	}
+	if r.Phase != reconcile.PhaseCleaning {
+		t.Fatalf("phase = %s, want cleaning", r.Phase)
+	}
+
+	// Redelivery: cleanup resumes and succeeds.
+	fake.removeErr = nil
+	if err := c.Scale(context.Background(), completed); err != nil {
+		t.Fatalf("redelivered completion must resume cleanup: %v", err)
+	}
+	if _, ok := c.tracker.Get(runnerName); ok {
+		t.Fatal("runner record must be removed after successful cleanup")
+	}
+}
+
+// TestScaleDownRetiresSurplusIdle verifies that when demand drops the
+// controller actively retires surplus idle runners instead of waiting for
+// the idle timeout, while preserving running runners.
+func TestScaleDownRetiresSurplusIdle(t *testing.T) {
+	c, fake := testController(t)
+
+	// Provision two runners.
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2},
+	}
+	if err := c.Scale(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if c.tracker.Active() != 2 {
+		t.Fatalf("expected 2 runners, got %d", c.tracker.Active())
+	}
+
+	// Mark one as running so it is preserved.
+	var names []string
+	for name := range fake.created {
+		names = append(names, name)
+	}
+	runningName := names[0]
+	started := &scaleset.JobStarted{RunnerName: runningName, JobID: "job-run"}
+	startMsg := &scaleset.RunnerScaleSetMessage{
+		MessageID:          2,
+		JobStartedMessages: []*scaleset.JobStarted{started},
+		Statistics:         &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2},
+	}
+	if err := c.Scale(context.Background(), startMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Demand drops to one job: the idle surplus runner is retired, the
+	// running one is preserved.
+	dropMsg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  3,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.Scale(context.Background(), dropMsg); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.tracker.Get(runningName); !ok {
+		t.Fatal("running runner must be preserved during scale-down")
+	}
+	if c.tracker.Active() != 1 {
+		t.Fatalf("expected surplus idle runner retired, active = %d", c.tracker.Active())
+	}
+}
+
+// TestRecoverDropsStaleStateRecords verifies that a persisted runner record
+// whose container no longer exists is dropped during recovery.
+func TestRecoverDropsStaleStateRecords(t *testing.T) {
+	c, _ := testController(t)
+	// Persist a record for a container that does not exist in Docker.
+	c.store.Upsert(state.RunnerRecord{Name: "stale-runner", ContainerID: "cid-gone", Phase: state.PhaseIdle})
+	if err := c.store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// Re-open a controller sharing the same store to simulate a restart.
+	registry := security.NewSecretRegistry()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	fake := newFake() // no containers discovered
+	c2 := New(c.cfg, nil, fake, c.store, registry, logger, telemetry.New())
+	c2.SetJITProvider(fakeJIT{})
+	c2.scaleSetID = 1
+
+	if err := c2.recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c2.tracker.Get("stale-runner"); ok {
+		t.Fatal("stale state record must be dropped when its container is gone")
+	}
+}
+
+// TestRecoverUnknownRunningContainerIsNeverRemoved verifies that a running
+// container discovered without persisted running state is recovered as
+// unknown and is never removed by reconciliation.
+func TestRecoverUnknownRunningContainerIsNeverRemoved(t *testing.T) {
+	c, fake := testController(t)
+	fake.listResult = []container.Summary{
+		{
+			ID:     "cid-unknown",
+			State:  "running",
+			Labels: managedLabels("runner-unknown"),
+		},
+	}
+	if err := c.recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r, ok := c.tracker.Get("runner-unknown")
+	if !ok {
+		t.Fatal("running container must be tracked")
+	}
+	if r.Phase != reconcile.PhaseUnknown {
+		t.Fatalf("phase = %s, want unknown", r.Phase)
+	}
+	// A reconcile pass must not remove the unknown running container.
+	if err := c.reconcileDocker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.removed) != 0 {
+		t.Fatalf("unknown running container must never be removed, removed: %v", fake.removed)
+	}
+	if _, ok := c.tracker.Get("runner-unknown"); !ok {
+		t.Fatal("unknown runner must remain tracked")
+	}
+}
+
+// TestReconcileDockerRemovesExitedRunner verifies the continuous
+// reconciliation loop removes a runner whose container exited (crash, OOM,
+// daemon restart) even without a GitHub job event.
+func TestReconcileDockerRemovesExitedRunner(t *testing.T) {
+	c, fake := testController(t)
+
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.Scale(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var runnerName, containerID string
+	for name, id := range fake.created {
+		runnerName, containerID = name, id
+	}
+
+	// The container exits (crashed) without any job event.
+	fake.listResult = []container.Summary{
+		{
+			ID:     containerID,
+			State:  testStateExited,
+			Labels: managedLabels(runnerName),
+		},
+	}
+	if err := c.reconcileDocker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.tracker.Get(runnerName); ok {
+		t.Fatal("exited runner record must be released by reconciliation")
+	}
+	if c.tracker.Active() != 0 {
+		t.Fatalf("capacity must be released, active = %d", c.tracker.Active())
+	}
+}
+
+// TestReconcileDockerPreservesRunningRunner verifies that reconciliation
+// never removes a runner the tracker believes is running, even if its
+// container has exited: the job completion path is authoritative.
+func TestReconcileDockerPreservesRunningRunner(t *testing.T) {
+	c, fake := testController(t)
+
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.Scale(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var runnerName, containerID string
+	for name, id := range fake.created {
+		runnerName, containerID = name, id
+	}
+
+	startMsg := &scaleset.RunnerScaleSetMessage{
+		MessageID:          2,
+		JobStartedMessages: []*scaleset.JobStarted{{RunnerName: runnerName, JobID: testJobID}},
+		Statistics:         &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.Scale(context.Background(), startMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Container exited but the tracker still believes a job is running.
+	fake.listResult = []container.Summary{
+		{
+			ID:     containerID,
+			State:  testStateExited,
+			Labels: managedLabels(runnerName),
+		},
+	}
+	if err := c.reconcileDocker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.tracker.Get(runnerName); !ok {
+		t.Fatal("running runner must be preserved until job completion is delivered")
+	}
+	if len(fake.removed) != 0 {
+		t.Fatalf("running runner must not be removed, removed: %v", fake.removed)
+	}
+}
+
+// TestScaleDownUsesAssignedJobsAlone verifies that TotalAssignedJobs is not
+// added to TotalRunningJobs (which would double-count running work).
+func TestScaleDownUsesAssignedJobsAlone(t *testing.T) {
+	c, fake := testController(t)
+	c.cfg.MaxRunners = 5
+
+	// One assigned job that is also running: assigned=1, running=1.
+	// Demand must be 1 runner, not 2.
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID: 1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{
+			TotalAssignedJobs: 1,
+			TotalRunningJobs:  1,
+		},
+	}
+	if err := c.Scale(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.created) != 1 {
+		t.Fatalf("expected exactly 1 runner for 1 assigned+running job, got %d", len(fake.created))
+	}
+}
+
+// TestBackoffIsBounded verifies the backoff function stays bounded (base
+// 500ms doubling to a 30s cap, plus up to 25% jitter) and that the jittered
+// value never exceeds the cap by more than the jitter fraction.
+func TestBackoffIsBounded(t *testing.T) {
+	const cap = 30 * time.Second
+	for attempt := 1; attempt <= 12; attempt++ {
+		for range 20 {
+			d := Backoff(attempt)
+			if d <= 0 {
+				t.Fatalf("non-positive backoff at attempt %d: %v", attempt, d)
+			}
+			// Cap plus at most 25% jitter.
+			if d > cap+cap/4 {
+				t.Fatalf("backoff unbounded at attempt %d: %v", attempt, d)
+			}
+		}
+	}
+	// Early attempts grow: attempt 1 (~0.5-0.625s) is below the cap.
+	if d := Backoff(1); d >= cap {
+		t.Fatalf("attempt 1 backoff reached the cap: %v", d)
+	}
+}

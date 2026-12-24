@@ -8,11 +8,12 @@ daemon (use the rootless DinD image or an external rootless daemon), or set
 `REQUIRE_ROOTLESS_DOCKER=false` only after reading
 `docs/threat-model.md` and accepting the documented risks.
 
-## Controller refuses to start: "insecure plaintext TCP endpoints are rejected"
+## Controller refuses to start: "remote Docker endpoint ... requires DOCKER_TLS_VERIFY=1"
 
-`DOCKER_HOST` uses `tcp://`. Use a Unix socket (`unix://...`) or mutual TLS
-(`tls://...` with `DOCKER_TLS_VERIFY=1` and certificates). Never disable TLS
-verification to work around deployment issues.
+A remote (`tcp://`/`tls://`) `DOCKER_HOST` was configured without mutual TLS.
+Set `DOCKER_TLS_VERIFY=1` and `DOCKER_CERT_PATH` to a directory containing
+`ca.pem`, `cert.pem` and `key.pem`. Plaintext TCP is never accepted and TLS
+verification is never disabled; use a Unix socket for local deployments.
 
 ## Runner image digest enforcement fails
 

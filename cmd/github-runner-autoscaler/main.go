@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/controller"
@@ -123,11 +125,32 @@ func cmdRun(args []string) int {
 	healthChecker.SetDetail("configuration", true)
 	healthChecker.SetDetail("docker", true)
 
+	metrics := telemetry.New()
+	var metricsServer *http.Server
 	if cfg.MetricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", metrics.Handler())
+		metricsServer = &http.Server{
+			Addr:              cfg.MetricsAddr,
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+		}
 		logger.Info("metrics endpoint enabled", "addr", cfg.MetricsAddr)
+		go func() {
+			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Error("metrics server exited", "error", err.Error())
+			}
+		}()
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = metricsServer.Shutdown(shutdownCtx)
+		}()
+	} else {
+		logger.Info("metrics endpoint disabled", "hint", "set METRICS_ADDR to enable")
 	}
 
-	ctrl := controller.New(cfg, ghClient, provisioner, store, registry, logger, telemetry.New())
+	ctrl := controller.New(cfg, ghClient, provisioner, store, registry, logger, metrics)
 
 	go func() {
 		if err := healthChecker.Run(ctx); err != nil {
@@ -135,7 +158,22 @@ func cmdRun(args []string) int {
 		}
 	}()
 
-	healthChecker.SetReady(true)
+	// Readiness reflects the controller's startup sequence: /readyz returns
+	// 503 until the scale set is registered, the image is verified, restart
+	// recovery completed and the message session is established.
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				healthChecker.SetReady(false)
+				return
+			case <-ticker.C:
+				healthChecker.SetReady(ctrl.Ready())
+			}
+		}
+	}()
 
 	logger.Info("starting github-runner-autoscaler",
 		"version", version,

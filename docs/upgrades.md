@@ -105,7 +105,7 @@ Because runner automatic updates are disabled (`DisableUpdate: true`), you
 must regularly update the runner image digest **before GitHub stops
 accepting outdated runner versions**. GitHub's current policy: runners must
 be updated within 30 days of a new release or they are disabled. Schedule
-this as recurring maintenance (Dependabot does not track the runner image
+this as recurring maintenance (Renovate does not track the runner image
 digest automatically; add it to your maintenance checklist).
 
 ## Rootless DinD image upgrade

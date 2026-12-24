@@ -9,8 +9,14 @@
 //	make test-integration
 //
 // The tests expect a rootless Docker daemon reachable at DOCKER_HOST (or the
-// default unix:///run/ci-docker/docker.sock) and the official runner image
-// (or a small stand-in) available. Set INTEGRATION_RUNNER_IMAGE to override.
+// default unix:///run/ci-docker/docker.sock). Unlike a skipped suite, an
+// unavailable or incompatible daemon is a hard failure: these tests must
+// never report success without exercising the code paths.
+//
+// The default fixture image is a small local image built by the test harness
+// that provides /home/runner/run.sh, matching the official runner image's
+// entrypoint. Set INTEGRATION_RUNNER_IMAGE to override with a compatible
+// image (for example the digest-pinned official runner image).
 package integration
 
 import (
@@ -28,6 +34,12 @@ import (
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/security"
 )
 
+// fixtureImage is the default stand-in runner image. It must provide
+// /home/runner/run.sh because CreateRunner hardcodes that entrypoint. The
+// harness builds it from testdata/fixture when INTEGRATION_RUNNER_IMAGE is
+// unset.
+const fixtureImage = "localhost/github-runner-autoscaler-integration-fixture:latest"
+
 func testEnv(t *testing.T) (*config.Config, string) {
 	t.Helper()
 	host := os.Getenv("DOCKER_HOST")
@@ -36,9 +48,8 @@ func testEnv(t *testing.T) (*config.Config, string) {
 	}
 	image := os.Getenv("INTEGRATION_RUNNER_IMAGE")
 	if image == "" {
-		// alpine is small and sufficient for container lifecycle checks;
-		// the security profile assertions do not depend on the runner image.
-		image = "docker.io/library/alpine:3.20"
+		image = fixtureImage
+		ensureFixtureImage(t, host)
 	}
 	cfg := &config.Config{
 		ControllerInst:            "integration-test",
@@ -68,7 +79,10 @@ func newProvisioner(t *testing.T, cfg *config.Config) *docker.Provisioner {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	p, err := docker.NewProvisioner(ctx, cfg, registry, logger)
 	if err != nil {
-		t.Skipf("daemon not available or not rootless: %v", err)
+		// Fail rather than skip: an unavailable or incompatible daemon means
+		// the integration suite did not run, which must not be reported as
+		// success.
+		t.Fatalf("docker daemon not available or not rootless at %s: %v", cfg.DockerHost, err)
 	}
 	t.Cleanup(p.Close)
 	return p
@@ -144,7 +158,7 @@ func TestUnmanagedContainersAreNeverRemoved(t *testing.T) {
 
 	cl, err := client.NewClientWithOpts(client.WithHost(cfg.DockerHost), client.WithAPIVersionNegotiation())
 	if err != nil {
-		t.Skipf("cannot connect: %v", err)
+		t.Fatalf("cannot connect to docker daemon: %v", err)
 	}
 	defer cl.Close()
 
@@ -154,7 +168,7 @@ func TestUnmanagedContainersAreNeverRemoved(t *testing.T) {
 		Cmd:   []string{"sh", "-c", "sleep 300"},
 	}, nil, nil, nil, "integration-unmanaged")
 	if err != nil {
-		t.Skipf("cannot create unmanaged container: %v", err)
+		t.Fatalf("cannot create unmanaged container: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = cl.ContainerRemove(context.WithoutCancel(context.Background()), resp.ID, container.RemoveOptions{Force: true})

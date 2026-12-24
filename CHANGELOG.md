@@ -1,10 +1,13 @@
 # Changelog
 
-All notable changes to this project are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
-adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+All notable changes to this project are documented here.
 
-## [Unreleased]
+This changelog is **automatically maintained by
+[Release Please](https://github.com/googleapis/release-please-action)** from
+[Conventional Commits](https://www.conventionalcommits.org/). Do not edit the
+released sections by hand; instead, write Conventional Commit messages
+(`feat:`, `fix:`, `feat!:` …) and Release Please will assemble the next
+release. The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.0] - 2026-12-24
 
@@ -36,5 +39,4 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Documentation: architecture, threat model, configuration, authentication,
   deployment, operations, troubleshooting, upgrades, security validation.
 
-[Unreleased]: https://github.com/xmrflipflop/github-runner-autoscaler/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/xmrflipflop/github-runner-autoscaler/releases/tag/v0.1.0

@@ -33,14 +33,16 @@ Example on the daemon host (rootless daemon started with
 Set in `.env` / compose environment:
 
 ```dotenv
-DOCKER_HOST=tls://ci-docker.internal:2376
+DOCKER_HOST=tcp://ci-docker.internal:2376
+DOCKER_TLS_VERIFY=1
+DOCKER_CERT_PATH=/run/docker-tls
 ```
 
 and mount the certificate directory (`ca.pem`, `cert.pem`, `key.pem`)
-read-only at `/run/docker-tls`, setting `DOCKER_TLS_CERTDIR` and
-`DOCKER_CERT_DIR`. The controller enforces certificate verification and
-rejects plaintext TCP endpoints. Do not publish the daemon port to the
-host unless firewalled; prefer an internal network.
+read-only at `/run/docker-tls`. The controller enforces certificate
+authority and hostname verification and rejects plaintext TCP endpoints. Do
+not publish the daemon port to the host unless firewalled; prefer an internal
+network.
 
 ## Deploy
 

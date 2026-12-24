@@ -1,0 +1,68 @@
+name: Release Please
+
+# Maintains release pull requests and CHANGELOG.md from Conventional Commits,
+# and creates Git tags + GitHub Releases when a release PR is merged.
+#
+# The tag push performed by Release Please does NOT trigger .github/workflows
+# via the default GITHUB_TOKEN (GitHub suppresses workflow runs triggered by
+# the token to prevent recursion). Publishing is therefore driven explicitly:
+# this workflow reads the Release Please outputs and calls the reusable
+# publish workflow directly (see .github/workflows/publish.yaml).
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# Serialize Release Please runs so release PRs and tags are created in order.
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release Please
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.release.outputs.sha }}
+      major: ${{ steps.release.outputs.major }}
+      minor: ${{ steps.release.outputs.minor }}
+      patch: ${{ steps.release.outputs.patch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  # When Release Please created a release (a release PR was merged), invoke
+  # the reusable publish workflow directly using its outputs. This avoids the
+  # GITHUB_TOKEN tag-push limitation entirely.
+  publish:
+    name: Publish release image
+    needs: release
+    if: needs.release.outputs.release_created == 'true'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/publish.yaml
+    with:
+      version: ${{ needs.release.outputs.version }}
+      tag: ${{ needs.release.outputs.tag_name }}
+      commit_sha: ${{ needs.release.outputs.sha }}
+      prerelease: false
+    secrets: inherit

@@ -11,10 +11,10 @@
 #    controller through a volume. The daemon must place its socket where
 #    DOCKER_HOST points.
 #
-# 2. Mutual TLS: set DOCKER_HOST to tls://host:2376 and provide
-#    DOCKER_TLS_CERTDIR with ca.pem, cert.pem and key.pem mounted read-only.
-#    Certificate verification is mandatory; insecure plaintext TCP is
-#    rejected by the controller.
+# 2. Mutual TLS: set DOCKER_HOST to tcp://host:2376, DOCKER_TLS_VERIFY=1 and
+#    DOCKER_CERT_PATH to a directory with ca.pem, cert.pem and key.pem
+#    mounted read-only. Certificate verification is mandatory; insecure
+#    plaintext TCP is rejected by the controller.
 #
 # No DinD container is defined in this file.
 
@@ -62,9 +62,9 @@ services:
       # Unix socket mode:
       DOCKER_HOST: unix:///run/external-docker/docker.sock
       # TLS mode (mutual authentication, no published insecure ports):
-      # DOCKER_HOST: tls://ci-docker.internal:2376
-      # DOCKER_TLS_CERTDIR: /run/docker-tls
-      # DOCKER_CERT_DIR: /run/docker-tls
+      # DOCKER_HOST: tcp://ci-docker.internal:2376
+      # DOCKER_TLS_VERIFY: "1"
+      # DOCKER_CERT_PATH: /run/docker-tls
       REQUIRE_ROOTLESS_DOCKER: ${REQUIRE_ROOTLESS_DOCKER:-true}
       REQUIRE_RUNNER_IMAGE_DIGEST: ${REQUIRE_RUNNER_IMAGE_DIGEST:-true}
       ALLOW_PAT_AUTH: "false"

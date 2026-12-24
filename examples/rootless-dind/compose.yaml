@@ -18,6 +18,35 @@
 name: github-runner-autoscaler
 
 services:
+  # One-time volume initialisation. Named volumes are created empty and
+  # owned by root on a clean deployment; this service prepares the shared
+  # directories for the unprivileged uid 1000 that both the nested daemon
+  # and the controller run as. It is tightly scoped: it only touches the two
+  # named volumes this stack owns and exits immediately afterwards.
+  init:
+    image: ${DIND_IMAGE:?Set DIND_IMAGE in .env}
+    user: "1000:1000"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -eu
+        # Socket directory shared with the controller (nested daemon writes
+        # its Unix socket here).
+        mkdir -p /run/ci-docker
+        chmod 0777 /run/ci-docker
+        # Controller persistent state directory.
+        mkdir -p /var/lib/github-runner-autoscaler
+        chmod 0700 /var/lib/github-runner-autoscaler
+        # Nested daemon storage root.
+        mkdir -p /home/rootless/.local/share/docker
+        chmod 0700 /home/rootless/.local/share/docker
+        echo "volume initialisation complete"
+    volumes:
+      - docker-data:/home/rootless/.local/share/docker
+      - docker-socket:/run/ci-docker
+      - controller-state:/var/lib/github-runner-autoscaler
+    restart: "no"
+
   # Dedicated rootless Docker daemon for CI runners. The outer container is
   # privileged because rootless DinD requires user namespace creation; this
   # is an unavoidable exception for this deployment method (see
@@ -28,11 +57,15 @@ services:
     restart: unless-stopped
     privileged: true
 
-    # Run the upstream rootless entrypoint explicitly with a single Unix
-    # socket host. Passing dockerd arguments suppresses the entrypoint's
-    # default TCP listeners (2375/2376); no ports are published.
-    entrypoint: ["dockerd"]
+    # Run the official rootless entrypoint, which performs the essential
+    # rootless setup (userns/rootlesskit) before starting the daemon.
+    # Passing "dockerd" explicitly as the first argument selects the
+    # dockerd path and suppresses the entrypoint's default TCP listeners
+    # (2375/2376); no ports are published. Running dockerd directly would
+    # bypass rootlesskit and is NOT equivalent.
+    entrypoint: ["dockerd-entrypoint.sh"]
     command:
+      - dockerd
       - "--host=unix:///run/ci-docker/docker.sock"
 
     environment:
@@ -62,6 +95,10 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
+
+    depends_on:
+      init:
+        condition: service_completed_successfully
 
   controller:
     image: ${CONTROLLER_IMAGE:?Set CONTROLLER_IMAGE in .env}

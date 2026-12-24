@@ -48,12 +48,15 @@ computed from GitHub's authoritative statistics.
 
 | Variable | Default | Description |
 | - | - | - |
-| `DOCKER_HOST` | `unix:///run/ci-docker/docker.sock` | Dedicated daemon endpoint. Unix socket or `tls://` (mTLS) only. Plaintext `tcp://` is rejected. No automatic fallback to other endpoints. |
+| `DOCKER_HOST` | `unix:///run/ci-docker/docker.sock` | Dedicated daemon endpoint. Unix socket only, or a remote endpoint with mutual TLS. Plaintext `tcp://` is rejected. No automatic fallback to other endpoints. |
 | `REQUIRE_ROOTLESS_DOCKER` | `true` | Refuse to start unless the daemon identifies as rootless. |
+| `DOCKER_TLS_VERIFY` | — | Required (`1`) for remote (`tcp://`/`tls://`) endpoints. Enables certificate verification. |
+| `DOCKER_CERT_PATH` | — | Directory containing `ca.pem`, `cert.pem` and `key.pem` for remote endpoints. `DOCKER_TLS_CERTDIR` is also honoured. |
 
-Standard Docker TLS environment variables (`DOCKER_CERT_DIR`,
-`DOCKER_TLS_CERTDIR`, etc.) are honoured by the Docker client when a
-`tls://` host is configured. Certificate verification is never disabled.
+Remote Docker endpoints require mutual TLS with certificate authority and
+hostname verification; the conventional `DOCKER_TLS_VERIFY` and
+`DOCKER_CERT_PATH` environment variables are used. Certificate verification
+is never disabled and plaintext TCP is never accepted.
 
 ## Security policy
 
@@ -107,8 +110,11 @@ resources intended for others. This is the default and is documented as such.
 **strict** — requires per-runner cgroup enforcement through the Docker API
 and refuses to provision runners when enforcement is unavailable. It never
 silently omits requested limits. Nested rootless Docker may lack cgroup
-delegation depending on the host kernel and cgroup v2 configuration; the
-controller detects daemon `PidsLimit` support at startup and fails closed.
+delegation depending on the host kernel and cgroup v2 configuration. At
+startup the controller checks daemon capability flags (`SwapLimit`,
+`CPUCfsPeriod`/`CPUCfsQuota`, `PidsLimit`) and then runs a disposable probe
+container to verify the configured memory, CPU and process limits are
+actually applied; if any limit is not enforced, provisioning fails closed.
 
 ## Observability
 
