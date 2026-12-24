@@ -23,6 +23,10 @@ import (
 
 // fakeAPI is an in-memory dockerAPI recording the calls made against it.
 type fakeAPI struct {
+	info         system.Info
+	serverAPI    string
+	serverMinAPI string
+	clientAPI    string
 	calls        []string
 	imagePresent bool
 	pulled       bool
@@ -34,10 +38,11 @@ type fakeAPI struct {
 	removed      []string
 }
 
-func (f *fakeAPI) Info(context.Context) (system.Info, error) { return system.Info{}, nil }
+func (f *fakeAPI) Info(context.Context) (system.Info, error) { return f.info, nil }
 func (f *fakeAPI) ServerVersion(context.Context) (types.Version, error) {
-	return types.Version{APIVersion: "1.51"}, nil
+	return types.Version{APIVersion: f.serverAPI, MinAPIVersion: f.serverMinAPI}, nil
 }
+func (f *fakeAPI) ClientVersion() string { return f.clientAPI }
 
 func (f *fakeAPI) ImageInspect(_ context.Context, _ string, _ ...client.ImageInspectOption) (image.InspectResponse, error) {
 	f.calls = append(f.calls, "image-inspect")
@@ -243,5 +248,45 @@ func TestAggregateModeRequiresNoProbe(t *testing.T) {
 	// unlimited probe result is acceptable.
 	if err := checkEffectiveLimits(hc.Resources, "cgroup=v2\nmemory=max\ncpu=max 100000\npids=max\n"); err != nil {
 		t.Fatalf("aggregate mode must not require per-runner enforcement: %v", err)
+	}
+}
+
+// TestVerifyDaemonAcceptsNewerDaemon is the regression test for the API
+// version check: it compared the daemon's maximum API version (1.56 on
+// Docker 29.9) against the supported ceiling and refused every current
+// daemon, including the pinned rootless DinD image. The negotiated version
+// is what the controller actually speaks.
+func TestVerifyDaemonAcceptsNewerDaemon(t *testing.T) {
+	const (
+		sdkAPI      = "1.51" // highest version the pinned SDK speaks
+		tooOldAPI   = "1.23"
+		docker29API = "1.56"
+	)
+	rootless := system.Info{SecurityOptions: []string{"name=rootless"}}
+	cases := map[string]struct {
+		api     *fakeAPI
+		wantErr string
+	}{
+		"docker 29 daemon negotiates down": {&fakeAPI{info: rootless, serverAPI: docker29API, serverMinAPI: "1.40", clientAPI: sdkAPI}, ""},
+		"older daemon negotiated":          {&fakeAPI{info: rootless, serverAPI: "1.45", serverMinAPI: minAPIVersion, clientAPI: "1.45"}, ""},
+		"daemon too old":                   {&fakeAPI{info: rootless, serverAPI: tooOldAPI, serverMinAPI: "1.12", clientAPI: tooOldAPI}, "outside the supported range"},
+		"daemon drops client version":      {&fakeAPI{info: rootless, serverAPI: "1.60", serverMinAPI: "1.53", clientAPI: sdkAPI}, "requires API version 1.53"},
+		"not rootless":                     {&fakeAPI{serverAPI: docker29API, serverMinAPI: "1.40", clientAPI: sdkAPI}, "does not identify as rootless"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := newTestProvisioner(testConfig(t))
+			p.client = tc.api
+			err := p.verifyDaemon(context.Background())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("verifyDaemon: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }

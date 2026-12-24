@@ -44,7 +44,9 @@ const (
 	LabelJobID        = "io.github-runner-autoscaler.job-id"
 )
 
-// Supported daemon API version range. Docker 28.x negotiates 1.24–1.51+.
+// Supported range for the API version negotiated with the daemon. The Docker
+// SDK pinned in go.mod speaks at most API 1.51; newer daemons (Docker 29.x
+// reports 1.52+) negotiate down to it.
 const (
 	minAPIVersion = "1.24"
 	maxAPIVersion = "1.52"
@@ -66,6 +68,7 @@ var RunnerEnvAllowlist = []string{
 type dockerAPI interface {
 	Info(ctx context.Context) (system.Info, error)
 	ServerVersion(ctx context.Context) (types.Version, error)
+	ClientVersion() string
 	ImageInspect(ctx context.Context, imageID string, opts ...client.ImageInspectOption) (image.InspectResponse, error)
 	ImagePull(ctx context.Context, ref string, options image.PullOptions) (io.ReadCloser, error)
 	ContainerCreate(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error)
@@ -189,8 +192,17 @@ func (p *Provisioner) verifyDaemon(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to query Docker API version: %w", p.registry.RedactError(err))
 	}
-	if !versionSupported(version.APIVersion) {
-		return fmt.Errorf("negotiated Docker API version %q is outside the supported range [%s, %s]", version.APIVersion, minAPIVersion, maxAPIVersion)
+	// The daemon's own API version is its maximum and is routinely newer
+	// than this client (Docker 29.x reports 1.52+). What matters is the
+	// version actually negotiated for this connection: the client downgrades
+	// to the daemon's version when the daemon is older, and otherwise uses
+	// its own maximum, which the daemon must still accept.
+	if version.MinAPIVersion != "" && compareVersions(version.MinAPIVersion, maxAPIVersion) > 0 {
+		return fmt.Errorf("docker daemon requires API version %s or newer, but this controller supports at most %s", version.MinAPIVersion, maxAPIVersion)
+	}
+	negotiated := p.client.ClientVersion()
+	if !versionSupported(negotiated) {
+		return fmt.Errorf("negotiated Docker API version %q is outside the supported range [%s, %s] (daemon supports %s-%s)", negotiated, minAPIVersion, maxAPIVersion, version.MinAPIVersion, version.APIVersion)
 	}
 
 	if p.cfg.RunnerResourceLimitMode == config.LimitModeStrict {
@@ -208,7 +220,8 @@ func (p *Provisioner) verifyDaemon(ctx context.Context) error {
 	p.logger.Info("connected to Docker daemon",
 		slog.String("host", p.cfg.DockerHost),
 		slog.Bool("rootless", infoIsRootless(info)),
-		slog.String("api_version", version.APIVersion),
+		slog.String("api_version", negotiated),
+		slog.String("daemon_api_version", version.APIVersion),
 		slog.String("operating_system", info.OperatingSystem),
 		slog.String("architecture", info.Architecture),
 	)
