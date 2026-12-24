@@ -125,40 +125,51 @@ jobs:
       - name: Start rootless Docker daemon
         run: |
           # The rootless setuptool and its dependencies are not always
-          # preinstalled on the runner image; install what is available and
-          # start the daemon.
+          # preinstalled on the runner image. The runner kernel denies the
+          # unprivileged daemon iptables/nftables permissions, so the daemon
+          # is started without its bridge network (the integration suite does
+          # not require container networking).
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends uidmap rootlesskit slirp4netns dbus-user-session
 
-          RUNTIME_DIR="/run/user/$(id -u)"
-          mkdir -p "$RUNTIME_DIR"
-          export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+          BASE="$HOME/rdocker"
+          rm -rf "$BASE"
+          mkdir -p "$BASE/run" "$BASE/data" "$BASE/state"
+          export XDG_RUNTIME_DIR="$BASE/run"
 
-          SETUPTOOL="$(command -v dockerd-rootless-setuptool.sh || true)"
-          if [ -n "$SETUPTOOL" ]; then
-            "$SETUPTOOL" install
-            systemctl --user start docker
-          else
-            # Fallback: start rootless dockerd directly under rootlesskit.
-            SOCK="$RUNTIME_DIR/docker.sock"
-            rootlesskit \
-              --state-dir="$RUNTIME_DIR/rootlesskit-state" \
-              dockerd \
-              --host="unix://$SOCK" \
-              --pidfile="$RUNTIME_DIR/docker.pid" \
-              >"$RUNTIME_DIR/dockerd.log" 2>&1 &
-            for _ in $(seq 1 60); do
-              [ -S "$SOCK" ] && break
-              sleep 1
-            done
-            if [ ! -S "$SOCK" ]; then
-              echo "::error::rootless dockerd did not create $SOCK"
-              cat "$RUNTIME_DIR/dockerd.log" || true
-              exit 1
+          # dockerd hardcodes /run/docker/plugins; make it writable for the
+          # unprivileged child.
+          sudo mkdir -p /run/docker && sudo chmod 0777 /run/docker
+
+          SOCK="$BASE/run/docker.sock"
+          rootlesskit \
+            --state-dir="$BASE/state" \
+            --copy-up=/run \
+            dockerd \
+            --host="unix://$SOCK" \
+            --data-root="$BASE/data" \
+            --exec-root="$BASE/run/exec" \
+            --pidfile="$BASE/run/docker.pid" \
+            --iptables=false --ip6tables=false --bridge=none \
+            >"$BASE/dockerd.log" 2>&1 &
+
+          for _ in $(seq 1 60); do
+            if curl -fsS --unix-socket "$SOCK" http://localhost/_ping >/dev/null 2>&1; then
+              break
             fi
+            sleep 1
+          done
+          if ! curl -fsS --unix-socket "$SOCK" http://localhost/_ping >/dev/null 2>&1; then
+            echo "::error::rootless dockerd did not become reachable at $SOCK"
+            cat "$BASE/dockerd.log" || true
+            exit 1
           fi
-          echo "DOCKER_HOST=unix://$RUNTIME_DIR/docker.sock" >> "$GITHUB_ENV"
+          if ! docker -H "unix://$SOCK" info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
+            echo "::error::daemon at $SOCK does not identify as rootless"
+            exit 1
+          fi
+          echo "DOCKER_HOST=unix://$SOCK" >> "$GITHUB_ENV"
 
       - name: Run integration tests
         run: go test -tags integration -count=1 -timeout 15m ./test/integration/...
