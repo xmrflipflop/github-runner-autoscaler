@@ -1,0 +1,35 @@
+name: Debug apparmor userns mount
+on: workflow_dispatch
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends uidmap rootlesskit slirp4netns dbus-user-session >/dev/null 2>&1
+          BASE="$HOME/rdocker"; rm -rf "$BASE"; mkdir -p "$BASE/run" "$BASE/data" "$BASE/state"
+          export XDG_RUNTIME_DIR="$BASE/run"
+          sudo mkdir -p /run/docker && sudo chmod 0777 /run/docker
+          SOCK="$BASE/run/docker.sock"
+          # Bind-mount a world-readable apparmor profiles snapshot into the
+          # rootless namespace so dockerd's profile check succeeds.
+          sudo cp /sys/kernel/security/apparmor/profiles "$BASE/apparmor-profiles" 2>/dev/null || echo "copy failed"
+          sudo chmod a+r "$BASE/apparmor-profiles" 2>/dev/null
+          ls -la "$BASE/apparmor-profiles" 2>&1
+          rootlesskit \
+            --state-dir="$BASE/state" \
+            --copy-up=/run \
+            --mount --mount
+          echo "rootlesskit mount test done"
+          # Actually start with a bind mount of the profiles file
+          rootlesskit --state-dir="$BASE/state2" --copy-up=/run \
+            sh -c 'mount --bind "'"$BASE/apparmor-profiles"' /sys/kernel/security/apparmor/profiles 2>/dev/null || true; exec dockerd --host="unix://'"$SOCK"' --data-root="'"$BASE/data"'" --exec-root="'"$BASE/run/exec"'" --pidfile="'"$BASE/run/docker.pid"'" --iptables=false --ip6tables=false --bridge=none' >"$BASE/dockerd.log" 2>&1 &
+          for i in $(seq 1 60); do curl -fsS --unix-socket "$SOCK" http://localhost/_ping >/dev/null 2>&1 && break; sleep 1; done
+          echo "== daemon up =="; curl -s --unix-socket "$SOCK" http://localhost/_ping; echo
+          grep -i apparmor "$BASE/dockerd.log" | head -3
+          mkdir -p "$BASE/ctx"
+          printf 'FROM alpine:3.20\nRUN echo hi\n' > "$BASE/ctx/Dockerfile"
+          echo "== build with bind-mounted profiles =="
+          DOCKER_BUILDKIT=0 docker -H "unix://$SOCK" build -t testbuild "$BASE/ctx" 2>&1 | tail -10
+          echo "== exit: $? =="
