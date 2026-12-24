@@ -1,0 +1,20 @@
+name: Find setuptool source
+on: workflow_dispatch
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "== apt-cache search setuptool =="
+          apt-cache search setuptool 2>/dev/null | head
+          echo "== which package owns dockerd-rootless-setuptool.sh =="
+          apt-file update >/dev/null 2>&1 || sudo apt-file update >/dev/null 2>&1 || true
+          apt-file search dockerd-rootless-setuptool.sh 2>/dev/null | head || echo "apt-file unavailable"
+          echo "== docker-ce package file list (dpkg) =="
+          dpkg -L docker-ce 2>/dev/null | grep -i rootless || echo "docker-ce has no rootless files"
+          echo "== docker-ce-cli files =="
+          dpkg -L docker-ce-cli 2>/dev/null | grep -i rootless || echo "docker-ce-cli has no rootless files"
+          echo "== search all installed for setuptool =="
+          dpkg -S dockerd-rootless-setuptool.sh 2>/dev/null || echo "not owned by any package"
+          echo "== docker repo origin =="
+          apt-cache policy docker-ce 2>/dev/null | grep -A3 "5:"
