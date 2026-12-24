@@ -171,6 +171,7 @@ func TestStartFailureRetainsContainerID(t *testing.T) {
 // The capacity is held throughout, so MAX_RUNNERS cannot be exceeded while
 // the outcome is unknown.
 func TestAmbiguousCreateRecoveredThroughLabels(t *testing.T) {
+	const ambiguousID = "cid-ambiguous"
 	c, fake := testController(t)
 	c.cfg.MaxRunners = 1
 	c.tracker = reconcile.NewTracker(reconcile.CapacityPolicy{MaxRunners: 1}, c.cfg.RunnerResourceLimitMode)
@@ -192,7 +193,7 @@ func TestAmbiguousCreateRecoveredThroughLabels(t *testing.T) {
 	fake.mu.Lock()
 	fake.createErr = nil
 	fake.listResult = []container.Summary{
-		{ID: "cid-ambiguous", State: stateRunning, Labels: managedLabels(name)},
+		{ID: ambiguousID, State: stateRunning, Labels: managedLabels(name)},
 	}
 	fake.mu.Unlock()
 	c.mu.Lock()
@@ -211,10 +212,10 @@ func TestAmbiguousCreateRecoveredThroughLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, ok := c.tracker.Get(name)
-	if !ok || r.ContainerID != "cid-ambiguous" || r.Phase != reconcile.PhaseUnknown {
+	if !ok || r.ContainerID != ambiguousID || r.Phase != reconcile.PhaseUnknown {
 		t.Fatalf("ambiguous creation not adopted through its label: %+v (tracked=%v)", r, ok)
 	}
-	if recs := c.store.Runners(); len(recs) != 1 || recs[0].ContainerID != "cid-ambiguous" {
+	if recs := c.store.Runners(); len(recs) != 1 || recs[0].ContainerID != ambiguousID {
 		t.Fatalf("adopted container must be persisted, got %+v", recs)
 	}
 }
