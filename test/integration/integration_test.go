@@ -25,6 +25,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,7 +165,7 @@ func TestUnmanagedContainersAreNeverRemoved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cannot connect to docker daemon: %v", err)
 	}
-	defer cl.Close()
+	defer func() { _ = cl.Close() }()
 
 	// Create an unmanaged container (no ownership labels).
 	resp, err := cl.ContainerCreate(ctx, &container.Config{
@@ -206,20 +207,69 @@ func TestRootlessDaemonRequired(t *testing.T) {
 	}
 }
 
+// TestStrictModeResourceLimits exercises strict mode against the real
+// daemon. Strict mode must either verify that the limits are effectively
+// enforced inside a probe container (and then apply them to runners), or
+// refuse to start naming the unenforced resource. Both outcomes are fail
+// closed; any other error, a leaked probe container, or a runner without the
+// limits fails the test. The branch taken is logged as evidence of what the
+// daemon under test supports.
 func TestStrictModeResourceLimits(t *testing.T) {
 	cfg, _ := testEnv(t)
 	cfg.RunnerResourceLimitMode = config.LimitModeStrict
 	cfg.RunnerMemoryMiB = 512
 	cfg.RunnerNanoCPUs = 500000000
 	cfg.RunnerPIDsLimit = 128
+	ctx := context.Background()
 
-	p := newProvisioner(t, cfg)
-	hc := p.RunnerHostConfig()
-	if hc.Resources.Memory != 512*1024*1024 {
-		t.Errorf("memory limit not applied: %d", hc.Resources.Memory)
+	cl, err := client.NewClientWithOpts(client.WithHost(cfg.DockerHost), client.WithAPIVersionNegotiation())
+	if err != nil {
+		t.Fatalf("cannot connect to docker daemon: %v", err)
 	}
-	if hc.Resources.PidsLimit == nil || *hc.Resources.PidsLimit != 128 {
-		t.Errorf("pids limit not applied: %v", hc.Resources.PidsLimit)
+	defer func() { _ = cl.Close() }()
+	assertNoProbeLeft := func() {
+		t.Helper()
+		list, err := cl.ContainerList(ctx, container.ListOptions{All: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range list {
+			for _, n := range c.Names {
+				if strings.TrimPrefix(n, "/") == "autoscaler-strict-probe" {
+					t.Fatalf("strict limit probe container %s was not removed", c.ID)
+				}
+			}
+		}
+	}
+
+	registry := security.NewSecretRegistry()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	p, err := docker.NewProvisioner(ctx, cfg, registry, logger)
+	if err != nil {
+		msg := err.Error()
+		if !strings.Contains(msg, "not enforced") && !strings.Contains(msg, "mismatch") && !strings.Contains(msg, "requires daemon") {
+			t.Fatalf("strict mode failed for a reason other than missing enforcement: %v", err)
+		}
+		assertNoProbeLeft()
+		t.Logf("RESULT: daemon cannot enforce per-runner limits; strict mode refused to start as required: %v", err)
+		return
+	}
+	defer p.Close()
+	assertNoProbeLeft()
+	t.Log("RESULT: daemon enforces per-runner limits; strict mode verified them inside the probe container")
+
+	id, err := p.CreateRunner(ctx, "integration-runner-strict", "jit", "job-strict")
+	if err != nil {
+		t.Fatalf("CreateRunner: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Remove(context.WithoutCancel(ctx), id) })
+	insp, err := cl.ContainerInspect(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := insp.HostConfig
+	if hc.Memory != 512*1024*1024 || hc.NanoCPUs != 500000000 || hc.PidsLimit == nil || *hc.PidsLimit != 128 {
+		t.Fatalf("runner limits not applied: memory=%d nanoCPUs=%d pids=%v", hc.Memory, hc.NanoCPUs, hc.PidsLimit)
 	}
 }
 
