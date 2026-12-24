@@ -61,7 +61,37 @@ docker compose logs -f controller
 
 The script checks the deployed infrastructure against the security
 invariants in `docs/security-validation.md` without dumping sensitive
-configuration.
+configuration (every query uses a targeted `docker inspect` template; no
+environment or full inspect output is printed). It covers:
+
+- Compose: configuration validates; no `build:` directives.
+- Controller: running; numeric non-root uid (names, `root`, uid/gid 0 and
+  an unset user all fail); not privileged; read-only root filesystem;
+  `CapDrop` contains `ALL`; `CapAdd` empty; `no-new-privileges`; no
+  published ports or host network; no host Docker socket; only the allowed
+  mounts (`docker-socket` volume read-only at `/run/ci-docker`,
+  `controller-state` volume, read-only `github-app.pem` bind).
+- DinD: running; no published ports; socket volume exists and is mounted.
+- Nested daemon (via `docker exec <dind> docker -H unix:///run/ci-docker/docker.sock`):
+  reachable; rootless (`SecurityOptions` contains `name=rootless`); no
+  `tcp://` host and no listening TCP socket in the dind network namespace
+  (Docker's embedded DNS on `127.0.0.11` excepted); every container carries
+  the `io.github-runner-autoscaler.managed` label (the strict-limit probe is
+  labelled `managed=false` and is not flagged).
+- Each managed runner: `CapDrop` `ALL`, `CapAdd` empty, `no-new-privileges`,
+  not privileged, uid `1001`, no published ports, `managed=true` label.
+
+Each check reports `PASS`, `FAIL` or `NOT EXECUTED`. A check FAILS when the
+invariant is violated **or** its data cannot be obtained (missing container,
+unreachable daemon, docker error). Per-runner checks are `NOT EXECUTED` on
+an idle stack with no runner container; they are counted separately and do
+not fail the run. The exit status is non-zero when any check failed.
+
+The script's own tests use a stubbed `docker` command and need no daemon:
+
+```bash
+./verify_test.sh
+```
 
 ## Optional overlays
 
