@@ -27,15 +27,18 @@ const (
 	// PhaseCleaning: removal in progress. Removal is retried until it
 	// succeeds; cleanup is idempotent.
 	PhaseCleaning
-	// PhaseFailed: provisioning or execution failed terminally. Failed
-	// runners hold no container and do not consume capacity; the record
-	// is retained only for observability and is garbage-collected.
+	// PhaseFailed: provisioning failed and no container exists (none was
+	// created, or its removal was confirmed). Failed runners do not consume
+	// capacity; the record is retained only for observability and is
+	// garbage-collected. A container discovered later for a failed record
+	// is re-attached (failed -> unknown or cleaning).
 	PhaseFailed
 	// PhaseUnknown: the runner's true state could not be established
 	// (for example after a restart where the container's job state is
-	// ambiguous). Runners in this phase are retained and never removed
-	// automatically; they are only removed after GitHub confirms the
-	// runner no longer exists.
+	// ambiguous). Runners in this phase are retained and never removed on
+	// timers or by inference from container age; only authoritative GitHub
+	// job events or a confirmed container exit resolve them. An unknown
+	// runner with a container consumes capacity.
 	PhaseUnknown
 )
 
@@ -65,13 +68,17 @@ func (p Phase) String() string {
 // cleaning->cleaning is valid so redelivered completion messages resume an
 // interrupted cleanup instead of rejecting the operation; cleanup is
 // idempotent and retried until removal succeeds.
+//
+// failed->unknown and failed->cleaning re-attach a container discovered for a
+// record whose creation outcome was ambiguous (for example a lost Docker API
+// response).
 func Transition(from, to Phase) error {
 	allowed := map[Phase][]Phase{
 		PhaseProvisioning: {PhaseIdle, PhaseFailed, PhaseCleaning, PhaseUnknown},
 		PhaseIdle:         {PhaseRunning, PhaseFailed, PhaseCleaning, PhaseUnknown},
 		PhaseRunning:      {PhaseCleaning, PhaseFailed, PhaseUnknown},
 		PhaseCleaning:     {PhaseFailed, PhaseCleaning},
-		PhaseFailed:       {PhaseCleaning},
+		PhaseFailed:       {PhaseCleaning, PhaseUnknown},
 		PhaseUnknown:      {PhaseIdle, PhaseRunning, PhaseCleaning, PhaseFailed},
 	}
 	for _, a := range allowed[from] {
@@ -141,9 +148,10 @@ func (p CapacityPolicy) TotalDesired(assignedJobs int) int {
 }
 
 // Tracker holds the in-memory runner table and enforces concurrency and
-// capacity limits. It is safe for concurrent use: the controller's message
-// handler and the periodic reconciliation loop access it from different
-// goroutines.
+// capacity limits. It is safe for concurrent use, and no mutable reference to
+// a tracked record ever leaves the tracker: reads return copies and every
+// mutation goes through a Tracker method. The controller additionally
+// serialises all decisions through a single event loop.
 type Tracker struct {
 	mu        sync.Mutex
 	policy    CapacityPolicy
@@ -182,18 +190,54 @@ func (t *Tracker) add(r *Runner) error {
 	if r.Phase != PhaseProvisioning {
 		return fmt.Errorf("new runners must start in provisioning phase, got %s", r.Phase)
 	}
-	t.runners[r.Name] = r
+	cp := *r
+	t.runners[r.Name] = &cp
 	return nil
 }
 
-// Get returns a tracked runner by name. The returned pointer is a live
-// reference; mutate it only while holding the tracker lock or through
-// Tracker methods.
-func (t *Tracker) Get(name string) (*Runner, bool) {
+// Get returns a snapshot of a tracked runner. Mutating the returned value
+// does not affect tracked state; use the Tracker methods instead.
+func (t *Tracker) Get(name string) (Runner, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	r, ok := t.runners[name]
-	return r, ok
+	if !ok {
+		return Runner{}, false
+	}
+	return *r, true
+}
+
+// SetContainer records the container backing a runner and, when non-zero,
+// its start time.
+func (t *Tracker) SetContainer(name, containerID string, startedAt time.Time) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.runners[name]
+	if !ok {
+		return fmt.Errorf("runner %q not tracked", name)
+	}
+	r.ContainerID = containerID
+	if !startedAt.IsZero() {
+		r.StartedAt = startedAt
+	}
+	return nil
+}
+
+// MarkRunning transitions a runner to running and records the job it
+// executes, atomically.
+func (t *Tracker) MarkRunning(name, jobID string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.runners[name]
+	if !ok {
+		return fmt.Errorf("runner %q not tracked", name)
+	}
+	if err := Transition(r.Phase, PhaseRunning); err != nil {
+		return err
+	}
+	r.Phase = PhaseRunning
+	r.JobID = jobID
+	return nil
 }
 
 // Move transitions a runner, validating the phase graph.
@@ -229,32 +273,47 @@ func (t *Tracker) CountByPhase() map[Phase]int {
 	return out
 }
 
-// Active returns the number of tracked runners that hold real capacity:
-// containers that exist and may be serving jobs. Failed records (no
-// container was ever created or it was confirmed removed) and unknown
-// records (state could not be established, no container confirmed) are
-// excluded so they never permanently consume runner capacity.
-func (t *Tracker) Active() int {
+// Physical returns the number of runners that physically exist or may exist,
+// which is what MAX_RUNNERS bounds. It counts:
+//
+//   - provisioning records, including ones whose creation outcome is
+//     ambiguous (a container may exist even though no ID was returned);
+//   - idle and running runners;
+//   - cleaning and unknown records that still reference a container.
+//
+// Only records confirmed to hold no container are excluded: failed records
+// and cleaning/unknown records without a container ID. Unknown runners with
+// a container are counted, so recovered containers whose state cannot be
+// established still occupy capacity after a restart.
+func (t *Tracker) Physical() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.active()
+	return t.physical()
 }
 
-func (t *Tracker) active() int {
+func (t *Tracker) physical() int {
 	n := 0
 	for _, r := range t.runners {
-		switch r.Phase {
-		case PhaseFailed, PhaseUnknown:
-		default:
+		if holdsCapacity(r) {
 			n++
 		}
 	}
 	return n
 }
 
+func holdsCapacity(r *Runner) bool {
+	switch r.Phase {
+	case PhaseFailed:
+		return false
+	case PhaseCleaning, PhaseUnknown:
+		return r.ContainerID != ""
+	default:
+		return true
+	}
+}
+
 // Total returns the number of tracked runners in all phases. It includes
-// failed and unknown records, which hold no capacity; use Active for
-// capacity accounting.
+// records that hold no capacity; use Physical for capacity accounting.
 func (t *Tracker) Total() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -280,37 +339,24 @@ func (t *Tracker) BusyCount() int { return t.CountByPhase()[PhaseRunning] }
 // IdleCount returns idle (registered, waiting) runners.
 func (t *Tracker) IdleCount() int { return t.CountByPhase()[PhaseIdle] }
 
-// PlanScaleUp returns the runner names to provision to reach the desired
-// count, respecting the hard capacity limit. The number of simultaneously
-// in-flight provisioning operations is bounded by the controller's
-// MAX_CONCURRENT_PROVISIONING setting (applied by the caller), not here.
-func (t *Tracker) PlanScaleUp(assignedJobs int, now time.Time) []string {
+// ScaleUpGap returns how many runners may be provisioned to reach the
+// desired count. Physical capacity (which already includes in-flight
+// provisioning) is subtracted, and the result never lets the physical count
+// exceed MaxRunners. The number of simultaneously in-flight provisioning
+// operations is bounded by the controller's MAX_CONCURRENT_PROVISIONING
+// setting (applied by the caller), not here.
+func (t *Tracker) ScaleUpGap(assignedJobs int) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	desired := t.policy.Desired(assignedJobs, t.inFlightLocked()) + t.inFlightLocked()
-	gap := desired - t.active()
-	if gap <= 0 {
-		return nil
+	physical := t.physical()
+	gap := t.policy.TotalDesired(assignedJobs) - physical
+	if headroom := t.policy.MaxRunners - physical; gap > headroom {
+		gap = headroom
 	}
-	if gap > t.policy.MaxRunners {
-		gap = t.policy.MaxRunners
+	if gap < 0 {
+		return 0
 	}
-	names := make([]string, 0, gap)
-	for range gap {
-		names = append(names, t.NextRunnerName("runner"))
-	}
-	_ = now
-	return names
-}
-
-func (t *Tracker) inFlightLocked() int {
-	n := 0
-	for _, r := range t.runners {
-		if r.Phase == PhaseProvisioning {
-			n++
-		}
-	}
-	return n
+	return gap
 }
 
 // ExpireIdle returns names of idle runners exceeding the idle timeout.
@@ -382,11 +428,11 @@ func (t *Tracker) ExpireFailed(retention time.Duration, now time.Time) []string 
 func (t *Tracker) SurplusIdle(desired int) []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	active := t.active()
-	if active <= desired {
+	physical := t.physical()
+	if physical <= desired {
 		return nil
 	}
-	surplus := active - desired
+	surplus := physical - desired
 	candidates := make([]*Runner, 0, len(t.runners))
 	for _, r := range t.runners {
 		if r.Phase == PhaseIdle {
@@ -410,7 +456,9 @@ func (t *Tracker) SurplusIdle(desired int) []string {
 // incarnation. It is idempotent: re-adopting an already-tracked runner is a
 // no-op. A zero startedAt means the container's start time could not be
 // determined; such runners are recovered in the unknown phase and are never
-// removed automatically until their state is confirmed.
+// removed automatically until their state is confirmed. Cleaning is the
+// exception: a container already selected for removal stays in cleaning so
+// its removal keeps being retried.
 func (t *Tracker) Recover(name, containerID string, phase Phase, startedAt time.Time) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -420,7 +468,7 @@ func (t *Tracker) Recover(name, containerID string, phase Phase, startedAt time.
 		}
 		return fmt.Errorf("runner %q tracked with container %s, discovered %s", name, r.ContainerID, containerID)
 	}
-	if startedAt.IsZero() {
+	if startedAt.IsZero() && phase != PhaseCleaning {
 		phase = PhaseUnknown
 	}
 	r := &Runner{
@@ -434,13 +482,14 @@ func (t *Tracker) Recover(name, containerID string, phase Phase, startedAt time.
 	return nil
 }
 
-// All returns all tracked runners keyed by name.
-func (t *Tracker) All() map[string]*Runner {
+// All returns snapshots of all tracked runners keyed by name. Mutating the
+// returned values does not affect tracked state.
+func (t *Tracker) All() map[string]Runner {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := make(map[string]*Runner, len(t.runners))
+	out := make(map[string]Runner, len(t.runners))
 	for name, r := range t.runners {
-		out[name] = r
+		out[name] = *r
 	}
 	return out
 }

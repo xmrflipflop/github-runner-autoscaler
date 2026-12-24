@@ -8,14 +8,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/build"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
+	"github.com/xmrflipflop/github-runner-autoscaler/test/integration/probe"
 )
 
 // ensureFixtureImage builds the local fixture image used as a stand-in for
@@ -29,14 +35,18 @@ func ensureFixtureImage(t *testing.T, host string) {
 	if err != nil {
 		t.Fatalf("cannot connect to docker daemon at %s to build fixture: %v", host, err)
 	}
-	defer cl.Close()
+	defer func() { _ = cl.Close() }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	// Skip the build if the fixture is already present.
-	if _, _, err := cl.ImageInspectWithRaw(ctx, fixtureImage); err == nil {
+	_, err = cl.ImageInspect(ctx, fixtureImage)
+	if err == nil {
 		return
+	}
+	if !errdefs.IsNotFound(err) {
+		t.Fatalf("cannot inspect fixture image %s: %v", fixtureImage, err)
 	}
 
 	buildCtx := buildFixtureContext(t)
@@ -50,121 +60,148 @@ func ensureFixtureImage(t *testing.T, host string) {
 	defer resp.Body.Close()
 
 	// Drain the build response; a failure is reported inside the stream.
-	if err := decodeBuildStream(resp.Body); err != nil {
+	if err := decodeMessageStream(resp.Body); err != nil {
 		t.Fatalf("fixture image build failed: %v", err)
 	}
 }
 
-// requireRootlessDaemon reports whether the daemon at host is a usable
-// rootless daemon for the integration suite. The suite is only meaningful
-// against a rootless daemon whose container execution works. When one is
-// unavailable the tests are skipped with an explicit reason rather than
-// failing, because the limitation is the CI environment (the runner kernel
-// denies the unprivileged daemon the AppArmor profile access needed to run
-// containers), not a defect in the code under test.
-//
-// A daemon that identifies as rootless but cannot execute containers (for
-// example because the AppArmor profile list is unreadable) is also skipped:
-// such an environment cannot exercise the provisioning code paths.
+// probeImage is the tiny image the container-execution probe runs.
+const probeImage = "docker.io/library/busybox:latest"
+
+// integrationRequired reports whether INTEGRATION_REQUIRED demands that the
+// suite execute. Release gates set it so that an unusable environment fails
+// the run instead of producing a green result made of skips. An unparsable
+// value fails closed.
+func integrationRequired(t *testing.T) bool {
+	t.Helper()
+	v := os.Getenv("INTEGRATION_REQUIRED")
+	if v == "" {
+		return false
+	}
+	required, err := strconv.ParseBool(v)
+	if err != nil {
+		t.Fatalf("INTEGRATION_REQUIRED=%q is not a boolean: %v", v, err)
+	}
+	return required
+}
+
+// skipOrFail is the only way a test in this suite may skip. In required
+// mode (INTEGRATION_REQUIRED=true) every skip becomes a fatal failure that
+// carries the actual reason.
+func skipOrFail(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if integrationRequired(t) {
+		t.Fatalf("INTEGRATION_REQUIRED=true, refusing to skip: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
+// requireRootlessDaemon ensures the daemon at host is a reachable rootless
+// daemon that can actually execute containers; the suite is only
+// meaningful against such a daemon. Each failure mode is reported with its
+// real cause: unreachable daemon, daemon not rootless, or the specific
+// probe stage that failed (image pull, create, start, wait or non-zero
+// exit). Only errors whose text matches an AppArmor profile-access failure
+// are labelled as AppArmor. Outside required mode the suite is skipped with
+// that reason; with INTEGRATION_REQUIRED=true it fails.
 func requireRootlessDaemon(t *testing.T, host string) {
 	t.Helper()
 	cl, err := client.NewClientWithOpts(client.WithHost(host), client.WithAPIVersionNegotiation())
 	if err != nil {
-		t.Skipf("integration suite requires a reachable rootless Docker daemon at %s: %v", host, err)
+		skipOrFail(t, "cannot create Docker client for %s: %v", host, err)
 	}
-	defer cl.Close()
+	defer func() { _ = cl.Close() }()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	info, err := cl.Info(ctx)
 	if err != nil {
-		t.Skipf("integration suite requires a reachable rootless Docker daemon at %s: %v", host, err)
+		skipOrFail(t, "Docker daemon at %s is unreachable: %v", host, err)
 	}
-	rootless := false
-	for _, opt := range info.SecurityOptions {
-		if opt == "name=rootless" {
-			rootless = true
-			break
-		}
-	}
-	if !rootless {
-		t.Skipf("daemon at %s does not identify as rootless; integration suite skipped", host)
+	if !slices.Contains(info.SecurityOptions, "name=rootless") {
+		skipOrFail(t, "Docker daemon at %s does not identify as rootless (security options: %v)", host, info.SecurityOptions)
 	}
 
-	// Probe that container execution actually works on this daemon. The
-	// GitHub runner kernel denies the unprivileged daemon access to
-	// /sys/kernel/security/apparmor/profiles, which makes every container
-	// RUN/exec fail with an AppArmor profile error. Detect that and skip
-	// rather than fail: it is an environment limitation, not a code defect.
-	if !daemonCanRunContainers(ctx, cl) {
-		t.Skipf("daemon at %s cannot execute containers (AppArmor profile access denied); integration suite skipped", host)
+	name := fmt.Sprintf("autoscaler-integration-probe-%d", time.Now().UnixNano())
+	if err := probe.Run(ctx, dockerProbeOps{cl: cl}, probeImage, name); err != nil {
+		skipOrFail(t, "Docker daemon at %s: %s", host, probe.Describe(err))
 	}
 }
 
-// daemonCanRunContainers reports whether the daemon can run a trivial
-// container. It pulls a tiny image and attempts create+start+wait; any
-// failure (including the AppArmor profile restriction on GitHub runners)
-// means the suite cannot exercise the provisioning code paths.
-func daemonCanRunContainers(ctx context.Context, cl *client.Client) bool {
-	return probeContainerExecution(ctx, cl)
+// dockerProbeOps implements probe.Ops against a Docker daemon.
+type dockerProbeOps struct {
+	cl *client.Client
 }
 
-// probeContainerExecution attempts a minimal container run using a tiny
-// image pulled on demand. It returns true when a container can be created,
-// started and stopped, false otherwise.
-func probeContainerExecution(ctx context.Context, cl *client.Client) bool {
-	// Use a tiny, widely available image. Pull it quietly.
-	pullCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+func (o dockerProbeOps) Pull(ctx context.Context, ref string) error {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	reader, err := cl.ImagePull(pullCtx, "docker.io/library/busybox:latest", image.PullOptions{})
+	reader, err := o.cl.ImagePull(ctx, ref, image.PullOptions{})
 	if err != nil {
-		return false
+		return err
 	}
-	_, _ = io.Copy(io.Discard, reader)
-	_ = reader.Close()
+	defer reader.Close()
+	// Pull failures (unknown manifest, rate limits) are reported inside the
+	// progress stream, not as an API error.
+	return decodeMessageStream(reader)
+}
 
-	resp, err := cl.ContainerCreate(ctx, &container.Config{
-		Image:      "docker.io/library/busybox:latest",
+func (o dockerProbeOps) Create(ctx context.Context, ref, name string) (string, error) {
+	resp, err := o.cl.ContainerCreate(ctx, &container.Config{
+		Image:      ref,
 		Entrypoint: []string{"/bin/true"},
 		Labels:     map[string]string{"io.github-runner-autoscaler.probe": "true"},
-	}, nil, nil, nil, "autoscaler-integration-probe")
+	}, nil, nil, nil, name)
 	if err != nil {
-		return false
+		return "", err
 	}
-	cleanup := context.WithoutCancel(ctx)
-	_ = cl.ContainerRemove(cleanup, resp.ID, container.RemoveOptions{Force: true})
-
-	if err := cl.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		return false
-	}
-	// Wait for exit.
-	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	statusCh, errCh := cl.ContainerWait(waitCtx, resp.ID, container.WaitConditionNotRunning)
-	select {
-	case err := <-errCh:
-		if err != nil {
-			return false
-		}
-	case <-statusCh:
-	}
-	return true
+	return resp.ID, nil
 }
 
-// buildStreamEvent is one JSON line of the Docker build response stream.
-type buildStreamEvent struct {
+func (o dockerProbeOps) Start(ctx context.Context, id string) error {
+	return o.cl.ContainerStart(ctx, id, container.StartOptions{})
+}
+
+func (o dockerProbeOps) Wait(ctx context.Context, id string) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	statusCh, errCh := o.cl.ContainerWait(ctx, id, container.WaitConditionNotRunning)
+	select {
+	case err := <-errCh:
+		return 0, err
+	case st := <-statusCh:
+		if st.Error != nil && st.Error.Message != "" {
+			return st.StatusCode, errors.New(st.Error.Message)
+		}
+		return st.StatusCode, nil
+	}
+}
+
+func (o dockerProbeOps) Remove(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err := o.cl.ContainerRemove(ctx, id, container.RemoveOptions{Force: true})
+	if errdefs.IsNotFound(err) {
+		// Already gone: removal is confirmed.
+		return nil
+	}
+	return err
+}
+
+// streamEvent is one JSON line of a Docker build or pull response stream.
+type streamEvent struct {
 	Error       string `json:"error"`
 	ErrorDetail struct {
 		Message string `json:"message"`
 	} `json:"errorDetail"`
 }
 
-// decodeBuildStream consumes the build JSON stream and fails on the first
-// reported error.
-func decodeBuildStream(reader io.Reader) error {
+// decodeMessageStream consumes a build or pull JSON stream and fails on the
+// first reported error.
+func decodeMessageStream(reader io.Reader) error {
 	dec := json.NewDecoder(reader)
 	for {
-		var ev buildStreamEvent
+		var ev streamEvent
 		if err := dec.Decode(&ev); err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
@@ -187,11 +224,10 @@ func buildFixtureContext(t *testing.T) *bytes.Buffer {
 
 	dockerfile := "FROM alpine:3.20\n" +
 		"COPY run.sh /home/runner/run.sh\n" +
-		// The fixture image must not require an AppArmor profile: the
-		// rootless CI daemon cannot read the kernel's AppArmor profile list,
-		// so any container that triggers the docker-default profile check
-		// fails. Disabling AppArmor for the built image keeps RUN steps and
-		// container execution working on such daemons.
+		// The RUN step executes a container on the daemon under test, so a
+		// daemon that cannot run containers fails here as well; that case
+		// is reported earlier, with its real cause, by
+		// requireRootlessDaemon's probe.
 		"RUN chmod 0755 /home/runner/run.sh\n" +
 		"USER 1001:123\n" +
 		"ENTRYPOINT [\"/home/runner/run.sh\"]\n"

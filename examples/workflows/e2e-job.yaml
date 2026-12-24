@@ -1,0 +1,72 @@
+# E2E job workflow for the DEDICATED TEST repository.
+#
+# Install this file in the test repository (NOT in production repositories)
+# as .github/workflows/e2e-job.yaml on the branch the suite dispatches
+# (E2E_WORKFLOW_FILE / E2E_WORKFLOW_REF, defaults e2e-job.yaml / main).
+#
+# The E2E suite (test/e2e) dispatches it through the REST API with:
+#   runner_label   the per-test scale set name (also its only label)
+#   marker         a unique correlation ID; it becomes the run name
+#                  ("e2e <marker>") so the suite can find the run it created
+#   sleep_seconds  how long the job keeps the runner busy
+#
+# The job prints its effective identity and security state (uid/gid,
+# CapEff/CapBnd/NoNewPrivs/Seccomp from /proc/self/status) for the run log;
+# the authoritative security assertions are made by the suite through the
+# Docker API while the job runs.
+
+name: E2E job
+
+run-name: e2e ${{ inputs.marker }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: "Scale set name / runner label to run on"
+        type: string
+        required: true
+      marker:
+        description: "Unique correlation ID (becomes the run name)"
+        type: string
+        required: true
+      sleep_seconds:
+        description: "Seconds to keep the runner busy"
+        type: string
+        required: false
+        default: "30"
+
+# The job needs no token permissions at all.
+permissions: {}
+
+jobs:
+  e2e:
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 30
+    steps:
+      - name: Print identity and security state
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "uid=$(id -u) gid=$(id -g) groups=$(id -G)"
+          grep -E '^(CapEff|CapBnd|NoNewPrivs|Seccomp):' /proc/self/status
+
+      - name: Hold the runner
+        shell: bash
+        env:
+          # Passed through the environment, never interpolated into the
+          # script, so the input cannot inject shell code.
+          SLEEP_SECONDS: ${{ inputs.sleep_seconds }}
+          MARKER: ${{ inputs.marker }}
+        run: |
+          set -euo pipefail
+          case "$SLEEP_SECONDS" in
+            ''|*[!0-9]*) echo "::error::sleep_seconds must be a non-negative integer"; exit 1 ;;
+          esac
+          if [ "$SLEEP_SECONDS" -gt 1500 ]; then
+            echo "::error::sleep_seconds must be <= 1500"
+            exit 1
+          fi
+          echo "marker=$MARKER sleeping ${SLEEP_SECONDS}s"
+          sleep "$SLEEP_SECONDS"
+          echo "done"

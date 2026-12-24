@@ -7,17 +7,18 @@ name: Publish edge image
 # The edge channel updates the mutable `edge` tag and an immutable
 # `sha-<commit>` tag. It never touches `latest` or semantic version tags;
 # those are reserved for Release Please releases (see release-please.yaml).
+# The candidate is built, scanned, signed, attested and verified by
+# publish.yaml before `edge` moves; see .github/scripts/promote.sh for the
+# promotion guards.
 
 on:
   push:
     branches:
       - main
 
-permissions:
-  contents: read
-  packages: write
-  id-token: write
-  attestations: write
+# Least privilege: no workflow-level grants; the calling job grants exactly
+# what publish.yaml's jobs need (it cannot exceed these).
+permissions: {}
 
 # Only one edge publish runs at a time; a newer push waits for the current
 # one to finish so tags cannot be updated out of order.

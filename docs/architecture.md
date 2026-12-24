@@ -54,10 +54,35 @@ desired = min(max_runners, assigned_jobs + min_idle_runners)
 ```
 
 `assigned_jobs` includes queued and running jobs per GitHub's current API
-semantics. In-flight provisioning operations are counted so duplicate
-messages, concurrent reconciliation and retries cannot cause uncontrolled
-runner creation. The SDK's `X-ScaleSetMaxCapacity` mechanism is used through
+semantics. `MAX_RUNNERS` bounds the physical runner count
+(`Tracker.Physical`): provisioning records, including creations whose
+outcome is ambiguous, idle and running runners, and cleaning or unknown
+records that still reference a container. Only records confirmed to hold no
+container are excluded, so duplicate messages, retries, failed removals and
+recovered containers of unknown state cannot push the number of containers
+past the limit. The SDK's `X-ScaleSetMaxCapacity` mechanism is used through
 the listener's `MaxRunners` configuration.
+
+## Event loop
+
+A single controller event loop makes every lifecycle decision. Listener
+messages and reconciliation ticks (every 30 seconds) are processed strictly
+one at a time, so provisioning, adoption, cleanup and capacity decisions are
+totally ordered. The runner tracker hands out copies, never live references.
+Each tick, independent of GitHub messages:
+
+1. reconciles Docker state: exited and vanished runners, ambiguous creations
+   (matched by runner-name label), untracked managed containers (adopted as
+   unknown);
+2. retries every pending cleanup on a bounded per-runner backoff, including
+   containers that are still running;
+3. applies idle, lifetime and retention timers;
+4. re-runs capacity reconciliation from the last authoritative statistics,
+   so failed provisioning is retried without a new GitHub message.
+
+On shutdown the loop is stopped and joined before drain and the final state
+write. Recoverable Docker failures are never returned to the listener: in
+the Scale Set client an error from `Scale` stops the listener.
 
 ## Runner lifecycle
 
@@ -70,6 +95,10 @@ Requested -> Provisioning -> Registered/Idle -> Running -> Completed -> Cleaning
   transition and is rejected.
 - Completed runners are removed, never restarted for another job.
 - Failed and abandoned runners are reconciled on the next pass.
+- Runners whose state cannot be established (for example containers
+  recovered after a restart) are tracked as *unknown*. They are never
+  classified from container age or start time and never removed by timers;
+  only a GitHub job event or a confirmed container exit resolves them.
 - Idle runners past `RUNNER_IDLE_TIMEOUT` and runners past
   `RUNNER_MAX_LIFETIME` are reaped (running jobs are deferred, not killed).
 

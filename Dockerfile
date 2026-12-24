@@ -2,7 +2,7 @@
 
 # Multi-stage build producing a minimal, non-root controller image.
 #
-# Base images are pinned by digest and reviewed against Dependabot updates.
+# Base images are pinned by digest and updated through reviewed Renovate PRs.
 # The runtime is distroless/static:nonroot: no shell, no package manager,
 # no compiler, trusted CA certificates included.
 

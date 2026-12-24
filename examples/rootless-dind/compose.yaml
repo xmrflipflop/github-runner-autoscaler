@@ -19,33 +19,73 @@ name: github-runner-autoscaler
 
 services:
   # One-time volume initialisation. Named volumes are created empty and
-  # owned by root on a clean deployment; this service prepares the shared
-  # directories for the unprivileged uid 1000 that both the nested daemon
-  # and the controller run as. It is tightly scoped: it only touches the two
-  # named volumes this stack owns and exits immediately afterwards.
+  # owned by root:root on a clean deployment, but the nested daemon and the
+  # controller both run as the unprivileged uid 1000, which cannot chmod or
+  # chown a root-owned directory. This service therefore runs as root with
+  # only the two capabilities it needs and hands the three volume roots to
+  # uid 1000:
+  #
+  #   docker-socket     1000:1000 0700. The rootless entrypoint runs
+  #                     rootlesskit as uid 1000 (the image's "rootless"
+  #                     user); dockerd is root only inside rootlesskit's user
+  #                     namespace, which maps back to uid 1000, so it can
+  #                     create /run/ci-docker/docker.sock in a directory owned
+  #                     by 1000. The socket is owned by uid 1000 (mode 0660),
+  #                     and the controller, also uid 1000, can traverse the
+  #                     0700 directory and connect. Nobody else needs access,
+  #                     so a world-writable directory is never required.
+  #   controller-state  1000:1000 0700, private to the controller.
+  #   docker-data       1000:1000 0700 on the mountpoint only. The rootless
+  #                     entrypoint refuses to start unless
+  #                     $HOME/.local/share/docker is writable by uid 1000.
+  #                     Everything below it belongs to the nested daemon and
+  #                     its subordinate uids, so nothing is changed
+  #                     recursively. dockerd resets its own data root to 0711
+  #                     at every start (moby setupDaemonRoot); that is
+  #                     expected.
+  #
+  # Capabilities: CHOWN to hand the directories to uid 1000, and FOWNER so
+  # chmod still succeeds on re-runs, when the directories are already owned
+  # by uid 1000 (`docker compose up` runs this service again). DAC_OVERRIDE
+  # is not needed: chmod and chown act on the volume roots themselves, which
+  # only requires search permission on their root-owned parents; nothing
+  # inside a 0700 directory is ever read or written. No network, read-only
+  # root filesystem, no privilege gain; the script is idempotent and exits
+  # immediately.
   init:
     image: ${DIND_IMAGE:?Set DIND_IMAGE in .env}
-    user: "1000:1000"
+    user: "0:0"
     entrypoint: ["sh", "-c"]
     command:
       - |
         set -eu
-        # Socket directory shared with the controller (nested daemon writes
-        # its Unix socket here).
-        mkdir -p /run/ci-docker
-        chmod 0777 /run/ci-docker
-        # Controller persistent state directory.
-        mkdir -p /var/lib/github-runner-autoscaler
-        chmod 0700 /var/lib/github-runner-autoscaler
-        # Nested daemon storage root.
-        mkdir -p /home/rootless/.local/share/docker
-        chmod 0700 /home/rootless/.local/share/docker
+        prepare() {
+          # chmod before chown: on a fresh, root-owned volume neither step
+          # needs FOWNER. FOWNER covers the chmod on re-runs and for
+          # docker-data, which Docker pre-populates with the image
+          # directory's 1000:1000 ownership when the volume is empty.
+          chmod 0700 "$$1"
+          chown 1000:1000 "$$1"
+          stat -c 'prepared %n owner=%u:%g mode=%a' "$$1"
+        }
+        prepare /run/ci-docker
+        prepare /var/lib/github-runner-autoscaler
+        prepare /home/rootless/.local/share/docker
         echo "volume initialisation complete"
     volumes:
       - docker-data:/home/rootless/.local/share/docker
       - docker-socket:/run/ci-docker
       - controller-state:/var/lib/github-runner-autoscaler
     restart: "no"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
 
   # Dedicated rootless Docker daemon for CI runners. The outer container is
   # privileged because rootless DinD requires user namespace creation; this

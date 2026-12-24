@@ -20,12 +20,16 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/distribution/reference"
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/system"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/security"
 )
@@ -40,7 +44,9 @@ const (
 	LabelJobID        = "io.github-runner-autoscaler.job-id"
 )
 
-// Supported daemon API version range. Docker 28.x negotiates 1.24–1.51+.
+// Supported range for the API version negotiated with the daemon. The Docker
+// SDK pinned in go.mod speaks at most API 1.51; newer daemons (Docker 29.x
+// reports 1.52+) negotiate down to it.
 const (
 	minAPIVersion = "1.24"
 	maxAPIVersion = "1.52"
@@ -56,10 +62,30 @@ var RunnerEnvAllowlist = []string{
 	"ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE",
 }
 
+// dockerAPI is the subset of the Docker client used by the provisioner.
+// *client.Client implements it; tests substitute a fake to exercise failure
+// paths (partial creation, probe enforcement mismatches) without a daemon.
+type dockerAPI interface {
+	Info(ctx context.Context) (system.Info, error)
+	ServerVersion(ctx context.Context) (types.Version, error)
+	ClientVersion() string
+	ImageInspect(ctx context.Context, imageID string, opts ...client.ImageInspectOption) (image.InspectResponse, error)
+	ImagePull(ctx context.Context, ref string, options image.PullOptions) (io.ReadCloser, error)
+	ContainerCreate(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error)
+	ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error
+	ContainerWait(ctx context.Context, containerID string, condition container.WaitCondition) (<-chan container.WaitResponse, <-chan error)
+	ContainerLogs(ctx context.Context, containerID string, options container.LogsOptions) (io.ReadCloser, error)
+	ContainerStop(ctx context.Context, containerID string, options container.StopOptions) error
+	ContainerRemove(ctx context.Context, containerID string, options container.RemoveOptions) error
+	ContainerInspect(ctx context.Context, containerID string) (container.InspectResponse, error)
+	ContainerList(ctx context.Context, options container.ListOptions) ([]container.Summary, error)
+	Close() error
+}
+
 // Provisioner creates, starts, inspects and removes hardened runner
 // containers against a dedicated Docker daemon.
 type Provisioner struct {
-	client       *client.Client
+	client       dockerAPI
 	cfg          *config.Config
 	registry     *security.SecretRegistry
 	logger       *slog.Logger
@@ -166,8 +192,17 @@ func (p *Provisioner) verifyDaemon(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to query Docker API version: %w", p.registry.RedactError(err))
 	}
-	if !versionSupported(version.APIVersion) {
-		return fmt.Errorf("negotiated Docker API version %q is outside the supported range [%s, %s]", version.APIVersion, minAPIVersion, maxAPIVersion)
+	// The daemon's own API version is its maximum and is routinely newer
+	// than this client (Docker 29.x reports 1.52+). What matters is the
+	// version actually negotiated for this connection: the client downgrades
+	// to the daemon's version when the daemon is older, and otherwise uses
+	// its own maximum, which the daemon must still accept.
+	if version.MinAPIVersion != "" && compareVersions(version.MinAPIVersion, maxAPIVersion) > 0 {
+		return fmt.Errorf("docker daemon requires API version %s or newer, but this controller supports at most %s", version.MinAPIVersion, maxAPIVersion)
+	}
+	negotiated := p.client.ClientVersion()
+	if !versionSupported(negotiated) {
+		return fmt.Errorf("negotiated Docker API version %q is outside the supported range [%s, %s] (daemon supports %s-%s)", negotiated, minAPIVersion, maxAPIVersion, version.MinAPIVersion, version.APIVersion)
 	}
 
 	if p.cfg.RunnerResourceLimitMode == config.LimitModeStrict {
@@ -185,7 +220,8 @@ func (p *Provisioner) verifyDaemon(ctx context.Context) error {
 	p.logger.Info("connected to Docker daemon",
 		slog.String("host", p.cfg.DockerHost),
 		slog.Bool("rootless", infoIsRootless(info)),
-		slog.String("api_version", version.APIVersion),
+		slog.String("api_version", negotiated),
+		slog.String("daemon_api_version", version.APIVersion),
 		slog.String("operating_system", info.OperatingSystem),
 		slog.String("architecture", info.Architecture),
 	)
@@ -203,18 +239,58 @@ func (p *Provisioner) verifyDaemon(ctx context.Context) error {
 	return nil
 }
 
-// verifyStrictLimits creates a disposable probe container with the configured
-// runner limits and verifies the limits are actually applied. It fails closed
-// when the daemon rejects the limits or does not enforce them. The probe uses
-// the configured runner image with an overridden entrypoint (a plain sleep)
-// because the image's real entrypoint requires a JIT configuration.
+// strictProbeName is the fixed name of the disposable strict-limit probe
+// container. A fixed name means a probe leaked by a crashed controller makes
+// the next probe fail loudly (name conflict) instead of accumulating.
+const strictProbeName = "autoscaler-strict-probe"
+
+// strictProbeScript prints the cgroup limits the probe container actually
+// runs under, for both cgroup v2 (unified) and v1 hierarchies. Files that do
+// not exist print nothing, which the parser reports as unenforced.
+const strictProbeScript = `
+if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+  echo "cgroup=v2"
+  [ -r /sys/fs/cgroup/memory.max ] && echo "memory=$(cat /sys/fs/cgroup/memory.max)"
+  [ -r /sys/fs/cgroup/cpu.max ] && echo "cpu=$(cat /sys/fs/cgroup/cpu.max)"
+  [ -r /sys/fs/cgroup/pids.max ] && echo "pids=$(cat /sys/fs/cgroup/pids.max)"
+else
+  echo "cgroup=v1"
+  [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ] && echo "memory=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes)"
+  if [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then
+    echo "cpu=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us) $(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)"
+  fi
+  [ -r /sys/fs/cgroup/pids/pids.max ] && echo "pids=$(cat /sys/fs/cgroup/pids/pids.max)"
+fi
+exit 0
+`
+
+// verifyStrictLimits proves the daemon actually enforces the configured
+// per-runner limits. Comparing the HostConfig echoed back by the daemon is
+// not sufficient: a nested rootless daemon without cgroup delegation accepts
+// and records the limits but cannot apply them. The probe therefore runs a
+// disposable container from the runner image with the exact runner
+// HostConfig and reads the cgroup values the kernel applies to it from inside
+// the container. Any limit that is missing or differs fails closed, naming
+// the unenforced resource.
+//
+// The probe image is ensured first so a missing image is reported as such
+// rather than as an opaque create failure. The probe is labelled
+// managed=false so reconciliation never adopts it, and it is always removed.
 func (p *Provisioner) verifyStrictLimits(ctx context.Context) error {
+	if err := p.EnsureImage(ctx); err != nil {
+		return fmt.Errorf("strict resource limit probe: runner image unavailable: %w", err)
+	}
+
 	hc := p.RunnerHostConfig()
+	// A private cgroup namespace makes the container's own cgroup the root
+	// of /sys/fs/cgroup, so the probe reads its effective limits directly.
+	hc.CgroupnsMode = container.CgroupnsModePrivate
 
 	resp, err := p.client.ContainerCreate(ctx,
 		&container.Config{
 			Image:      p.cfg.RunnerImage,
-			Entrypoint: []string{"/bin/sleep", "30"},
+			User:       runnerUser,
+			Entrypoint: []string{"/bin/sh", "-c", strictProbeScript},
 			Labels: map[string]string{
 				// The probe is deliberately not a managed runner: it must
 				// never be adopted or removed by the reconciliation logic.
@@ -222,46 +298,132 @@ func (p *Provisioner) verifyStrictLimits(ctx context.Context) error {
 				LabelInstance: p.instance,
 			},
 		},
-		hc, nil, nil, "autoscaler-strict-probe",
+		hc, nil, nil, strictProbeName,
 	)
 	if err != nil {
 		return fmt.Errorf("strict resource limit probe: cannot create probe container: %w", p.registry.RedactError(err))
 	}
 	defer func() {
-		cleanup := context.WithoutCancel(ctx)
-		stopTimeout := 2
-		_ = p.client.ContainerStop(cleanup, resp.ID, container.StopOptions{Timeout: &stopTimeout})
-		_ = p.client.ContainerRemove(cleanup, resp.ID, container.RemoveOptions{Force: true})
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := p.client.ContainerRemove(cleanup, resp.ID, container.RemoveOptions{Force: true}); err != nil && !errdefs.IsNotFound(err) {
+			p.logger.Warn("failed to remove strict limit probe container",
+				slog.String("container", shortID(resp.ID)),
+				slog.String("error", p.registry.RedactError(err).Error()))
+		}
 	}()
 
 	if err := p.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
 		return fmt.Errorf("strict resource limit probe: cannot start probe container: %w", p.registry.RedactError(err))
 	}
 
-	insp, err := p.client.ContainerInspect(ctx, resp.ID)
+	waitCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	statusCh, errCh := p.client.ContainerWait(waitCtx, resp.ID, container.WaitConditionNotRunning)
+	select {
+	case err := <-errCh:
+		return fmt.Errorf("strict resource limit probe: waiting for probe container: %w", p.registry.RedactError(err))
+	case st := <-statusCh:
+		if st.Error != nil {
+			return fmt.Errorf("strict resource limit probe: probe container wait error: %s", st.Error.Message)
+		}
+		if st.StatusCode != 0 {
+			return fmt.Errorf("strict resource limit probe: probe container exited with status %d", st.StatusCode)
+		}
+	}
+
+	logs, err := p.client.ContainerLogs(ctx, resp.ID, container.LogsOptions{ShowStdout: true, ShowStderr: true})
 	if err != nil {
-		return fmt.Errorf("strict resource limit probe: cannot inspect probe container: %w", p.registry.RedactError(err))
+		return fmt.Errorf("strict resource limit probe: cannot read probe output: %w", p.registry.RedactError(err))
+	}
+	defer func() { _ = logs.Close() }()
+	var stdout, stderr strings.Builder
+	if _, err := stdcopy.StdCopy(&stdout, &stderr, io.LimitReader(logs, 64*1024)); err != nil {
+		return fmt.Errorf("strict resource limit probe: cannot decode probe output: %w", err)
+	}
+
+	if err := checkEffectiveLimits(hc.Resources, stdout.String()); err != nil {
+		return fmt.Errorf("strict resource limit probe failed: %w; the daemon cannot independently enforce the configured runner limits (see docs/configuration.md)", err)
+	}
+
+	p.logger.Info("strict resource limits verified inside a probe container",
+		slog.Int64("memory_bytes", hc.Memory),
+		slog.Int64("nano_cpus", hc.NanoCPUs),
+		slog.Int64("pids_limit", derefInt64(hc.PidsLimit)),
+	)
+	return nil
+}
+
+// checkEffectiveLimits compares the requested resources with the cgroup
+// values reported by the probe (see strictProbeScript). Every requested
+// limit must be present and equal; "max" or a missing value means the limit
+// is not enforced.
+func checkEffectiveLimits(want container.Resources, probeOutput string) error {
+	got := map[string]string{}
+	for _, line := range strings.Split(probeOutput, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok {
+			got[k] = strings.TrimSpace(v)
+		}
+	}
+	if got["cgroup"] == "" {
+		return fmt.Errorf("probe produced no cgroup information")
 	}
 
 	var problems []string
-	if hc.Memory > 0 && insp.HostConfig.Memory != hc.Memory {
-		problems = append(problems, fmt.Sprintf("memory limit not applied (requested %d bytes, effective %d)", hc.Memory, insp.HostConfig.Memory))
+	if want.Memory > 0 {
+		if v, ok := got["memory"]; !ok || v == "" || v == "max" {
+			problems = append(problems, fmt.Sprintf("memory limit not enforced (requested %d bytes, effective %q)", want.Memory, v))
+		} else if n, err := strconv.ParseInt(v, 10, 64); err != nil || n != want.Memory {
+			problems = append(problems, fmt.Sprintf("memory limit mismatch (requested %d bytes, effective %q)", want.Memory, v))
+		}
 	}
-	if hc.NanoCPUs > 0 && insp.HostConfig.NanoCPUs != hc.NanoCPUs {
-		problems = append(problems, fmt.Sprintf("CPU quota not applied (requested %d, effective %d)", hc.NanoCPUs, insp.HostConfig.NanoCPUs))
+	if want.NanoCPUs > 0 {
+		v, ok := got["cpu"]
+		quota, period, perr := parseCPUMax(v)
+		switch {
+		case !ok || v == "" || perr != nil:
+			problems = append(problems, fmt.Sprintf("CPU limit not enforced (requested %d nano-CPUs, effective %q)", want.NanoCPUs, v))
+		case quota*1_000_000_000/period != want.NanoCPUs:
+			problems = append(problems, fmt.Sprintf("CPU limit mismatch (requested %d nano-CPUs, effective quota %d per %dus period)", want.NanoCPUs, quota, period))
+		}
 	}
-	if hc.PidsLimit != nil && (insp.HostConfig.PidsLimit == nil || *insp.HostConfig.PidsLimit != *hc.PidsLimit) {
-		problems = append(problems, "pids limit not applied")
+	if want.PidsLimit != nil && *want.PidsLimit > 0 {
+		if v, ok := got["pids"]; !ok || v == "" || v == "max" {
+			problems = append(problems, fmt.Sprintf("PIDs limit not enforced (requested %d, effective %q)", *want.PidsLimit, v))
+		} else if n, err := strconv.ParseInt(v, 10, 64); err != nil || n != *want.PidsLimit {
+			problems = append(problems, fmt.Sprintf("PIDs limit mismatch (requested %d, effective %q)", *want.PidsLimit, v))
+		}
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("strict resource limit probe failed: %s; the daemon cannot independently enforce the configured runner limits (see docs/configuration.md)", strings.Join(problems, "; "))
+		return errors.New(strings.Join(problems, "; "))
 	}
-
-	p.logger.Info("strict resource limits verified with probe container",
-		slog.Int64("memory_bytes", hc.Memory),
-		slog.Int64("nano_cpus", hc.NanoCPUs),
-	)
 	return nil
+}
+
+// parseCPUMax parses a "<quota> <period>" pair (cgroup v2 cpu.max, or the
+// v1 cfs quota/period pair). An unlimited quota ("max" or -1) is an error.
+func parseCPUMax(v string) (quota, period int64, err error) {
+	fields := strings.Fields(v)
+	if len(fields) != 2 {
+		return 0, 0, fmt.Errorf("malformed cpu limit %q", v)
+	}
+	quota, err = strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || quota <= 0 {
+		return 0, 0, fmt.Errorf("cpu quota unlimited or invalid: %q", fields[0])
+	}
+	period, err = strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || period <= 0 {
+		return 0, 0, fmt.Errorf("invalid cpu period %q", fields[1])
+	}
+	return quota, period, nil
+}
+
+func derefInt64(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 // infoIsRootless reports whether the daemon identifies itself as rootless.
@@ -383,10 +545,19 @@ func decodePullResponse(reader io.Reader) error {
 	}
 }
 
+// runnerUser is runner:docker in the official actions-runner image.
+const runnerUser = "1001:123"
+
 // CreateRunner provisions a new hardened runner container for one job and
 // starts it. The JIT config is sensitive: it is passed only as the runner's
 // JITCONFIG environment variable, is registered for transient redaction, is
 // never logged and is never mounted as a file.
+//
+// When the container was created but could not be started, the container ID
+// is returned together with the error: the container exists and the caller
+// owns its cleanup (removal is retried until confirmed). An empty ID with an
+// error means the daemon reported no container; if the create response was
+// lost the container is found later through its ownership labels.
 func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, jobID string) (string, error) {
 	// Transient: the JIT config is single-use and expires with the runner,
 	// so it is not retained for the whole process lifetime.
@@ -420,7 +591,7 @@ func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, j
 	resp, err := p.client.ContainerCreate(ctx,
 		&container.Config{
 			Image:      p.cfg.RunnerImage,
-			User:       "1001:123", // runner:docker in the official actions-runner image
+			User:       runnerUser,
 			Entrypoint: []string{"/home/runner/run.sh"},
 			Env:        env,
 			Labels:     labels,
@@ -432,10 +603,9 @@ func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, j
 	}
 
 	if err := p.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		// Clean up the created-but-unstarted container so failed startups do
-		// not leak containers.
-		_ = p.removeContainer(context.WithoutCancel(ctx), resp.ID)
-		return "", fmt.Errorf("failed to start runner container %q: %w", runnerName, p.registry.RedactError(err))
+		// The container exists: return its ID so the controller tracks it
+		// and removes it with confirmation instead of losing it.
+		return resp.ID, fmt.Errorf("failed to start runner container %q: %w", runnerName, p.registry.RedactError(err))
 	}
 
 	p.logger.Info("runner container started",

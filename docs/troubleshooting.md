@@ -8,6 +8,29 @@ daemon (use the rootless DinD image or an external rootless daemon), or set
 `REQUIRE_ROOTLESS_DOCKER=false` only after reading
 `docs/threat-model.md` and accepting the documented risks.
 
+## Rootless DinD container exits: user namespace creation denied
+
+Ubuntu 23.10+ (and other hosts with AppArmor's unprivileged user namespace
+restriction) block rootlesskit inside the `docker` service. Symptoms: the
+`docker` service restarts repeatedly and its logs mention user namespaces or
+`newuidmap`. On such hosts allow unprivileged user namespaces (the CI
+integration gate does the same):
+
+```bash
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+```
+
+Persist it in `/etc/sysctl.d/` after reviewing the security trade-off for
+your host.
+
+## Controller refuses to start: "strict resource limit probe failed"
+
+`RUNNER_RESOURCE_LIMIT_MODE=strict` verifies inside a probe container that
+the kernel actually enforces the configured memory, CPU and PID limits. The
+error names each unenforced resource. Nested rootless daemons often lack
+cgroup delegation; use `aggregate` mode (outer DinD budget) or a daemon with
+delegated cgroup v2 controllers.
+
 ## Controller refuses to start: "remote Docker endpoint ... requires DOCKER_TLS_VERIFY=1"
 
 A remote (`tcp://`/`tls://`) `DOCKER_HOST` was configured without mutual TLS.

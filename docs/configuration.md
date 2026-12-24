@@ -30,11 +30,18 @@ hardening.
 | Variable | Default | Description |
 | - | - | - |
 | `MIN_IDLE_RUNNERS` | `0` | Warm pool size. Default scales to zero when idle. |
-| `MAX_RUNNERS` | `2` | Hard controller capacity limit. |
-| `MAX_CONCURRENT_PROVISIONING` | `2` | Maximum simultaneous provisioning operations. |
+| `MAX_RUNNERS` | `2` | Hard limit on runner containers that exist or may exist (see below). |
+| `MAX_CONCURRENT_PROVISIONING` | `2` | Maximum runners provisioned per scaling pass, including unresolved (ambiguous) creations. |
 
 Desired capacity: `min(MAX_RUNNERS, assigned_jobs + MIN_IDLE_RUNNERS)`,
 computed from GitHub's authoritative statistics.
+
+`MAX_RUNNERS` bounds the *physical* runner count: runners being provisioned
+(including creations whose Docker response was lost), idle and running
+runners, and runners being cleaned up or in an unknown state whose container
+still exists. Capacity is released only after a container's removal is
+confirmed. Containers recovered after a restart whose state cannot be
+established therefore still count against the limit.
 
 ## Images
 
@@ -113,8 +120,14 @@ silently omits requested limits. Nested rootless Docker may lack cgroup
 delegation depending on the host kernel and cgroup v2 configuration. At
 startup the controller checks daemon capability flags (`SwapLimit`,
 `CPUCfsPeriod`/`CPUCfsQuota`, `PidsLimit`) and then runs a disposable probe
-container to verify the configured memory, CPU and process limits are
-actually applied; if any limit is not enforced, provisioning fails closed.
+container from the runner image, with the exact runner security profile and
+limits, that reads the memory, CPU and PID limits the kernel actually applies
+from its own cgroup (v2 or v1). The limits recorded in the daemon's container
+configuration are not accepted as evidence: a nested daemon without cgroup
+delegation records them without enforcing them. If any limit is missing or
+differs, the controller refuses to start and names the unenforced resource.
+The probe image is pulled first if absent, the probe is labelled
+`managed=false` and it is always removed.
 
 ## Observability
 

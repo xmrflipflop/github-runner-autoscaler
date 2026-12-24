@@ -1,7 +1,43 @@
 name: Integration tests
 
+# Release gate for the Docker integration suite, run against the actual
+# supported deployment: the rootless DinD Compose stack in
+# examples/rootless-dind, brought up from empty named volumes with the
+# pinned DIND_IMAGE from .env.example.
+#
+# The same job runs standalone (push/schedule/dispatch) and as a reusable
+# workflow (workflow_call) so the publish workflow can use it as its release
+# gate:
+#
+#   integration:
+#     uses: ./.github/workflows/integration.yaml
+#     with:
+#       required: true
+#       ref: ${{ inputs.commit_sha || github.sha }}
+#
+# In required mode (the default for every trigger) INTEGRATION_REQUIRED=true
+# turns every skip in the suite into a failure, and the summary step fails
+# when no test executed or any test was skipped.
+
 on:
   workflow_dispatch:
+    inputs:
+      required:
+        description: "Fail when no integration test executed or any test was skipped."
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      required:
+        description: "Fail when no integration test executed or any test was skipped."
+        type: boolean
+        required: false
+        default: true
+      ref:
+        description: "Commit to check out and test. Defaults to the caller's github.sha."
+        type: string
+        required: false
+        default: ""
   schedule:
     - cron: "0 5 * * 1" # weekly, Monday 05:00 UTC
   push:
@@ -9,6 +45,9 @@ on:
     paths:
       - "internal/docker/**"
       - "test/integration/**"
+      - "test/tools/testsummary/**"
+      - "examples/rootless-dind/compose.yaml"
+      - "examples/rootless-dind/.env.example"
       - ".github/workflows/integration.yaml"
 
 permissions:
@@ -16,79 +55,217 @@ permissions:
 
 # Integration tests create and remove containers against a real Docker
 # daemon. They run only on trusted branches (never on pull request code
-# from forks) and use the repository's own ephemeral runners.
+# from forks).
 jobs:
-  integration:
-    name: Docker integration tests
+  release-gate:
+    name: Rootless DinD Compose stack and integration suite
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      # Fail closed: only an explicit `required: false` relaxes the gate.
+      # Push and schedule events carry no inputs, so they run required.
+      INTEGRATION_REQUIRED: ${{ format('{0}', inputs.required) != 'false' }}
+      # A per-run project name guarantees fresh, empty named volumes.
+      COMPOSE_PROJECT_NAME: gra-it-${{ github.run_id }}-${{ github.run_attempt }}
+      # Compose loads .env from the directory of the first compose file.
+      COMPOSE_FILE: examples/rootless-dind/compose.yaml
+      # Go toolchain image for running the suite inside the Compose
+      # volume's uid. Same digest as the GO_BUILDER ARG in the Dockerfile.
+      GO_IMAGE: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27"
 
-      - name: Start rootless Docker daemon
+      - name: Allow unprivileged user namespaces on the CI host
         run: |
-          # GitHub's ubuntu-latest images ship a rootful daemon; the
-          # integration suite requires a rootless one. The rootless setuptool
-          # and its dependencies are not always preinstalled, so install what
-          # is available. The runner kernel denies the unprivileged daemon
-          # iptables/nftables permissions, so the daemon is started without
-          # its bridge network (the integration suite does not require
-          # container networking). Failures here are fatal: a suite that
-          # cannot reach its daemon must not report success.
-          export DEBIAN_FRONTEND=noninteractive
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends uidmap rootlesskit slirp4netns dbus-user-session
+          # Ubuntu 23.10+ hosts (including ubuntu-latest) restrict user
+          # namespace creation for unconfined processes via AppArmor.
+          # rootlesskit inside the privileged DinD container runs unconfined
+          # as uid 1000 and must create one. This changes only the
+          # ephemeral CI VM; operators on such hosts need the same setting
+          # (or an AppArmor profile permitting userns for rootlesskit).
+          f=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -e "$f" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
 
-          BASE="$HOME/rdocker"
-          rm -rf "$BASE"
-          mkdir -p "$BASE/run" "$BASE/data" "$BASE/state"
-          export XDG_RUNTIME_DIR="$BASE/run"
+      - name: Prepare deployment configuration
+        run: |
+          # .env from the shipped example so the pinned DIND_IMAGE is the one
+          # under test. GitHub App values are placeholders: the controller is
+          # not started by this job (it needs a real GitHub installation).
+          dir=examples/rootless-dind
+          sed -e 's/^GITHUB_APP_CLIENT_ID=$/GITHUB_APP_CLIENT_ID=ci-placeholder/' \
+              -e 's/^GITHUB_APP_INSTALLATION_ID=$/GITHUB_APP_INSTALLATION_ID=1/' \
+              "$dir/.env.example" > "$dir/.env"
+          grep -qx 'GITHUB_APP_CLIENT_ID=ci-placeholder' "$dir/.env"
+          grep -qx 'GITHUB_APP_INSTALLATION_ID=1' "$dir/.env"
+          dind_image="$(sed -n 's/^DIND_IMAGE=//p' "$dir/.env")"
+          case "$dind_image" in
+            *@sha256:*) ;;
+            *) echo "::error::DIND_IMAGE in .env.example is not digest-pinned: '$dind_image'"; exit 1 ;;
+          esac
+          echo "DIND_IMAGE=$dind_image" >> "$GITHUB_ENV"
+          docker compose config --quiet
 
-          # dockerd hardcodes /run/docker/plugins; make it writable for the
-          # unprivileged child.
-          sudo mkdir -p /run/docker && sudo chmod 0777 /run/docker
+      - name: Assert the deployment starts from empty volumes
+        run: |
+          existing="$(docker volume ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+          if [ -n "$existing" ]; then
+            echo "::error::volumes already exist for project ${COMPOSE_PROJECT_NAME}: $existing"
+            exit 1
+          fi
+          docker compose pull init docker
+          docker pull "$GO_IMAGE"
 
-          SOCK="$BASE/run/docker.sock"
-          rootlesskit \
-            --state-dir="$BASE/state" \
-            --copy-up=/run \
-            dockerd \
-            --host="unix://$SOCK" \
-            --data-root="$BASE/data" \
-            --exec-root="$BASE/run/exec" \
-            --pidfile="$BASE/run/docker.pid" \
-            --iptables=false --ip6tables=false --bridge=none \
-            >"$BASE/dockerd.log" 2>&1 &
+      - name: Start init and the rootless DinD daemon
+        run: |
+          # Brings up the init one-shot and the docker service only; the
+          # controller is deliberately not started. Compose fails here if
+          # init does not complete successfully (service_completed_successfully).
+          docker compose up -d docker
 
-          # Wait for the daemon API to answer (up to 60s).
-          for _ in $(seq 1 60); do
-            if curl -fsS --unix-socket "$SOCK" http://localhost/_ping >/dev/null 2>&1; then
-              break
+      - name: Assert init exited 0
+        run: |
+          cid="$(docker compose ps -a -q init)"
+          if [ -z "$cid" ]; then
+            echo "::error::init container not found"
+            exit 1
+          fi
+          docker compose logs --no-color init
+          state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$cid")"
+          if [ "$state" != "exited 0" ]; then
+            echo "::error::init state is '$state', want 'exited 0'"
+            exit 1
+          fi
+
+      - name: Wait for the DinD daemon to become healthy
+        run: |
+          cid="$(docker compose ps -a -q docker)"
+          if [ -z "$cid" ]; then
+            echo "::error::docker container not found"
+            exit 1
+          fi
+          # The Compose healthcheck probes the private socket every 30s;
+          # allow start_period plus several intervals.
+          deadline=$(( $(date +%s) + 300 ))
+          while :; do
+            status="$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid")"
+            case "$status" in
+              "running healthy") break ;;
+              "running starting") ;;
+              *)
+                echo "::error::docker service status is '$status', want 'running healthy'"
+                exit 1
+                ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::docker service not healthy after 300s (status '$status')"
+              exit 1
             fi
-            sleep 1
+            sleep 5
           done
-          if ! curl -fsS --unix-socket "$SOCK" http://localhost/_ping >/dev/null 2>&1; then
-            echo "::error::rootless dockerd did not become reachable at $SOCK"
-            cat "$BASE/dockerd.log" || true
+          echo "docker service is healthy"
+
+      - name: Assert volume permissions and controller-equivalent socket access
+        run: |
+          vol() {
+            docker volume ls -q \
+              --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+              --filter "label=com.docker.compose.volume=$1"
+          }
+          sock_vol="$(vol docker-socket)"
+          state_vol="$(vol controller-state)"
+          if [ -z "$sock_vol" ] || [ -z "$state_vol" ]; then
+            echo "::error::compose volumes not found (docker-socket='$sock_vol' controller-state='$state_vol')"
             exit 1
           fi
+          echo "SOCKET_VOLUME=$sock_vol" >> "$GITHUB_ENV"
 
-          # The suite requires a daemon that identifies as rootless.
-          if ! docker -H "unix://$SOCK" info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
-            echo "::error::daemon at $SOCK does not identify as rootless"
-            docker -H "unix://$SOCK" info 2>&1 | head -30 || true
-            exit 1
-          fi
-          echo "DOCKER_HOST=unix://$SOCK" >> "$GITHUB_ENV"
+          # Mirror the controller exactly: uid 1000:1000, no capabilities,
+          # socket volume mounted read-only.
+          out="$(docker run --rm --network none \
+            --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$sock_vol:/run/ci-docker:ro" \
+            -v "$state_vol:/var/lib/github-runner-autoscaler:ro" \
+            --entrypoint sh "$DIND_IMAGE" -c '
+              set -eu
+              stat -c "%n|%u:%g|%a|%F" /run/ci-docker /run/ci-docker/docker.sock /var/lib/github-runner-autoscaler
+              docker -H unix:///run/ci-docker/docker.sock info --format "rootless={{json .SecurityOptions}}"
+            ')"
+          echo "$out"
 
-      - name: Run integration tests
-        run: go test -tags integration -count=1 -timeout 15m ./test/integration/...
+          fail=0
+          expect() {
+            if ! grep -qx -- "$1" <<<"$out"; then
+              echo "::error::expected line matching '$1'"
+              fail=1
+            fi
+          }
+          expect '/run/ci-docker|1000:1000|700|directory'
+          expect '/var/lib/github-runner-autoscaler|1000:1000|700|directory'
+          expect '/run/ci-docker/docker\.sock|1000:[0-9]*|[0-7]*|socket'
+          expect 'rootless=.*"name=rootless".*'
+          exit "$fail"
+
+      - name: Run integration suite against the nested daemon
+        id: suite
+        run: |
+          # The socket directory is 0700 and owned by uid 1000 inside a named
+          # volume, so the suite runs in a container as uid 1000 with the
+          # socket volume mounted read-only, exactly like the controller.
+          # The checkout is mounted read-only; caches live in /tmp.
+          set +e
+          docker run --rm \
+            --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$SOCKET_VOLUME:/run/ci-docker:ro" \
+            -v "$GITHUB_WORKSPACE:/src:ro" -w /src \
+            -e DOCKER_HOST=unix:///run/ci-docker/docker.sock \
+            -e INTEGRATION_REQUIRED \
+            -e INTEGRATION_RUNNER_IMAGE= \
+            -e HOME=/tmp -e GOCACHE=/tmp/go-cache -e GOMODCACHE=/tmp/go-mod \
+            -e GOFLAGS=-mod=readonly -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+            "$GO_IMAGE" \
+            go test -tags integration -count=1 -json -timeout 15m ./test/integration/... \
+            > "$RUNNER_TEMP/integration.json"
+          status=$?
+          set -e
+          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          # Human-readable log from the JSON stream.
+          jq -j 'select(.Action == "output") | .Output' "$RUNNER_TEMP/integration.json" || true
+          echo "go test exit code: $status"
+
+      - name: Summarise results (executed/passed/failed/skipped)
+        if: always() && steps.suite.outcome == 'success'
+        run: |
+          go run ./test/tools/testsummary \
+            -title "Integration suite (rootless DinD Compose, required=${INTEGRATION_REQUIRED})" \
+            -required="${INTEGRATION_REQUIRED}" \
+            -input "$RUNNER_TEMP/integration.json" \
+            -summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if go test failed
+        if: always() && steps.suite.outcome == 'success'
         env:
-          # The suite builds a compatible fixture image locally (with
-          # /home/runner/run.sh) when this is unset. Set it to run against
-          # the digest-pinned official runner image instead.
-          INTEGRATION_RUNNER_IMAGE: ""
+          EXIT_CODE: ${{ steps.suite.outputs.exit_code }}
+        run: |
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "::error::go test exited with status $EXIT_CODE"
+            exit 1
+          fi
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color init docker || true
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v --remove-orphans || true

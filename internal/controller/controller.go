@@ -69,7 +69,18 @@ type Controller struct {
 	shutdownCh   chan struct{}
 	readyCh      chan struct{} // closed once the controller is fully ready
 	readyOnce    sync.Once
-	reconcileMu  sync.Mutex // serialises Docker reconciliation passes
+
+	// The event loop is the only goroutine that makes lifecycle decisions
+	// or mutates tracker and store state while the controller runs. Scale
+	// messages are handed to it through requests; reconciliation ticks run
+	// inside it. loopStopped is closed when the loop exits.
+	requests          chan loopRequest
+	loopStopped       chan struct{}
+	reconcileInterval time.Duration
+
+	// cleanupRetry holds the per-runner bounded retry schedule for pending
+	// removals. Owned by the event loop.
+	cleanupRetry map[string]retryState
 
 	// provisionFailures and lastProvisionFailure track consecutive
 	// provisioning failures for bounded exponential-backoff retries. UUID
@@ -78,6 +89,24 @@ type Controller struct {
 	provisionFailures    int
 	lastProvisionFailure time.Time
 }
+
+// loopRequest carries one listener message into the event loop.
+type loopRequest struct {
+	ctx  context.Context
+	msg  *scaleset.RunnerScaleSetMessage
+	done chan error
+}
+
+// retryState is the bounded retry schedule of one pending removal.
+type retryState struct {
+	attempts int
+	next     time.Time
+}
+
+// defaultReconcileInterval is how often the event loop reconciles Docker
+// state, pending cleanup and desired capacity independent of GitHub
+// messages.
+const defaultReconcileInterval = 30 * time.Second
 
 // failedRecordRetention is how long failed runner records are kept for
 // observability before being garbage-collected.
@@ -101,6 +130,11 @@ func New(cfg *config.Config, ghClient *gh.Client, provisioner RunnerProvisioner,
 		metrics:    metrics,
 		shutdownCh: make(chan struct{}),
 		readyCh:    make(chan struct{}),
+
+		requests:          make(chan loopRequest),
+		loopStopped:       make(chan struct{}),
+		reconcileInterval: defaultReconcileInterval,
+		cleanupRetry:      map[string]retryState{},
 	}
 }
 
@@ -145,8 +179,8 @@ func (c *Controller) Ready() bool {
 }
 
 // Run executes the startup sequence: ensure scale set, recover state, then
-// run the listener until ctx is canceled. It returns after draining within
-// the configured shutdown timeout.
+// serve listener messages until ctx is canceled. It returns after draining
+// within the configured shutdown timeout.
 func (c *Controller) Run(ctx context.Context) error {
 	scaleSet, err := c.gh.EnsureScaleSet(ctx, c.cfg)
 	if err != nil {
@@ -202,22 +236,33 @@ func (c *Controller) Run(ctx context.Context) error {
 	// verification, restart recovery and message session establishment.
 	c.MarkReady()
 
-	// Continuous Docker reconciliation independent of GitHub job messages:
-	// detects exited/crashed runners and untracked containers even when the
-	// scale set is idle.
-	reconcileCtx, stopReconcile := context.WithCancel(ctx)
-	defer stopReconcile()
-	go c.reconcileLoop(reconcileCtx)
+	return c.serve(ctx, l)
+}
 
-	scaler := &scaler{ctrl: c}
+// messageListener is the part of listener.Listener the controller drives.
+type messageListener interface {
+	Run(ctx context.Context, scaler listener.Scaler) error
+}
 
-	runErr := l.Run(ctx, scaler)
+// serve runs the event loop and the listener until the listener returns,
+// then shuts down. The event loop is joined BEFORE shutdown begins, so no
+// reconciliation pass can mutate state concurrently with drain or the final
+// state write.
+func (c *Controller) serve(ctx context.Context, l messageListener) error {
+	loopCtx, stopLoop := context.WithCancel(ctx)
+	defer stopLoop()
+	go c.eventLoop(loopCtx)
+
+	runErr := l.Run(ctx, &scaler{ctrl: c})
 	if errors.Is(runErr, context.Canceled) {
 		runErr = nil
 	}
 
-	// Graceful shutdown: stop provisioning, preserve running jobs, remove
-	// idle runners, persist state. Never delete the scale set.
+	stopLoop()
+	<-c.loopStopped
+
+	// Graceful shutdown: stop provisioning, preserve running jobs, retry
+	// pending cleanup, persist state. Never delete the scale set.
 	c.beginShutdown()
 	c.drain(ctx)
 	if err := c.store.Flush(); err != nil {
@@ -227,44 +272,75 @@ func (c *Controller) Run(ctx context.Context) error {
 	return runErr
 }
 
-// reconcileLoop runs periodic Docker reconciliation independent of GitHub
-// job messages. Runners that crash, exit early or are killed by a daemon
-// restart are detected here even when no job events arrive.
-func (c *Controller) reconcileLoop(ctx context.Context) {
-	const interval = 30 * time.Second
-	ticker := time.NewTicker(interval)
+// eventLoop is the controller's single decision-making goroutine. Listener
+// messages and periodic reconciliation are processed strictly one at a time,
+// which orders provisioning, adoption, cleanup and capacity decisions and
+// leaves no window for two passes to act on the same runner.
+func (c *Controller) eventLoop(ctx context.Context) {
+	defer close(c.loopStopped)
+	ticker := time.NewTicker(c.reconcileInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case req := <-c.requests:
+			req.done <- c.handleMessage(req.ctx, req.msg)
 		case <-ticker.C:
-			if c.ShutdownRequested() {
-				return
-			}
-			c.reconcileMu.Lock()
-			err := c.reconcileDocker(ctx)
-			c.reconcileMu.Unlock()
-			if err != nil {
-				c.metrics.IncReconcileFailure()
-				c.logger.Warn("periodic reconciliation failed",
-					"error", c.registry.RedactError(err).Error())
-				continue
-			}
-			c.markReconciled()
+			c.tick(ctx)
 		}
 	}
 }
 
-// reconcileDocker performs one continuous reconciliation pass against the
-// Docker daemon, independent of GitHub job messages:
-//   - tracked runners whose containers exited are cleaned up and their
-//     capacity released;
-//   - tracked runners whose containers vanished are dropped;
-//   - managed containers discovered without a tracker record are adopted
-//     (running ones as unknown, exited ones removed);
-//   - runners in the unknown phase whose containers have exited are removed
-//     only once their exit is confirmed.
+// tick performs one continuous reconciliation pass, independent of GitHub
+// job messages:
+//   - Docker state: exited/crashed/vanished runners, ambiguous creations and
+//     untracked managed containers (reconcileDocker);
+//   - pending cleanup: every cleaning record is retried on a bounded
+//     per-runner schedule, including containers that are still running;
+//   - timers: idle timeout, maximum lifetime, failed-record retention;
+//   - desired capacity from the last authoritative statistics, so failed
+//     provisioning is retried without waiting for a new GitHub message.
+func (c *Controller) tick(ctx context.Context) {
+	if c.ShutdownRequested() {
+		return
+	}
+	if err := c.reconcileDocker(ctx); err != nil {
+		c.metrics.IncReconcileFailure()
+		c.logger.Warn("periodic reconciliation failed",
+			"error", c.registry.RedactError(err).Error())
+	} else {
+		c.markReconciled()
+	}
+	c.retryCleanup(ctx)
+	c.reapExpired(ctx)
+
+	stats := c.statistics()
+	if stats != nil {
+		if err := c.scaleTo(ctx, stats.TotalAssignedJobs); err != nil {
+			c.logger.Warn("periodic capacity reconciliation failed",
+				"error", c.registry.RedactError(err).Error())
+		}
+	}
+	c.updateGauges(stats)
+	if err := c.store.Flush(); err != nil {
+		c.logger.Warn("failed to persist state after reconciliation",
+			"error", c.registry.RedactError(err).Error())
+	}
+}
+
+// reconcileDocker reconciles tracked runners against actual Docker state:
+//   - runners whose containers exited are cleaned up (except runners tracked
+//     as running, whose completion event is authoritative);
+//   - runners whose containers vanished are dropped;
+//   - records without a container (ambiguous creations, failed records) are
+//     re-attached to a container carrying their runner-name label, or, for
+//     ambiguous creations, confirmed absent and marked failed;
+//   - managed containers without a tracker record are adopted (running ones
+//     as unknown, exited ones removed).
+//
+// Unknown runners are never resolved from container age or start time: only
+// GitHub job events or a confirmed container exit change their phase.
 func (c *Controller) reconcileDocker(ctx context.Context) error {
 	managed, err := c.provision.ListManaged(ctx)
 	if err != nil {
@@ -272,79 +348,52 @@ func (c *Controller) reconcileDocker(ctx context.Context) error {
 	}
 
 	byID := make(map[string]container.Summary, len(managed))
+	byName := make(map[string]container.Summary, len(managed))
 	for _, summary := range managed {
 		byID[summary.ID] = summary
+		if name := summary.Labels[docker.LabelRunner]; name != "" {
+			byName[name] = summary
+		}
 	}
 
-	// Reconcile tracked runners against actual container state.
 	for name, r := range c.tracker.All() {
+		if r.ContainerID == "" {
+			c.reconcileContainerless(ctx, r, byName)
+			continue
+		}
+
 		summary, found := byID[r.ContainerID]
-		if !found && r.ContainerID != "" {
-			// Container is gone: release the record.
+		if !found {
+			// Container is gone: removal is confirmed, release the record.
 			c.logger.Info("reconciliation: tracked runner container vanished; releasing record",
 				slog.String("runner", name))
-			c.tracker.Remove(name)
-			c.store.Delete(name)
-			continue
-		}
-		if !found {
-			continue // no container ID recorded yet (provisioning in progress)
-		}
-
-		running := summary.State == stateRunning
-		if running {
-			// Still alive. Resolve unknown runners whose state is now
-			// established: a running container with a known start time and no
-			// job events is treated as idle only if it has not exceeded the
-			// idle timeout; otherwise it stays unknown.
-			if r.Phase == reconcile.PhaseUnknown {
-				started, err := c.provision.StartedAt(ctx, r.ContainerID)
-				if err == nil && !started.IsZero() && time.Since(started) <= c.cfg.RunnerIdleTimeout {
-					if mvErr := c.tracker.Move(name, reconcile.PhaseIdle); mvErr == nil {
-						r2, _ := c.tracker.Get(name)
-						if r2 != nil {
-							r2.StartedAt = started
-						}
-						c.logger.Info("reconciliation: unknown runner resolved to idle",
-							slog.String("runner", name))
-					}
-				}
-			}
+			c.forget(name)
 			continue
 		}
 
-		// Container exited but the tracker still believes it is running or
-		// idle. A runner tracked as running may be executing a legitimate job
-		// whose completion event has not been delivered yet: removing it here
-		// would terminate that job. The job completion path (which retries on
-		// redelivery) is the authoritative remover for running runners.
-		// Only runners not tracked as running are safe to reclaim here.
-		if r.Phase == reconcile.PhaseRunning {
+		if summary.State == stateRunning {
+			continue
+		}
+		switch r.Phase {
+		case reconcile.PhaseRunning:
+			// A runner tracked as running may be executing a legitimate job
+			// whose completion event has not been delivered yet; the job
+			// completion path is the authoritative remover.
 			c.logger.Warn("reconciliation: running runner container exited; deferring removal until job completion is delivered",
 				slog.String("runner", name))
 			continue
+		case reconcile.PhaseCleaning:
+			continue // retried by retryCleanup on its own schedule
 		}
 
-		// Container exited. Clean it up and release capacity. This covers
-		// runners that crashed, ran out of memory or were killed by a daemon
-		// restart without any GitHub job event.
+		// Container exited (crash, OOM, daemon restart) without any GitHub
+		// job event: clean it up and release capacity once removal is
+		// confirmed.
 		c.logger.Info("reconciliation: runner container exited; removing",
 			slog.String("runner", name),
+			slog.String("phase", r.Phase.String()),
 			slog.String("state", string(summary.State))) //nolint:unconvert // SDK string type
-		if err := c.tracker.Move(name, reconcile.PhaseCleaning); err != nil {
-			c.logger.Warn("reconciliation: lifecycle transition rejected",
-				slog.String("runner", name),
-				slog.String("error", err.Error()))
-			continue
-		}
-		if err := c.provision.Remove(ctx, r.ContainerID); err != nil {
-			c.logger.Error("reconciliation: failed to remove exited runner; will retry",
-				slog.String("runner", name),
-				slog.String("error", c.registry.RedactError(err).Error()))
-			continue
-		}
-		c.tracker.Remove(name)
-		c.store.Delete(name)
+		c.attemptRemoval(ctx, name)
 	}
 
 	// Adopt managed containers not covered by any tracker record.
@@ -356,37 +405,97 @@ func (c *Controller) reconcileDocker(ctx context.Context) error {
 		if _, tracked := c.tracker.Get(name); tracked {
 			continue
 		}
-		if summary.State != "running" {
+		if summary.State != stateRunning {
 			c.logger.Info("reconciliation: removing untracked stale container",
 				slog.String("container", shortID(summary.ID)))
 			if err := c.provision.Remove(ctx, summary.ID); err != nil {
-				c.logger.Error("reconciliation: failed to remove stale container; retaining",
+				c.logger.Error("reconciliation: failed to remove stale container; retaining for retry",
 					slog.String("container", shortID(summary.ID)),
 					slog.String("error", c.registry.RedactError(err).Error()))
 				_ = c.tracker.Recover(name, summary.ID, reconcile.PhaseCleaning, time.Time{})
-				continue
+				c.scheduleCleanupRetry(name)
+				c.persist(name)
 			}
-			c.tracker.Remove(name)
-			c.store.Delete(name)
 			continue
 		}
 		started, err := c.provision.StartedAt(ctx, summary.ID)
-		if err != nil || started.IsZero() {
-			c.logger.Warn("reconciliation: untracked running container state undetermined; retaining as unknown",
-				slog.String("container", shortID(summary.ID)))
-			_ = c.tracker.Recover(name, summary.ID, reconcile.PhaseUnknown, time.Time{})
-			continue
+		if err != nil {
+			started = time.Time{}
 		}
 		c.logger.Info("reconciliation: adopting untracked running container as unknown",
 			slog.String("runner", name),
 			slog.String("container", shortID(summary.ID)))
 		_ = c.tracker.Recover(name, summary.ID, reconcile.PhaseUnknown, started)
+		c.persist(name)
 	}
 
-	if err := c.store.Flush(); err != nil {
-		return err
+	return c.store.Flush()
+}
+
+// reconcileContainerless resolves a record that has no container ID. All
+// provisioning runs inside the event loop, so a provisioning record seen
+// here is an ambiguous creation whose Docker response was lost or failed
+// without an ID. A container carrying the runner-name label proves it was
+// created; its absence confirms it was not.
+func (c *Controller) reconcileContainerless(ctx context.Context, r reconcile.Runner, byName map[string]container.Summary) {
+	if r.Phase != reconcile.PhaseProvisioning && r.Phase != reconcile.PhaseFailed {
+		return
 	}
-	return nil
+	summary, found := byName[r.Name]
+	if !found {
+		if r.Phase == reconcile.PhaseProvisioning {
+			c.logger.Info("reconciliation: ambiguous creation confirmed absent; releasing capacity",
+				slog.String("runner", r.Name))
+			if err := c.tracker.Move(r.Name, reconcile.PhaseFailed); err == nil {
+				c.persist(r.Name)
+			}
+		}
+		return
+	}
+
+	started := time.Time{}
+	if summary.State == stateRunning {
+		if t, err := c.provision.StartedAt(ctx, summary.ID); err == nil {
+			started = t
+		}
+	}
+	if err := c.tracker.SetContainer(r.Name, summary.ID, started); err != nil {
+		return
+	}
+	if summary.State != stateRunning {
+		c.logger.Info("reconciliation: container found for ambiguous creation is not running; removing",
+			slog.String("runner", r.Name),
+			slog.String("container", shortID(summary.ID)))
+		c.attemptRemoval(ctx, r.Name)
+		return
+	}
+	// The runner may already have registered and accepted a job; track it
+	// conservatively as unknown so it is never removed by inference.
+	if err := c.tracker.Move(r.Name, reconcile.PhaseUnknown); err != nil {
+		c.logger.Warn("reconciliation: lifecycle transition rejected",
+			slog.String("runner", r.Name), slog.String("error", err.Error()))
+		return
+	}
+	c.logger.Info("reconciliation: container found for ambiguous creation; tracking as unknown",
+		slog.String("runner", r.Name),
+		slog.String("container", shortID(summary.ID)))
+	c.persist(r.Name)
+}
+
+// retryCleanup retries every pending removal whose retry time has come,
+// whether or not its container is still running: once cleanup has been
+// decided the container is stopped and removed.
+func (c *Controller) retryCleanup(ctx context.Context) {
+	now := time.Now()
+	for name, r := range c.tracker.All() {
+		if r.Phase != reconcile.PhaseCleaning {
+			continue
+		}
+		if st, ok := c.cleanupRetry[name]; ok && now.Before(st.next) {
+			continue
+		}
+		c.attemptRemoval(ctx, name)
+	}
 }
 
 // scaler adapts Controller to listener.Scaler.
@@ -398,9 +507,28 @@ func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 	return s.ctrl.Scale(ctx, msg)
 }
 
-// Scale handles one poll result. It must be idempotent: the listener
-// redelivers messages when Scale returns an error.
+// errLoopStopped is returned by Scale after the event loop has exited.
+var errLoopStopped = errors.New("controller event loop stopped")
+
+// Scale hands one poll result to the event loop and waits for it to be
+// processed. It must only be called while serve is running.
 func (c *Controller) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
+	req := loopRequest{ctx: ctx, msg: msg, done: make(chan error, 1)}
+	select {
+	case c.requests <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.loopStopped:
+		return errLoopStopped
+	}
+	return <-req.done
+}
+
+// handleMessage processes one poll result inside the event loop. It must be
+// idempotent: the listener redelivers a message when handling returns an
+// error. Returning an error stops the listener (and the controller), so
+// recoverable Docker failures are retried by reconciliation instead.
+func (c *Controller) handleMessage(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
 	if c.ShutdownRequested() {
 		// Stop acquiring new work; redelivered messages will be requeued by
 		// GitHub after the session closes.
@@ -415,10 +543,10 @@ func (c *Controller) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMess
 	c.mu.Unlock()
 
 	if msg == nil {
-		// Long poll timeout with no activity: nothing to do. The tracker
-		// still enforces idle/lifetime cleanup on the next reconcile tick.
-		c.reapExpired(ctx, stats)
-		return nil
+		// Long poll timeout with no activity: nothing to do beyond timers.
+		// Reconciliation ticks keep converging on the last statistics.
+		c.reapExpired(ctx)
+		return c.store.Flush()
 	}
 
 	// Acquire jobs first so they are assigned as early as possible. If a
@@ -435,14 +563,10 @@ func (c *Controller) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMess
 	}
 
 	for _, started := range msg.JobStartedMessages {
-		if err := c.handleJobStarted(ctx, started); err != nil {
-			return err
-		}
+		c.handleJobStarted(started)
 	}
 	for _, completed := range msg.JobCompletedMessages {
-		if err := c.handleJobCompleted(ctx, completed); err != nil {
-			return err
-		}
+		c.handleJobCompleted(ctx, completed)
 	}
 
 	if stats != nil {
@@ -456,18 +580,30 @@ func (c *Controller) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMess
 		}
 	}
 
-	c.reapExpired(ctx, stats)
+	c.reapExpired(ctx)
 	c.markReconciled()
-	if c.metrics != nil {
-		counts := c.tracker.CountByPhase()
-		c.metrics.SetGauges(
-			c.policyDesired(lastAssigned(stats)),
-			counts[reconcile.PhaseIdle],
-			counts[reconcile.PhaseRunning],
-			counts[reconcile.PhaseProvisioning],
-		)
+	c.updateGauges(stats)
+	return c.store.Flush()
+}
+
+// statistics returns the last authoritative statistics.
+func (c *Controller) statistics() *scaleset.RunnerScaleSetStatistic {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastStats
+}
+
+func (c *Controller) updateGauges(stats *scaleset.RunnerScaleSetStatistic) {
+	if c.metrics == nil {
+		return
 	}
-	return nil
+	counts := c.tracker.CountByPhase()
+	c.metrics.SetGauges(
+		c.policyDesired(lastAssigned(stats)),
+		counts[reconcile.PhaseIdle],
+		counts[reconcile.PhaseRunning],
+		counts[reconcile.PhaseProvisioning],
+	)
 }
 
 // lastAssigned returns the authoritative assigned-job count from the latest
@@ -487,38 +623,34 @@ func (c *Controller) sessionAcquire(ctx context.Context, requestIDs []int64) ([]
 	return c.session.AcquireJobs(ctx, requestIDs)
 }
 
-func (c *Controller) handleJobStarted(ctx context.Context, job *scaleset.JobStarted) error {
+// handleJobStarted records that a runner is executing a job. A job started
+// on an unknown runner resolves its phase: GitHub confirms the runner is
+// real and executing a job.
+func (c *Controller) handleJobStarted(job *scaleset.JobStarted) {
 	c.logger.Info("job started",
 		slog.String("job_id", job.JobID),
 		slog.String("runner", job.RunnerName),
 	)
-	r, ok := c.tracker.Get(job.RunnerName)
-	if !ok {
+	if _, ok := c.tracker.Get(job.RunnerName); !ok {
 		c.logger.Info("job started on untracked runner; skipping", slog.String("runner", job.RunnerName))
-		return nil
+		return
 	}
-	// A job started on an unknown runner resolves its phase: GitHub confirms
-	// the runner is real and executing a job, so it is safe to track as
-	// running.
-	if err := c.tracker.Move(job.RunnerName, reconcile.PhaseRunning); err != nil {
+	if err := c.tracker.MarkRunning(job.RunnerName, job.JobID); err != nil {
 		// Duplicate or out-of-order message: log and continue.
 		c.logger.Warn("lifecycle transition rejected",
 			slog.String("runner", job.RunnerName),
 			slog.String("error", err.Error()))
-		return nil
+		return
 	}
-	r.JobID = job.JobID
-	c.store.Upsert(state.RunnerRecord{
-		Name:        r.Name,
-		ContainerID: r.ContainerID,
-		JobID:       r.JobID,
-		Phase:       state.Phase(r.Phase.String()),
-		StartedAt:   r.StartedAt.UTC().Format(time.RFC3339),
-	})
-	return nil
+	c.persist(job.RunnerName)
 }
 
-func (c *Controller) handleJobCompleted(ctx context.Context, job *scaleset.JobCompleted) error {
+// handleJobCompleted removes the runner that executed a completed job.
+// Cleanup is idempotent: a runner already in the cleaning phase (for example
+// after a redelivered completion message) resumes removal. A failed removal
+// leaves the record in cleaning, still holding capacity, and reconciliation
+// retries it on a bounded schedule.
+func (c *Controller) handleJobCompleted(ctx context.Context, job *scaleset.JobCompleted) {
 	c.logger.Info("job completed",
 		slog.String("job_id", job.JobID),
 		slog.String("runner", job.RunnerName),
@@ -527,53 +659,26 @@ func (c *Controller) handleJobCompleted(ctx context.Context, job *scaleset.JobCo
 	r, ok := c.tracker.Get(job.RunnerName)
 	if !ok {
 		c.logger.Info("job completed on untracked runner; nothing to remove", slog.String("runner", job.RunnerName))
-		return nil
+		return
 	}
-	// Cleanup is idempotent and retried: a runner already in the cleaning
-	// phase (for example after a redelivered completion message) resumes
-	// removal instead of rejecting the operation. This prevents abandoned
-	// containers and permanently consumed capacity when Docker removal
-	// fails transiently.
-	if r.Phase != reconcile.PhaseCleaning {
-		if err := c.tracker.Move(job.RunnerName, reconcile.PhaseCleaning); err != nil {
-			c.logger.Warn("lifecycle transition rejected",
-				slog.String("runner", job.RunnerName),
-				slog.String("error", err.Error()))
-			return nil
-		}
-		c.store.Upsert(state.RunnerRecord{
-			Name:        r.Name,
-			ContainerID: r.ContainerID,
-			JobID:       r.JobID,
-			Phase:       state.PhaseCleaning,
-			StartedAt:   r.StartedAt.UTC().Format(time.RFC3339),
-		})
-	}
-	if err := c.provision.Remove(ctx, r.ContainerID); err != nil {
-		// Removal failed: the record stays in the cleaning phase so the
-		// redelivered message retries until removal succeeds.
-		return fmt.Errorf("failed to remove runner container for %q: %w", job.RunnerName, err)
-	}
-	c.tracker.Remove(job.RunnerName)
-	c.store.Delete(job.RunnerName)
-	if c.metrics != nil {
+	if r.Phase != reconcile.PhaseCleaning && c.metrics != nil {
 		c.metrics.IncCompletedJob()
 	}
-	return nil
+	c.attemptRemoval(ctx, job.RunnerName)
 }
 
 // scaleTo converges runner capacity toward the desired count derived from
-// authoritative GitHub statistics. Failed and unknown records hold no
-// capacity; capacity accounting uses tracker.Active(). Scale-down is
-// active: surplus idle runners are retired immediately while running jobs
-// are always preserved.
+// authoritative GitHub statistics. MAX_RUNNERS bounds the physical runner
+// count (tracker.Physical), which includes ambiguous creations and unknown
+// or cleaning records that still hold a container. Scale-down is active:
+// surplus idle runners are retired immediately while running jobs are always
+// preserved.
 func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 	desired := c.policyDesired(assignedJobs)
-	current := c.tracker.Active()
 	c.logger.Info("capacity check",
 		slog.Int("assigned_jobs", assignedJobs),
 		slog.Int("desired", desired),
-		slog.Int("current", current),
+		slog.Int("physical", c.tracker.Physical()),
 		slog.Int("in_flight", c.tracker.InFlight()),
 	)
 
@@ -585,15 +690,15 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 		}
 		c.logger.Info("retiring surplus idle runner to converge to desired capacity",
 			slog.String("runner", name))
-		c.removeRunner(ctx, name)
+		c.attemptRemoval(ctx, name)
 	}
 
-	gap := desired - c.tracker.Active() - c.tracker.InFlight()
+	gap := c.tracker.ScaleUpGap(assignedJobs)
+	if limit := c.cfg.MaxConcurrentP - c.tracker.InFlight(); gap > limit {
+		gap = limit
+	}
 	if gap <= 0 {
 		return c.store.Flush()
-	}
-	if gap > c.cfg.MaxConcurrentP {
-		gap = c.cfg.MaxConcurrentP
 	}
 
 	// Bounded retries with exponential backoff: after consecutive
@@ -601,12 +706,13 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 	// retrying, so a persistently failing provisioning path cannot be
 	// hammered forever. The first success resets the budget.
 	c.mu.Lock()
-	backoff := Backoff(c.provisionFailures)
-	inBackoff := c.provisionFailures > 0 && time.Since(c.lastProvisionFailure) < backoff
+	failures := c.provisionFailures
+	backoff := Backoff(failures)
+	inBackoff := failures > 0 && time.Since(c.lastProvisionFailure) < backoff
 	c.mu.Unlock()
 	if inBackoff {
 		c.logger.Warn("provisioning backing off after consecutive failures",
-			slog.Int("consecutive_failures", c.provisionFailures),
+			slog.Int("consecutive_failures", failures),
 			slog.String("retry_in", backoff.String()))
 		return c.store.Flush()
 	}
@@ -616,65 +722,79 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 			return nil
 		}
 		name := c.tracker.NextRunnerName("runner")
-		r := &reconcile.Runner{
+		if err := c.tracker.Add(&reconcile.Runner{
 			Name:      name,
 			Phase:     reconcile.PhaseProvisioning,
 			CreatedAt: time.Now(),
-		}
-		if err := c.tracker.Add(r); err != nil {
+		}); err != nil {
 			return err
 		}
-		c.store.Upsert(state.RunnerRecord{Name: name, Phase: state.PhaseProvisioning})
+		c.persist(name)
 
 		provisionStart := time.Now()
 		jit, err := c.jit.GenerateJITConfig(ctx, c.scaleSetID, name)
 		if err != nil {
-			c.failProvisioning(name, err)
-			continue
+			// No container can exist without a JIT configuration.
+			c.failProvisioning(ctx, name, "", false, err)
+			break
 		}
 		containerID, err := c.provision.CreateRunner(ctx, name, jit, "")
 		if err != nil {
-			c.failProvisioning(name, err)
-			continue
+			c.failProvisioning(ctx, name, containerID, true, err)
+			break
 		}
 		c.provisionSucceeded()
 		c.metrics.AddProvisionLatency(time.Since(provisionStart).Seconds())
-		r.ContainerID = containerID
-		r.StartedAt = time.Now()
+		_ = c.tracker.SetContainer(name, containerID, time.Now())
 		if err := c.tracker.Move(name, reconcile.PhaseIdle); err != nil {
 			c.logger.Warn("lifecycle transition rejected", slog.String("runner", name), slog.String("error", err.Error()))
 		}
-		c.store.Upsert(state.RunnerRecord{
-			Name:        name,
-			ContainerID: containerID,
-			Phase:       state.PhaseIdle,
-			StartedAt:   r.StartedAt.UTC().Format(time.RFC3339),
-		})
+		c.persist(name)
 	}
 	return c.store.Flush()
 }
 
-// failProvisioning records a provisioning failure without consuming runner
-// capacity. The record moves to the failed phase and is garbage-collected
-// after the retention window; the next scale pass can provision a replacement
-// because failed records are excluded from capacity accounting. Consecutive
-// failures drive the bounded exponential-backoff retry budget.
-func (c *Controller) failProvisioning(name string, err error) {
-	if mvErr := c.tracker.Move(name, reconcile.PhaseFailed); mvErr != nil {
-		c.logger.Warn("failed to mark runner failed",
-			slog.String("runner", name),
-			slog.String("error", mvErr.Error()))
-	}
+// failProvisioning records a provisioning failure. Capacity is released only
+// once it is confirmed that no container exists:
+//   - a known container ID (created but not started) is tracked in the
+//     cleaning phase and removed with confirmation, retried until it is gone;
+//   - a failed container creation without an ID is ambiguous (the daemon may
+//     have created the container and the response was lost): the record
+//     stays in provisioning, holding capacity, until reconciliation either
+//     finds the container through its ownership labels or confirms it absent;
+//   - a failure before any creation attempt (JIT configuration) holds no
+//     container and is marked failed immediately.
+//
+// Consecutive failures drive the bounded exponential-backoff retry budget.
+func (c *Controller) failProvisioning(ctx context.Context, name, containerID string, createAttempted bool, err error) {
 	c.mu.Lock()
 	c.provisionFailures++
 	c.lastProvisionFailure = time.Now()
+	failures := c.provisionFailures
 	c.mu.Unlock()
+	c.metrics.IncFailedStart()
 	c.logger.Error("runner provisioning failed",
 		slog.String("runner", name),
-		slog.Int("consecutive_failures", c.provisionFailures),
+		slog.Bool("container_created", containerID != ""),
+		slog.Int("consecutive_failures", failures),
 		slog.String("error", c.registry.RedactError(err).Error()))
-	c.metrics.IncFailedStart()
-	c.store.Delete(name)
+
+	switch {
+	case containerID != "":
+		_ = c.tracker.SetContainer(name, containerID, time.Time{})
+		c.attemptRemoval(ctx, name)
+	case createAttempted:
+		c.logger.Warn("runner creation outcome ambiguous; holding capacity until reconciliation confirms whether a container exists",
+			slog.String("runner", name))
+		c.persist(name)
+	default:
+		if mvErr := c.tracker.Move(name, reconcile.PhaseFailed); mvErr != nil {
+			c.logger.Warn("failed to mark runner failed",
+				slog.String("runner", name),
+				slog.String("error", mvErr.Error()))
+		}
+		c.persist(name)
+	}
 }
 
 // provisionSucceeded records a successful provision and resets the
@@ -694,26 +814,20 @@ func (c *Controller) policyDesired(assignedJobs int) int {
 }
 
 // reapExpired removes idle runners past the idle timeout and runners past
-// the maximum lifetime, releasing capacity. Runners whose phase is unknown
-// are never removed by timers: their state must be confirmed first.
-func (c *Controller) reapExpired(ctx context.Context, stats *scaleset.RunnerScaleSetStatistic) {
+// the maximum lifetime. Runners whose phase is unknown are never removed by
+// timers: their state must be confirmed first. Running runners are never
+// removed by timers either.
+func (c *Controller) reapExpired(ctx context.Context) {
 	now := time.Now()
 	for _, name := range c.tracker.ExpireIdle(c.cfg.RunnerIdleTimeout, now) {
-		r, ok := c.tracker.Get(name)
-		if !ok || r.Phase != reconcile.PhaseIdle {
-			continue
-		}
 		c.logger.Info("removing idle runner past idle timeout", slog.String("runner", name))
-		c.removeRunner(ctx, name)
+		c.attemptRemoval(ctx, name)
 	}
 	for _, name := range c.tracker.ExpireLifetime(c.cfg.RunnerMaxLifetime, now) {
 		r, ok := c.tracker.Get(name)
 		if !ok {
 			continue
 		}
-		c.logger.Info("removing runner past maximum lifetime",
-			slog.String("runner", name),
-			slog.String("phase", r.Phase.String()))
 		if r.Phase == reconcile.PhaseRunning {
 			// Do not kill healthy running jobs on a lifetime timer; log for
 			// operators and skip. The job completion path removes it.
@@ -721,57 +835,96 @@ func (c *Controller) reapExpired(ctx context.Context, stats *scaleset.RunnerScal
 				slog.String("runner", name))
 			continue
 		}
-		if r.Phase == reconcile.PhaseUnknown {
-			// Unknown runners are never removed on timers alone.
-			continue
-		}
-		c.removeRunner(ctx, name)
+		c.logger.Info("removing runner past maximum lifetime",
+			slog.String("runner", name),
+			slog.String("phase", r.Phase.String()))
+		c.attemptRemoval(ctx, name)
 	}
 	for _, name := range c.tracker.RegistrationTimeoutExceeded(c.cfg.RunnerRegistrationTimeout, now) {
-		if _, ok := c.tracker.Get(name); !ok {
+		r, ok := c.tracker.Get(name)
+		if !ok || r.ContainerID == "" {
+			// Containerless provisioning records are ambiguous creations;
+			// reconcileDocker resolves them against ownership labels.
 			continue
 		}
 		c.logger.Warn("runner exceeded registration timeout; removing", slog.String("runner", name))
-		c.removeRunner(ctx, name)
+		c.attemptRemoval(ctx, name)
 	}
 	// Garbage-collect failed records past the retention window so the
-	// tracker cannot grow without bound. Their containers were confirmed
-	// removed before entering the failed phase.
+	// tracker cannot grow without bound. Failed records hold no container.
 	for _, name := range c.tracker.ExpireFailed(failedRecordRetention, now) {
-		c.tracker.Remove(name)
-		c.store.Delete(name)
+		c.forget(name)
 	}
-	_ = stats
 }
 
-// removeRunner removes a managed runner container and releases its capacity.
-// Removal failures leave the record in the cleaning phase so the next
-// reconcile pass retries; the operation is idempotent.
-func (c *Controller) removeRunner(ctx context.Context, name string) {
+// attemptRemoval moves a runner to cleaning (persisted) and removes its
+// container. The record, and the capacity it holds, is released only after
+// the provisioner confirms the container is gone (Remove treats "not found"
+// as confirmation). On failure the record stays in cleaning and a bounded
+// per-runner retry is scheduled for reconciliation. It reports whether the
+// runner was removed.
+func (c *Controller) attemptRemoval(ctx context.Context, name string) bool {
 	r, ok := c.tracker.Get(name)
 	if !ok {
-		return
+		return true
 	}
 	if r.Phase != reconcile.PhaseCleaning {
 		if err := c.tracker.Move(name, reconcile.PhaseCleaning); err != nil {
 			c.logger.Warn("lifecycle transition rejected", slog.String("runner", name), slog.String("error", err.Error()))
-			return
+			return false
 		}
+		c.persist(name)
 	}
 	if r.ContainerID != "" {
 		if err := c.provision.Remove(ctx, r.ContainerID); err != nil {
+			delay := c.scheduleCleanupRetry(name)
 			c.logger.Error("failed to remove runner container; will retry",
 				slog.String("runner", name),
+				slog.String("retry_in", delay.String()),
 				slog.String("error", c.registry.RedactError(err).Error()))
-			return
+			return false
 		}
 	}
+	c.forget(name)
+	return true
+}
+
+// scheduleCleanupRetry records a failed removal attempt and returns the
+// delay before the next one (bounded exponential backoff with jitter).
+func (c *Controller) scheduleCleanupRetry(name string) time.Duration {
+	st := c.cleanupRetry[name]
+	st.attempts++
+	d := Backoff(st.attempts)
+	st.next = time.Now().Add(d)
+	c.cleanupRetry[name] = st
+	return d
+}
+
+// forget drops a runner whose container is confirmed gone.
+func (c *Controller) forget(name string) {
+	delete(c.cleanupRetry, name)
 	c.tracker.Remove(name)
 	c.store.Delete(name)
-	if err := c.store.Flush(); err != nil {
-		c.logger.Warn("failed to persist state after runner removal",
-			slog.String("error", c.registry.RedactError(err).Error()))
+}
+
+// persist writes the tracker's current view of a runner to the state store.
+// Failed records hold no container and are not persisted.
+func (c *Controller) persist(name string) {
+	r, ok := c.tracker.Get(name)
+	if !ok || r.Phase == reconcile.PhaseFailed {
+		c.store.Delete(name)
+		return
 	}
+	rec := state.RunnerRecord{
+		Name:        r.Name,
+		ContainerID: r.ContainerID,
+		JobID:       r.JobID,
+		Phase:       state.Phase(r.Phase.String()),
+	}
+	if !r.StartedAt.IsZero() {
+		rec.StartedAt = r.StartedAt.UTC().Format(time.RFC3339)
+	}
+	c.store.Upsert(rec)
 }
 
 // recover performs restart reconciliation across three sources: GitHub
@@ -826,8 +979,7 @@ func (c *Controller) recover(ctx context.Context) error {
 			// The container is gone: drop the stale record.
 			c.logger.Info("dropping stale state record; container no longer exists",
 				slog.String("runner", rec.Name))
-			c.tracker.Remove(rec.Name)
-			c.store.Delete(rec.Name)
+			c.forget(rec.Name)
 			continue
 		}
 
@@ -845,10 +997,11 @@ func (c *Controller) recover(ctx context.Context) error {
 					slog.String("container", shortID(rec.ContainerID)),
 					slog.String("error", c.registry.RedactError(err).Error()))
 				_ = c.tracker.Recover(rec.Name, rec.ContainerID, reconcile.PhaseCleaning, time.Time{})
+				c.scheduleCleanupRetry(rec.Name)
+				c.persist(rec.Name)
 				continue
 			}
-			c.tracker.Remove(rec.Name)
-			c.store.Delete(rec.Name)
+			c.forget(rec.Name)
 			continue
 		}
 
@@ -875,7 +1028,9 @@ func (c *Controller) recover(ctx context.Context) error {
 		}
 		if err := c.tracker.Recover(rec.Name, rec.ContainerID, phase, started); err != nil {
 			c.logger.Warn("state recovery conflict", slog.String("runner", rec.Name), slog.String("error", err.Error()))
+			continue
 		}
+		c.persist(rec.Name)
 	}
 
 	// Adopt discovered containers not covered by persisted state.
@@ -902,10 +1057,11 @@ func (c *Controller) recover(ctx context.Context) error {
 					slog.String("container", shortID(containerID)),
 					slog.String("error", c.registry.RedactError(err).Error()))
 				_ = c.tracker.Recover(name, containerID, reconcile.PhaseCleaning, time.Time{})
+				c.scheduleCleanupRetry(name)
+				c.persist(name)
 				continue
 			}
-			c.tracker.Remove(name)
-			c.store.Delete(name)
+			c.forget(name)
 			continue
 		}
 
@@ -922,6 +1078,7 @@ func (c *Controller) recover(ctx context.Context) error {
 					return "start time unavailable"
 				}()))
 			_ = c.tracker.Recover(name, containerID, reconcile.PhaseUnknown, time.Time{})
+			c.persist(name)
 			continue
 		}
 
@@ -931,13 +1088,11 @@ func (c *Controller) recover(ctx context.Context) error {
 		// events for runners it believes are active, which resolves the
 		// phase.
 		phase := reconcile.PhaseUnknown
-		if r, ok := c.tracker.Get(name); ok && r.Phase == reconcile.PhaseRunning {
-			phase = reconcile.PhaseRunning
-		}
 		if err := c.tracker.Recover(name, containerID, phase, started); err != nil {
 			c.logger.Warn("recovery conflict", slog.String("runner", name), slog.String("error", err.Error()))
 			continue
 		}
+		c.persist(name)
 		c.logger.Info("recovered runner container",
 			slog.String("runner", name),
 			slog.String("container", shortID(containerID)),
@@ -980,35 +1135,31 @@ func (c *Controller) beginShutdown() {
 	}
 }
 
-// drain performs graceful shutdown work within the shutdown deadline.
+// drain performs graceful shutdown work within the shutdown deadline. It
+// runs after the event loop has been joined, so nothing else mutates state.
 // Runners are never deleted during drain merely because they are classified
 // idle: GitHub can assign a job to an idle runner at any moment, and the
 // assignment may not be visible locally before the session closes. Deleting
-// such a runner would terminate a legitimate job. Running and unknown-state
-// runners are preserved; runners with pending cleanup are retried. The scale
-// set is never deleted here. Stale containers left behind are reclaimed by
-// the next controller start's recovery reconciliation.
+// such a runner would terminate a legitimate job. Running, unknown and
+// ambiguous provisioning records are preserved; pending cleanup is retried
+// and records whose removal is not confirmed stay persisted so the next
+// start resumes them. The scale set is never deleted here.
 func (c *Controller) drain(ctx context.Context) {
 	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.ShutdownTimeout)
 	defer cancel()
 
-	for name, r := range c.runnerSnapshot() {
+	for name, r := range c.tracker.All() {
 		switch r.Phase {
 		case reconcile.PhaseCleaning:
-			// Resume pending cleanup: the container may still exist.
 			c.logger.Info("completing pending cleanup during drain", slog.String("runner", name))
-			if r.ContainerID != "" {
-				if err := c.provision.Remove(drainCtx, r.ContainerID); err != nil {
-					c.logger.Warn("failed to remove runner during drain",
-						slog.String("runner", name),
-						slog.String("error", c.registry.RedactError(err).Error()))
-				}
+			if !c.attemptRemoval(drainCtx, name) {
+				c.logger.Warn("cleanup not confirmed during drain; record retained for the next start",
+					slog.String("runner", name))
 			}
-			c.tracker.Remove(name)
-			c.store.Delete(name)
-		case reconcile.PhaseIdle, reconcile.PhaseRunning, reconcile.PhaseUnknown:
+		case reconcile.PhaseIdle, reconcile.PhaseRunning, reconcile.PhaseUnknown, reconcile.PhaseProvisioning:
 			// Preserved: idle runners may acquire a job, running runners are
-			// executing one, unknown runners cannot be classified safely.
+			// executing one, unknown runners and ambiguous creations cannot
+			// be classified safely.
 			c.logger.Info("preserving runner during drain",
 				slog.String("runner", name),
 				slog.String("phase", r.Phase.String()))
@@ -1016,11 +1167,6 @@ func (c *Controller) drain(ctx context.Context) {
 		}
 	}
 	c.logger.Info("drain complete", slog.Int("runners_remaining", c.tracker.Total()))
-}
-
-func (c *Controller) runnerSnapshot() map[string]*reconcile.Runner {
-	// Rebuild from the tracker's public API.
-	return c.tracker.All()
 }
 
 func shortID(id string) string {

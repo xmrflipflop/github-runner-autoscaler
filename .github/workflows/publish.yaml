@@ -1,22 +1,37 @@
 name: Publish image
 
-# Reusable image publishing workflow. It builds the controller image ONCE per
-# release candidate, validates it (tests, race, integration, vulnerability and
-# image scans), signs it with Cosign (keyless, GitHub OIDC), generates SBOM and
-# provenance attestations, and only then promotes the SAME immutable digest to
-# the requested tags.
+# Reusable image publishing workflow, called by release-please.yaml (release
+# channel) and edge.yaml (edge channel). It never runs on pull_request code.
 #
-# Design goals:
-#   - Build once, validate, sign, promote one digest. The digest that is
-#     signed and attested is exactly the digest published under the tags.
-#   - `latest` and version tags are only updated after every validation and
-#     signing step succeeds. Any failure leaves the previous digest untouched.
-#   - Pre-releases never touch `latest`.
-#   - A concurrency group serialises publishes so an older release can never
-#     overwrite `latest` with a newer one out of order.
-#   - No images are ever published from untrusted pull request code: this
-#     workflow is only invocable from trusted branches (main) and the
-#     release-please workflow; it has no pull_request trigger.
+# Flow (each arrow is a job dependency; any failure stops everything after it
+# and leaves every consumer tag untouched):
+#
+#   prepare ─┬─> test ────────┬─> build ─> scan (amd64, arm64) ─> sign ─> verify ─> promote
+#            └─> integration ─┘
+#
+#   prepare      resolve COMMIT_SHA once (inputs.commit_sha || github.sha),
+#                validate channel/version/prerelease, compute image names.
+#   test         go mod verify, vet, unit + race tests, govulncheck, Trivy
+#                source filesystem scan, promotion-guard script tests.
+#   integration  reusable integration.yaml in required (fail-closed) mode.
+#   build        multi-platform build pushed ONCE to a unique candidate tag
+#                (candidate-<sha>-<run_id>-<attempt>, never a consumer tag);
+#                captures the immutable index digest and asserts the index
+#                holds exactly linux/amd64 + linux/arm64 image manifests.
+#   scan         Trivy image scan of each platform manifest of the pushed
+#                candidate digest (HIGH/CRITICAL, ignore-unfixed).
+#   sign         Cosign keyless signature of the candidate digest, syft SPDX
+#                SBOMs attested with cosign, SLSA provenance via
+#                actions/attest-build-provenance (pushed to the registry).
+#   verify       cosign verify + verify-attestation (spdxjson) and
+#                gh attestation verify (provenance) against this repository's
+#                publish workflow identity. Read-only.
+#   promote      .github/scripts/promote.sh: plan all tags first (immutable
+#                sha-/version tags never overwritten, latest/major/minor
+#                monotonic, prereleases never get stable tags), then create
+#                them from the exact digest with `imagetools create` (no
+#                rebuild); finally log out and verify the tags, pulls and
+#                signatures anonymously.
 
 on:
   workflow_call:
@@ -27,59 +42,120 @@ on:
         type: string
         default: ""
       tag:
-        description: "Git tag to associate with the release (e.g. v0.1.0). Empty for edge builds."
+        description: "Git tag associated with the release (e.g. v0.1.0). Informational; empty for edge builds."
         required: false
         type: string
         default: ""
       commit_sha:
-        description: "Commit SHA to build and tag as sha-<sha>. Defaults to the workflow SHA."
+        description: "Commit SHA to build and tag as sha-<sha>. Defaults to the workflow SHA and must equal it."
         required: false
         type: string
         default: ""
       prerelease:
-        description: "If true, this is a pre-release: never update latest."
+        description: "If true, this is a pre-release: only <version> and sha-<sha> are tagged. A SemVer prerelease suffix implies true."
         required: false
         type: boolean
         default: false
       channel:
-        description: "Publishing channel: release (versioned+latest) or edge (edge+sha only)."
+        description: "Publishing channel: release (versioned tags + latest) or edge (edge + sha only)."
         required: false
         type: string
         default: "release"
 
-permissions:
-  contents: read
-  packages: write
-  # Required for Sigstore keyless signing and build provenance via OIDC.
-  id-token: write
-  attestations: write
+# Least privilege: nothing at workflow level; each job requests only what it
+# needs (bounded by the calling job's permissions).
+permissions: {}
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  OIDC_ISSUER: https://token.actions.githubusercontent.com
 
-# Serialise publishes so concurrent or out-of-order runs cannot overwrite
-# `latest` with an older version. cancel-in-progress is false: a running
-# publish must complete before the next one starts.
+# Serialise publishes per channel so tag updates on one channel cannot
+# interleave. cancel-in-progress is false: a running publish always
+# completes. The group is per channel so a queued release publish can never
+# be displaced (cancelled as "pending") by an edge publish of a later push.
+# The promotion guards (immutable tags, monotonic latest) do not rely on this
+# ordering: they re-read the registry before writing any tag.
 concurrency:
-  group: publish-image
+  group: publish-image-${{ inputs.channel }}
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Resolve inputs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit_sha: ${{ steps.ctx.outputs.commit_sha }}
+      image: ${{ steps.ctx.outputs.image }}
+      candidate: ${{ steps.ctx.outputs.candidate }}
+      prerelease: ${{ steps.ctx.outputs.prerelease }}
+      build_version: ${{ steps.ctx.outputs.build_version }}
+      created: ${{ steps.ctx.outputs.created }}
+      identity_regexp: ${{ steps.ctx.outputs.identity_regexp }}
+    steps:
+      # The ONLY place the commit is resolved from the inputs; every later job
+      # uses needs.prepare.outputs.commit_sha.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Resolve and validate
+        id: ctx
+        env:
+          COMMIT_SHA: ${{ inputs.commit_sha || github.sha }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          prerelease=$(.github/scripts/promote.sh validate-inputs)
+
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$COMMIT_SHA" ]; then
+            echo "::error::checked out $head, expected $COMMIT_SHA"
+            exit 1
+          fi
+          # The reusable integration workflow, the build provenance
+          # (source digest) and the Cosign certificate (workflow SHA) are all
+          # bound to github.sha. Building a different commit would publish an
+          # image whose tests and provenance describe another commit, so a
+          # mismatch fails closed.
+          if [ "$COMMIT_SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::commit_sha $COMMIT_SHA differs from the triggering commit $GITHUB_SHA; refusing to publish"
+            exit 1
+          fi
+
+          image="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          # Cosign/Fulcio identity of this reusable workflow on main (the
+          # certificate SAN is the job_workflow_ref of publish.yaml).
+          identity_regexp="^https://github\\.com/${GITHUB_REPOSITORY//./\\.}/\\.github/workflows/publish\\.yaml@refs/heads/main\$"
+          {
+            echo "commit_sha=${COMMIT_SHA}"
+            echo "image=${image}"
+            echo "candidate=candidate-${COMMIT_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo "prerelease=${prerelease}"
+            echo "build_version=${VERSION:-dev}"
+            echo "created=$(git log -1 --format=%cI "$COMMIT_SHA")"
+            echo "identity_regexp=${identity_regexp}"
+          } >> "$GITHUB_OUTPUT"
+
   # ---------------------------------------------------------------------------
-  # Gate: unit, race, integration and security tests must pass before the
-  # image is built or promoted. This job runs first; everything downstream
-  # depends on it.
+  # Gate: source-level validation of the exact commit.
   # ---------------------------------------------------------------------------
   test:
     name: Validation gate
     runs-on: ubuntu-latest
+    needs: prepare
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit_sha || github.sha }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -102,118 +178,11 @@ jobs:
         with:
           go-version-input: "1.27"
           check-latest: false
-
-  # ---------------------------------------------------------------------------
-  # Integration tests against a real rootless Docker daemon. Required before
-  # promotion to stable tags. Runs on the trusted branch only.
-  # ---------------------------------------------------------------------------
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-latest
-    needs: test
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.commit_sha || github.sha }}
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: "1.27"
-
-      - name: Start rootless Docker daemon
-        run: |
-          # The rootless setuptool and its dependencies are not always
-          # preinstalled on the runner image. The runner kernel denies the
-          # unprivileged daemon iptables/nftables permissions, so the daemon
-          # is started without its bridge network (the integration suite does
-          # not require container networking).
-          export DEBIAN_FRONTEND=noninteractive
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends uidmap rootlesskit slirp4netns dbus-user-session
-
-          BASE="$HOME/rdocker"
-          rm -rf "$BASE"
-          mkdir -p "$BASE/run" "$BASE/data" "$BASE/state"
-          export XDG_RUNTIME_DIR="$BASE/run"
-
-          # dockerd hardcodes /run/docker/plugins; make it writable for the
-          # unprivileged child.
-          sudo mkdir -p /run/docker && sudo chmod 0777 /run/docker
-
-          SOCK="$BASE/run/docker.sock"
-          rootlesskit \
-            --state-dir="$BASE/state" \
-            --copy-up=/run \
-            dockerd \
-            --host="unix://$SOCK" \
-            --data-root="$BASE/data" \
-            --exec-root="$BASE/run/exec" \
-            --pidfile="$BASE/run/docker.pid" \
-            --iptables=false --ip6tables=false --bridge=none \
-            >"$BASE/dockerd.log" 2>&1 &
-
-          for _ in $(seq 1 60); do
-            if curl -fsS --unix-socket "$SOCK" http://localhost/_ping >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          if ! curl -fsS --unix-socket "$SOCK" http://localhost/_ping >/dev/null 2>&1; then
-            echo "::error::rootless dockerd did not become reachable at $SOCK"
-            cat "$BASE/dockerd.log" || true
-            exit 1
-          fi
-          if ! docker -H "unix://$SOCK" info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
-            echo "::error::daemon at $SOCK does not identify as rootless"
-            exit 1
-          fi
-          echo "DOCKER_HOST=unix://$SOCK" >> "$GITHUB_ENV"
-
-      - name: Run integration tests
-        run: go test -tags integration -count=1 -timeout 15m ./test/integration/...
-        env:
-          INTEGRATION_RUNNER_IMAGE: ""
-
-  # ---------------------------------------------------------------------------
-  # Build the image ONCE (no push), then scan it. The built image is the exact
-  # artifact that will be signed, attested and promoted.
-  # ---------------------------------------------------------------------------
-  build:
-    name: Build and scan image
-    runs-on: ubuntu-latest
-    needs: [test, integration]
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.commit_sha || github.sha }}
-
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Build image (multi-platform, not pushed)
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: false
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:candidate
-          build-args: |
-            VERSION=${{ inputs.version || 'dev' }}
-            COMMIT=${{ inputs.commit_sha || github.sha }}
-            DATE=${{ github.event.head_commit.timestamp }}
-          sbom: true
-          provenance: mode=max
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Scan the commit checked out above, not the action's default ref.
+          repo-checkout: false
 
       - name: Trivy filesystem scan (HIGH/CRITICAL)
-        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -222,25 +191,51 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
 
+      - name: Promotion guard tests
+        run: |
+          set -euo pipefail
+          command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck; }
+          shellcheck -x .github/scripts/promote.sh test/workflow/*.sh
+          bash test/workflow/promote_test.sh
+
   # ---------------------------------------------------------------------------
-  # Promote: push the validated, scanned candidate digest to the registry,
-  # sign it, attest it, and only then apply the mutable tags (latest / semver).
-  # The candidate is built and pushed as an immutable digest first; tags are
-  # applied last so a failure before this point leaves previous tags intact.
+  # Gate: Docker integration tests in required (fail-closed) mode against
+  # the rootless DinD Compose stack, on the exact commit being published
+  # (prepare guarantees it equals github.sha).
   # ---------------------------------------------------------------------------
-  promote:
-    name: Sign, attest and promote
+  integration:
+    name: Integration tests
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/integration.yaml
+    with:
+      required: true
+      ref: ${{ needs.prepare.outputs.commit_sha }}
+
+  # ---------------------------------------------------------------------------
+  # Build ONCE and push ONCE to a unique candidate tag. The resulting index
+  # digest is the only artifact that is scanned, signed, attested and
+  # promoted.
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build and push candidate
     runs-on: ubuntu-latest
-    needs: build
+    needs: [prepare, test, integration]
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      platforms: ${{ steps.platforms.outputs.matrix }}
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      CANDIDATE: ${{ needs.prepare.outputs.candidate }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit_sha || github.sha }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
@@ -252,85 +247,274 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute tags
-        id: meta
-        run: |
-          {
-            echo "tags<<EOF"
-            # Immutable development traceability tag.
-            echo "${REGISTRY}/${IMAGE_NAME}:sha-${GITHUB_SHA}"
-            if [ "${{ inputs.channel }}" = "edge" ]; then
-              # Edge channel: latest validated build from main.
-              echo "${REGISTRY}/${IMAGE_NAME}:edge"
-            else
-              # Release channel: semantic version tags.
-              echo "${REGISTRY}/${IMAGE_NAME}:${{ inputs.version }}"
-              echo "${REGISTRY}/${IMAGE_NAME}:${{ inputs.version }}" | sed -E 's/\.[0-9]+$//'
-              echo "${REGISTRY}/${IMAGE_NAME}:${{ inputs.version }}" | sed -E 's/\.[0-9]+(\.[0-9]+)?$//'
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-          echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-
-      - name: Push candidate digest
+      - name: Build and push candidate (multi-platform)
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          # Unique, non-consumer tag; consumers never see it.
+          tags: ${{ env.IMAGE }}:${{ env.CANDIDATE }}
           build-args: |
-            VERSION=${{ inputs.version || 'dev' }}
-            COMMIT=${{ inputs.commit_sha || github.sha }}
-            DATE=${{ github.event.head_commit.timestamp }}
+            VERSION=${{ needs.prepare.outputs.build_version }}
+            COMMIT=${{ needs.prepare.outputs.commit_sha }}
+            DATE=${{ needs.prepare.outputs.created }}
           sbom: true
           provenance: mode=max
           cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Validate candidate platforms
+        id: platforms
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          matrix=$(.github/scripts/promote.sh platforms "$IMAGE" "$DIGEST")
+          echo "Candidate ${IMAGE}@${DIGEST} platforms: ${matrix}"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Scan the pushed candidate, one job per platform manifest.
+  # ---------------------------------------------------------------------------
+  scan:
+    name: Trivy image scan (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    needs: [prepare, build]
+    permissions:
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.platforms) }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Trivy image scan (HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          # Always read the image from the registry, never a local daemon copy.
+          TRIVY_IMAGE_SRC: remote
+        with:
+          scan-type: image
+          image-ref: ${{ needs.prepare.outputs.image }}@${{ matrix.digest }}
+          format: table
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+
+  # ---------------------------------------------------------------------------
+  # Sign and attest the candidate digest (still under the candidate tag only).
+  # ---------------------------------------------------------------------------
+  sign:
+    name: Sign and attest candidate
+    runs-on: ubuntu-latest
+    needs: [prepare, build, scan]
+    permissions:
+      contents: read
+      packages: write
+      # Sigstore keyless signing and build provenance via GitHub OIDC.
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      PLATFORMS: ${{ needs.build.outputs.platforms }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      - name: Sign image with Sigstore (keyless, GitHub OIDC)
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          cosign sign --yes "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
-      - name: Generate SBOM and build provenance attestation
+      - name: Sign candidate digest (keyless, GitHub OIDC)
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Generate and attest SPDX SBOMs
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          set -euo pipefail
+          # One SBOM per platform manifest. Each is attested to its platform
+          # digest and to the index digest (what tags resolve to).
+          for row in $(jq -c '.[]' <<<"$PLATFORMS"); do
+            arch=$(jq -r .arch <<<"$row")
+            pdigest=$(jq -r .digest <<<"$row")
+            sbom="${RUNNER_TEMP}/sbom-${arch}.spdx.json"
+            "$SYFT" scan "registry:${IMAGE}@${pdigest}" -o "spdx-json=${sbom}"
+            cosign attest --yes --type spdxjson --predicate "$sbom" "${IMAGE}@${pdigest}"
+            cosign attest --yes --type spdxjson --predicate "$sbom" "${IMAGE}@${DIGEST}"
+          done
+
+      - name: Build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-name: ${{ needs.prepare.outputs.image }}
+          subject-digest: ${{ needs.build.outputs.digest }}
           push-to-registry: true
+          # Storage records exist only for organisation-owned repositories and
+          # would need the artifact-metadata permission.
+          create-storage-record: false
 
-      # `latest` is only updated for successful, non-prerelease releases.
-      # Pre-releases and edge builds never overwrite the stable `latest` tag.
-      - name: Update latest tag (stable releases only)
-        if: inputs.channel == 'release' && !inputs.prerelease
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+  # ---------------------------------------------------------------------------
+  # Verify signature, SBOM and provenance before any tag is promoted.
+  # ---------------------------------------------------------------------------
+  verify:
+    name: Verify signature and attestations
+    runs-on: ubuntu-latest
+    needs: [prepare, build, sign]
+    permissions:
+      packages: read
+      attestations: read
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      PLATFORMS: ${{ needs.build.outputs.platforms }}
+      COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify Cosign signature
         run: |
-          docker buildx imagetools create \
-            --tag "${REGISTRY}/${IMAGE_NAME}:latest" \
-            "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+          set -euo pipefail
+          cosign verify \
+            --certificate-identity-regexp "$IDENTITY_REGEXP" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-sha "$COMMIT_SHA" \
+            "${IMAGE}@${DIGEST}" >/dev/null
+          echo "signature verified for ${IMAGE}@${DIGEST}"
+
+      - name: Verify SPDX SBOM attestations
+        run: |
+          set -euo pipefail
+          for ref in "${IMAGE}@${DIGEST}" $(jq -r --arg i "$IMAGE" '.[] | "\($i)@\(.digest)"' <<<"$PLATFORMS"); do
+            cosign verify-attestation --type spdxjson \
+              --certificate-identity-regexp "$IDENTITY_REGEXP" \
+              --certificate-oidc-issuer "$OIDC_ISSUER" \
+              --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+              --certificate-github-workflow-sha "$COMMIT_SHA" \
+              "$ref" >/dev/null
+            echo "SBOM attestation verified for ${ref}"
+          done
+
+      - name: Verify build provenance attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${IMAGE}@${DIGEST}" \
+            --bundle-from-oci \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/publish.yaml" \
+            --source-digest "$COMMIT_SHA" \
+            --cert-oidc-issuer "$OIDC_ISSUER"
+
+  # ---------------------------------------------------------------------------
+  # Promote the verified digest: the ONLY job that writes consumer tags.
+  # ---------------------------------------------------------------------------
+  promote:
+    name: Promote tags
+    runs-on: ubuntu-latest
+    needs: [prepare, build, verify]
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      CHANNEL: ${{ inputs.channel }}
+      VERSION: ${{ inputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Promote digest (guarded)
+        run: |
+          set -euo pipefail
+          .github/scripts/promote.sh promote | tee "${RUNNER_TEMP}/promoted-tags"
+
+      - name: Drop registry credentials
+        run: |
+          set -euo pipefail
+          docker logout "$REGISTRY"
+          if [ -f "$HOME/.docker/config.json" ] && jq -e --arg r "$REGISTRY" '(.auths // {}) | has($r)' "$HOME/.docker/config.json" >/dev/null; then
+            echo "::error::credentials for $REGISTRY still present after logout"
+            exit 1
+          fi
+
+      - name: Verify promoted tags anonymously
+        run: |
+          set -euo pipefail
+          mapfile -t tags < <(grep -v '^$' "${RUNNER_TEMP}/promoted-tags")
+          # Every promoted tag resolves to the verified digest without
+          # credentials (the package must be public).
+          .github/scripts/promote.sh verify-tags "$IMAGE" "$DIGEST" "${tags[@]}"
+          for platform in linux/amd64 linux/arm64; do
+            docker pull --platform "$platform" "${IMAGE}:${tags[0]}"
+          done
+          for tag in "${tags[@]}"; do
+            cosign verify \
+              --certificate-identity-regexp "$IDENTITY_REGEXP" \
+              --certificate-oidc-issuer "$OIDC_ISSUER" \
+              "${IMAGE}:${tag}" >/dev/null
+            echo "anonymous signature verification ok: ${IMAGE}:${tag}"
+          done
 
       - name: Write publish summary
+        if: always()
         env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           {
-            echo "## Published ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+            echo "## ${IMAGE}"
             echo
-            echo "- Channel: \`${{ inputs.channel }}\`"
-            echo "- Version: \`${{ inputs.version || 'edge' }}\`"
+            echo "- Channel: \`${CHANNEL}\`"
+            echo "- Version: \`${VERSION:-edge}\` (prerelease: ${PRERELEASE}) ${RELEASE_TAG:+(git tag \`${RELEASE_TAG}\`)}"
+            echo "- Commit: \`${COMMIT_SHA}\`"
             echo "- Digest: \`${DIGEST}\`"
-            echo "- Tags: ${{ steps.meta.outputs.tags }}"
+            echo "- Promoted tags: $(tr '\n' ' ' < "${RUNNER_TEMP}/promoted-tags" 2>/dev/null || echo none)"
             echo
-            echo "Verify the signature and provenance:"
+            echo "Verify the signature:"
             echo '```bash'
-            echo "cosign verify --certificate-oidc-issuer=https://token.actions.githubusercontent.com \\"
-            echo "  --certificate-identity='https://github.com/${{ github.repository }}/.github/workflows/publish.yaml@refs/heads/main' \\"
-            echo "  ${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+            echo "cosign verify --certificate-oidc-issuer=${OIDC_ISSUER} \\"
+            echo "  --certificate-identity-regexp='${IDENTITY_REGEXP}' \\"
+            echo "  ${IMAGE}@${DIGEST}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

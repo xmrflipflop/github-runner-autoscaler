@@ -40,6 +40,31 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  shellcheck:
+    name: Shell scripts (ShellCheck + verify.sh tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ShellCheck is preinstalled on GitHub-hosted Ubuntu runners; print the
+      # version so the linter revision is recorded in the job log.
+      - name: ShellCheck version
+        run: shellcheck --version
+
+      - name: ShellCheck all tracked shell scripts
+        run: |
+          git ls-files -z -- '*.sh' > "$RUNNER_TEMP/scripts"
+          if [ ! -s "$RUNNER_TEMP/scripts" ]; then
+            echo "no shell scripts found" >&2
+            exit 1
+          fi
+          xargs -0 shellcheck --external-sources < "$RUNNER_TEMP/scripts"
+
+      - name: verify.sh tests (stubbed docker)
+        run: bash examples/rootless-dind/verify_test.sh
+
   image-scan:
     name: Container image scan
     runs-on: ubuntu-latest
