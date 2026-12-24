@@ -14,9 +14,8 @@ on:
     branches:
       - main
 
-permissions:
-  contents: write
-  pull-requests: write
+# Least privilege: no workflow-level grants; each job requests its own.
+permissions: {}
 
 # Serialize Release Please runs so release PRs and tags are created in order.
 concurrency:
@@ -27,6 +26,9 @@ jobs:
   release:
     name: Release Please
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
@@ -63,6 +65,11 @@ jobs:
     with:
       version: ${{ needs.release.outputs.version }}
       tag: ${{ needs.release.outputs.tag_name }}
+      # Must equal the triggering commit (publish.yaml fails closed
+      # otherwise): integration tests and provenance are bound to it.
       commit_sha: ${{ needs.release.outputs.sha }}
-      prerelease: false
+      # A SemVer prerelease suffix (e.g. 1.2.0-rc.1) is also detected by
+      # publish.yaml itself; prereleases never move latest/major/minor tags.
+      prerelease: ${{ contains(needs.release.outputs.version, '-') }}
+      channel: release
     secrets: inherit
