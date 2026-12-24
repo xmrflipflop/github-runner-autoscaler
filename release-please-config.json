@@ -7,13 +7,7 @@
       "bump-minor-pre-major": true,
       "bump-patch-for-minor-pre-major": true,
       "changelog-path": "CHANGELOG.md",
-      "pull-request-title-pattern": "chore-release: release ${version}",
-      "extra-files": [
-        {
-          "type": "json",
-          "path": ".release-please-manifest.json"
-        }
-      ]
+      "pull-request-title-pattern": "chore-release: release ${version}"
     }
   }
 }
