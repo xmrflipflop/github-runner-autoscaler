@@ -21,3 +21,6 @@ secrets/
 # Go workspace files
 go.work
 go.work.sum
+
+# Agent scratch files
+/.agents_tmp/
