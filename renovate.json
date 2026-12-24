@@ -1,44 +1,130 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
+  "extends": [
+    "config:recommended"
+  ],
   "timezone": "UTC",
-  "schedule": ["before 5am on monday"],
-  "labels": ["dependencies"],
-  "assignees": ["xmrflipflop"],
+  "schedule": [
+    "before 5am on monday"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "assignees": [
+    "xmrflipflop"
+  ],
   "prConcurrentLimit": 5,
   "prHourlyLimit": 2,
   "rangeStrategy": "bump",
   "semanticCommits": "enabled",
   "semanticCommitType": "chore",
+  "semanticCommitScope": "deps",
   "vulnerabilityAlerts": {
     "enabled": true,
-    "labels": ["security"]
+    "labels": [
+      "security"
+    ]
   },
   "osvVulnerabilityAlerts": true,
   "internalChecksFilter": "strict",
+  "ignorePaths": [
+    "**/node_modules/**",
+    "**/bower_components/**",
+    "**/vendor/**",
+    "**/__tests__/**",
+    "**/test/**",
+    "**/tests/**",
+    "**/__fixtures__/**",
+    "**/.mise/locks/**",
+    "**/.config/mise/locks/**"
+  ],
   "packageRules": [
     {
+      "description": "Dependency PRs use chore(deps). config:recommended would otherwise use fix(deps) for Go 'require' deps; release-please-config.json makes chore(deps) a patch release (scoped changelog section).",
+      "matchPackageNames": [
+        "*"
+      ],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "CI-only updates (GitHub Actions, workflow Go version) use ci(deps): they do not change the published image or examples, so they never trigger a release.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "semanticCommitType": "ci",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "CI-only: Go toolchain version pinned in workflows.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDepNames": [
+        "go"
+      ],
+      "matchDatasources": [
+        "golang-version"
+      ],
+      "semanticCommitType": "ci",
+      "semanticCommitScope": "deps"
+    },
+    {
       "description": "Group GitHub Actions updates into a single PR.",
-      "matchManagers": ["github-actions"],
+      "matchManagers": [
+        "github-actions"
+      ],
       "groupName": "github-actions",
       "commitMessageTopic": "actions"
     },
     {
       "description": "Group Go module updates into a single PR.",
-      "matchManagers": ["gomod"],
+      "matchManagers": [
+        "gomod"
+      ],
       "groupName": "go-modules",
       "commitMessageTopic": "go modules"
     },
     {
-      "description": "Docker base image updates are reviewed individually.",
-      "matchManagers": ["docker"],
-      "groupName": "docker-base-images"
+      "description": "Dockerfile base images (ARG GO_BUILDER / RUNTIME_BASE, tag + digest) are reviewed individually.",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "labels": [
+        "dependencies",
+        "docker"
+      ]
+    },
+    {
+      "description": "Example deployment images (.env.example): readable tag and immutable digest are updated together in one PR per image. DinD updates interrupt nested runners when deployed (see docs/upgrades.md).",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchFileNames": [
+        "examples/**"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "labels": [
+        "dependencies",
+        "examples"
+      ]
     },
     {
       "description": "Security updates are prioritised and never batched.",
-      "matchDatasources": ["go", "packagist", "npm"],
-      "matchUpdateTypes": ["major"],
-      "labels": ["dependencies", "major"],
+      "matchDatasources": [
+        "go",
+        "packagist",
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "labels": [
+        "dependencies",
+        "major"
+      ],
       "prPriority": 5
     }
   ],
@@ -54,6 +140,18 @@
       ],
       "depNameTemplate": "go",
       "datasourceTemplate": "golang-version"
+    },
+    {
+      "customType": "regex",
+      "description": "Track RUNNER_IMAGE (ghcr.io/actions/actions-runner), DIND_IMAGE (docker:<version>-dind-rootless) and CONTROLLER_IMAGE in the example .env files. Values must be <image>:<tag>@sha256:<digest>; Docker versioning treats '-dind-rootless' as a compatibility suffix, so only <x.y.z>-dind-rootless tags are proposed. Requires ignorePaths above: config:recommended (:ignoreModulesAndTests) ignores **/examples/** by default.",
+      "managerFilePatterns": [
+        "/(^|/)examples/[^/]+/\\.env\\.example$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)(?:RUNNER_IMAGE|DIND_IMAGE|CONTROLLER_IMAGE)=(?<depName>[^\\s:@]+):(?<currentValue>[^\\s@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
     }
   ]
 }
