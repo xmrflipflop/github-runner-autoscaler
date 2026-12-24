@@ -32,13 +32,16 @@ jobs:
       - name: Start rootless Docker daemon
         run: |
           # GitHub's ubuntu-latest images ship a rootful daemon; the
-          # integration suite requires a rootless one. Install rootless
-          # docker and point DOCKER_HOST at its socket. Failures here are
+          # integration suite requires a rootless one. The rootless setuptool
+          # and its dependencies (rootlesskit, slirp4netns) are not always
+          # preinstalled, so install them if missing. Failures here are
           # fatal: a suite that cannot reach its daemon must not report
           # success.
-          #
-          # dockerd-rootless-setuptool.sh ships with docker-ce but is not
-          # always on the runner's PATH; locate it explicitly.
+          export DEBIAN_FRONTEND=noninteractive
+          if ! command -v dockerd-rootless-setuptool.sh >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends uidmap rootlesskit slirp4netns dbus-user-session
+          fi
           SETUPTOOL="$(command -v dockerd-rootless-setuptool.sh || true)"
           if [ -z "$SETUPTOOL" ]; then
             for c in /usr/bin/dockerd-rootless-setuptool.sh /usr/libexec/docker/dockerd-rootless-setuptool.sh; do

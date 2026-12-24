@@ -124,8 +124,14 @@ jobs:
 
       - name: Start rootless Docker daemon
         run: |
-          # dockerd-rootless-setuptool.sh ships with docker-ce but is not
-          # always on the runner's PATH; locate it explicitly.
+          # The rootless setuptool and its dependencies (rootlesskit,
+          # slirp4netns) are not always preinstalled on the runner image;
+          # install them if missing.
+          export DEBIAN_FRONTEND=noninteractive
+          if ! command -v dockerd-rootless-setuptool.sh >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends uidmap rootlesskit slirp4netns dbus-user-session
+          fi
           SETUPTOOL="$(command -v dockerd-rootless-setuptool.sh || true)"
           if [ -z "$SETUPTOOL" ]; then
             for c in /usr/bin/dockerd-rootless-setuptool.sh /usr/libexec/docker/dockerd-rootless-setuptool.sh; do
