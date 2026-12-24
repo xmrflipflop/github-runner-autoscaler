@@ -34,7 +34,3 @@ linters:
 formatters:
   enable:
     - gofmt
-
-issues:
-  exclude-dirs:
-    - test/e2e
