@@ -36,17 +36,11 @@ COPY internal ./internal
 # host-architecture binary; the build fails loudly if it is empty.
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    test -n "${TARGETARCH}" || { echo "TARGETARCH is required for multi-platform builds"; exit 1; } \
-    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+    sh -c 'test -n "${TARGETARCH}" || { echo "TARGETARCH is required for multi-platform builds" >&2; exit 1; }; \
+    CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
     go build -trimpath \
-    -ldflags "-s -w \
-      -X main.version=${VERSION} \
-      -X main.commit=${COMMIT} \
-      -X main.date=${DATE} \
-      -X github.com/xmrflipflop/github-runner-autoscaler/internal/github.Version=${VERSION} \
-      -X github.com/xmrflipflop/github-runner-autoscaler/internal/github.Commit=${COMMIT}" \
-    -o /out/github-runner-autoscaler \
-    ./cmd/github-runner-autoscaler
+    -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE} -X github.com/xmrflipflop/github-runner-autoscaler/internal/github.Version=${VERSION} -X github.com/xmrflipflop/github-runner-autoscaler/internal/github.Commit=${COMMIT}" \
+    -o /out/github-runner-autoscaler ./cmd/github-runner-autoscaler'
 
 FROM ${RUNTIME_BASE}
 

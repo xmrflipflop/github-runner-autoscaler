@@ -124,7 +124,19 @@ jobs:
 
       - name: Start rootless Docker daemon
         run: |
-          dockerd-rootless-setuptool.sh install
+          # dockerd-rootless-setuptool.sh ships with docker-ce but is not
+          # always on the runner's PATH; locate it explicitly.
+          SETUPTOOL="$(command -v dockerd-rootless-setuptool.sh || true)"
+          if [ -z "$SETUPTOOL" ]; then
+            for c in /usr/bin/dockerd-rootless-setuptool.sh /usr/libexec/docker/dockerd-rootless-setuptool.sh; do
+              if [ -x "$c" ]; then SETUPTOOL="$c"; break; fi
+            done
+          fi
+          if [ -z "$SETUPTOOL" ]; then
+            echo "::error::dockerd-rootless-setuptool.sh not found; cannot start a rootless daemon"
+            exit 1
+          fi
+          "$SETUPTOOL" install
           systemctl --user start docker
           echo "DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock" >> "$GITHUB_ENV"
 
