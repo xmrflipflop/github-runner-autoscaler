@@ -215,7 +215,8 @@ Git tags are created.
 | Tag | Meaning | Updated by |
 | - | - | - |
 | `edge` | Latest successfully validated build from `main`. | `edge.yaml` (push to main) |
-| `sha-<full-commit-sha>` | Traceable development build. | `edge.yaml` and release publishes |
+| `sha-<full-commit-sha>` | Traceable **release** build of a commit. | Release publishes |
+| `sha-edge-<full-commit-sha>` | Traceable **edge** build of a commit (separate namespace so edge and release publishes of the same commit cannot race on one tag). | `edge.yaml` |
 | `latest` | Latest successfully validated **stable** release. | Release publish (stable only) |
 | `0.1.0`, `0.1`, `0` | Semantic version tags. | Release publish |
 
@@ -248,11 +249,16 @@ All images are multi-platform (`linux/amd64`, `linux/arm64`) and published to
   branches.
 - No consumer tag exists before every validation, signing and verification
   step succeeds; any failure leaves the previous tags untouched.
-- Immutable tags (`sha-<sha>`, `<version>`) are never moved to a different
-  digest; `latest`, `<major>` and `<major.minor>` are never moved to an older
-  version; pre-releases get only their exact version tag. These guards are
-  covered by `test/workflow/promote_test.sh`.
-- Publishes are serialised per channel.
+- Immutable tags (`sha-<sha>`, `sha-edge-<sha>`, `<version>`) are never moved
+  to a different digest; `latest`, `<major>` and `<major.minor>` are never
+  moved to an older version; pre-releases get only their exact version tag.
+  These guards are covered by `test/workflow/promote_test.sh`.
+- Publishes are serialised per channel. Edge and release publishes of the
+  same commit write different SHA tag namespaces, so they cannot race.
+- A failed release publish can be recovered with the **Release recovery**
+  workflow (`release-recovery.yaml`): it re-verifies the original signed
+  candidate digest and re-promotes it — no rebuild, no re-sign, immutable
+  tags never overwritten.
 - All GitHub Actions are pinned to full commit SHAs; workflow permissions are
   least-privilege per job.
 - The final publish step verifies the promoted tags can be pulled and their

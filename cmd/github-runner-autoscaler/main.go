@@ -103,6 +103,14 @@ func cmdRun(args []string) int {
 		logger.Error("failed to open state store", "error", registry.RedactError(err).Error())
 		return 1
 	}
+	// A second controller sharing the state directory and the ownership
+	// identity would race on the same containers. Fail closed on contention.
+	release, err := state.AcquireInstanceLock(cfg.StateDir)
+	if err != nil {
+		logger.Error("state directory is already locked by another controller instance", "error", registry.RedactError(err).Error())
+		return 1
+	}
+	defer release()
 
 	ghClient, err := gh.New(ctx, cfg, registry)
 	if err != nil {
@@ -123,7 +131,6 @@ func cmdRun(args []string) int {
 		return 1
 	}
 	healthChecker.SetDetail("configuration", true)
-	healthChecker.SetDetail("docker", true)
 
 	metrics := telemetry.New()
 	var metricsServer *http.Server
@@ -158,9 +165,13 @@ func cmdRun(args []string) int {
 		}
 	}()
 
-	// Readiness reflects the controller's startup sequence: /readyz returns
-	// 503 until the scale set is registered, the image is verified, restart
-	// recovery completed and the message session is established.
+	// Dynamic readiness is re-evaluated on every health tick: /readyz is 503
+	// until the startup sequence completed AND the latest reconciliation
+	// pass succeeded AND the pass is fresh (the event loop reconciles every
+	// 30s; three missed intervals mean the loop is wedged). reconcileDocker
+	// calls ListManaged, so a failing Docker dependency fails the pass and
+	// drops readiness; readiness recovers automatically once passes
+	// succeed again.
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -170,7 +181,11 @@ func cmdRun(args []string) int {
 				healthChecker.SetReady(false)
 				return
 			case <-ticker.C:
-				healthChecker.SetReady(ctrl.Ready())
+				started := ctrl.Ready()
+				fresh := ctrl.ReconciliationHealthy(3 * ctrl.ReconcileInterval())
+				healthChecker.SetReady(started)
+				healthChecker.SetDetail("docker", fresh)
+				healthChecker.SetDetail("reconciliation", fresh)
 			}
 		}
 	}()

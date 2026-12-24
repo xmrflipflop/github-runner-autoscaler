@@ -189,6 +189,19 @@ func (c *Client) MessageSession(ctx context.Context, scaleSetID int, owner strin
 	return session, nil
 }
 
+// RunnerRegistered reports whether GitHub authoritatively knows a runner
+// with the given name (registered as part of this scale set). A false result
+// with a nil error is authoritative: the runner is not registered (yet).
+// This is the only proof that a provisioned container actually registered
+// with GitHub; container startup alone is not.
+func (c *Client) RunnerRegistered(ctx context.Context, runnerName string) (bool, error) {
+	ref, err := c.inner.GetRunnerByName(ctx, runnerName)
+	if err != nil {
+		return false, fmt.Errorf("runner registration lookup for %q failed: %w", runnerName, err)
+	}
+	return ref != nil, nil
+}
+
 // GenerateJITConfig generates a just-in-time runner configuration for the
 // given runner name. The returned encoded config is sensitive and must be
 // treated as a secret.

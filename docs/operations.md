@@ -30,6 +30,15 @@ the controller's network namespace):
   itself ready only after all of these succeed; readiness is never reported
   merely because the process started.
 
+Readiness is **dynamic**, not a one-way latch: it is re-evaluated every two
+seconds from the controller's health inputs and drops back to 503 when a
+dependency or the reconciliation loop becomes unhealthy — specifically when
+the latest reconciliation pass failed (the pass calls Docker `ListManaged`,
+so a failing Docker dependency fails it) or when no successful pass has
+completed within three reconciliation intervals (the loop appears wedged).
+Readiness recovers automatically once passes succeed again. The response
+`details` map shows the individual conditions.
+
 An idle scale set is **not** unhealthy: readiness does not depend on job
 availability. Temporary GitHub outages do not cause restart loops; the
 listener reconnects with bounded exponential backoff and jitter.

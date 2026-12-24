@@ -192,6 +192,10 @@ func testController(t *testing.T) (*Controller, *fakeProvisioner) {
 	fake := newFake()
 	c := New(cfg, nil, fake, store, registry, logger, telemetry.New())
 	c.SetJITProvider(fakeJIT{})
+	// Confirm registration immediately by default: provisioning tracks new
+	// containers as unconfirmed until GitHub reports them registered; tests
+	// that exercise the unconfirmed path override this fake.
+	c.SetRunnerRegistry(allRegistered{})
 	c.scaleSetID = 1
 	return c, fake
 }
@@ -201,6 +205,11 @@ type fakeJIT struct{}
 func (fakeJIT) GenerateJITConfig(_ context.Context, _ int, name string) (string, error) {
 	return "jit-config-for-" + name, nil
 }
+
+// allRegistered is a RunnerRegistry fake confirming every runner.
+type allRegistered struct{}
+
+func (allRegistered) RunnerRegistered(context.Context, string) (bool, error) { return true, nil }
 
 func TestScaleToZeroWhenIdle(t *testing.T) {
 	c, fake := testController(t)
@@ -670,8 +679,10 @@ func TestReconcileDockerRemovesExitedRunner(t *testing.T) {
 }
 
 // TestReconcileDockerPreservesRunningRunner verifies that reconciliation
-// never removes a runner the tracker believes is running, even if its
-// container has exited: the job completion path is authoritative.
+// never removes a runner the tracker believes is running while its job
+// completion event may still arrive: the first observation of the container
+// exit only starts the bounded grace window, and the runner is preserved
+// until either the completion event or the grace expiry removes it.
 func TestReconcileDockerPreservesRunningRunner(t *testing.T) {
 	c, fake := testController(t)
 
@@ -712,6 +723,97 @@ func TestReconcileDockerPreservesRunningRunner(t *testing.T) {
 	}
 	if len(fake.removed) != 0 {
 		t.Fatalf("running runner must not be removed, removed: %v", fake.removed)
+	}
+
+	// The completion event arrives within the grace window: normal removal.
+	completed := &scaleset.RunnerScaleSetMessage{
+		MessageID:            3,
+		JobCompletedMessages: []*scaleset.JobCompleted{{RunnerName: runnerName, JobID: testJobID, Result: testResultOK}},
+	}
+	if err := c.handleMessage(context.Background(), completed); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.removed) != 1 {
+		t.Fatalf("completion event must remove the runner, removed: %v", fake.removed)
+	}
+}
+
+// TestReconcileDockerBoundedExitRecovery verifies that a running runner
+// whose container exited is cleaned up after the grace window even when the
+// GitHub completion event never arrives, and that the window is bounded by
+// the first exit observation (not extended by later passes).
+func TestReconcileDockerBoundedExitRecovery(t *testing.T) {
+	c, fake := testController(t)
+
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.handleMessage(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var runnerName, containerID string
+	for name, id := range fake.created {
+		runnerName, containerID = name, id
+	}
+	startMsg := &scaleset.RunnerScaleSetMessage{
+		MessageID:          2,
+		JobStartedMessages: []*scaleset.JobStarted{{RunnerName: runnerName, JobID: testJobID}},
+	}
+	if err := c.handleMessage(context.Background(), startMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	exited := []container.Summary{
+		{ID: containerID, State: testStateExited, Labels: managedLabels(runnerName)},
+	}
+	fake.listResult = exited
+	if err := c.reconcileDocker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.removed) != 0 {
+		t.Fatalf("first exit observation must only start the grace window, removed: %v", fake.removed)
+	}
+	r, ok := c.tracker.Get(runnerName)
+	if !ok || r.ExitObservedAt.IsZero() {
+		t.Fatal("exit observation must be recorded on the runner")
+	}
+	if r.Phase != reconcile.PhaseRunning {
+		t.Fatalf("phase = %s, want running while the grace window is open", r.Phase)
+	}
+	// A second pass inside the grace window must not remove or extend the
+	// window: the deadline stays anchored to the first observation.
+	first := r.ExitObservedAt
+	if err := c.reconcileDocker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.removed) != 0 {
+		t.Fatalf("grace window must stay open, removed: %v", fake.removed)
+	}
+	r2, _ := c.tracker.Get(runnerName)
+	if !r2.ExitObservedAt.Equal(first) {
+		t.Fatalf("exit observation moved from %s to %s; the window must not be extended", first, r2.ExitObservedAt)
+	}
+
+	// Age the recorded observation beyond the grace window: the next pass
+	// removes the runner even without a completion event.
+	c.tracker.AgeExitObservation(runnerName, exitedGrace+time.Minute)
+
+	if err := c.reconcileDocker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The fake records every Remove call; a confirmed removal must happen
+	// exactly once (Remove itself is idempotent against a real daemon).
+	if len(fake.removed) == 0 {
+		t.Fatal("expired grace must remove the runner")
+	}
+	for _, id := range fake.removed {
+		if id != containerID {
+			t.Fatalf("unexpected container removed: %s", id)
+		}
+	}
+	if _, ok := c.tracker.Get(runnerName); ok {
+		t.Fatal("record must be released after confirmed removal")
 	}
 }
 

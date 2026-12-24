@@ -47,8 +47,10 @@ and vice versa.
    Published tags: `<version>` and `sha-<commit>` are immutable (never
    overwritten); `<major.minor>`, `<major>` and `latest` only move forward to
    newer stable releases (prereleases never move them); `edge` follows
-   validated `main` builds. All tags are created from a digest that was
-   scanned (per platform), signed and attested before promotion.
+   validated `main` builds and carries its own `sha-edge-<commit>` tag
+   (separate from the release `sha-<commit>` namespace). All tags are created
+   from a digest that was scanned (per platform), signed and attested before
+   promotion.
 
 5. **Pull the new image:**
 

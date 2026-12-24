@@ -57,10 +57,20 @@ on:
         type: boolean
         default: false
       channel:
-        description: "Publishing channel: release (versioned tags + latest) or edge (edge + sha only)."
+        description: "Publishing channel: release (versioned tags + latest) or edge (edge + namespaced sha only)."
         required: false
         type: string
         default: "release"
+      recovery:
+        description: "Release recovery: re-verify and promote an EXISTING signed candidate digest without rebuilding. Requires candidate_digest. Never re-pushes or re-signs."
+        required: false
+        type: boolean
+        default: false
+      candidate_digest:
+        description: "Immutable candidate index digest (sha256:...) produced by an earlier run of this workflow. Required when recovery is true."
+        required: false
+        type: string
+        default: ""
 
 # Least privilege: nothing at workflow level; each job requests only what it
 # needs (bounded by the calling job's permissions).
@@ -94,6 +104,7 @@ jobs:
       build_version: ${{ steps.ctx.outputs.build_version }}
       created: ${{ steps.ctx.outputs.created }}
       identity_regexp: ${{ steps.ctx.outputs.identity_regexp }}
+      recovery: ${{ steps.ctx.outputs.recovery }}
     steps:
       # The ONLY place the commit is resolved from the inputs; every later job
       # uses needs.prepare.outputs.commit_sha.
@@ -109,6 +120,8 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
           VERSION: ${{ inputs.version }}
           PRERELEASE: ${{ inputs.prerelease }}
+          RECOVERY: ${{ inputs.recovery }}
+          CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
         run: |
           set -euo pipefail
           prerelease=$(.github/scripts/promote.sh validate-inputs)
@@ -128,6 +141,25 @@ jobs:
             exit 1
           fi
 
+          # Release recovery re-verifies and promotes an EXISTING signed
+          # candidate digest; it never rebuilds or re-signs, so it only ever
+          # runs against the release channel with an explicit digest.
+          recovery=false
+          if [ "$RECOVERY" = "true" ]; then
+            if [ "$CHANNEL" != "release" ]; then
+              echo "::error::recovery is only supported on the release channel"
+              exit 1
+            fi
+            if [[ ! "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::recovery requires candidate_digest in sha256:<64 hex> form (got '$CANDIDATE_DIGEST')"
+              exit 1
+            fi
+            recovery=true
+          elif [ -n "$CANDIDATE_DIGEST" ]; then
+            echo "::error::candidate_digest is only valid together with recovery=true"
+            exit 1
+          fi
+
           image="${REGISTRY}/${GITHUB_REPOSITORY,,}"
           # Cosign/Fulcio identity of this reusable workflow on main (the
           # certificate SAN is the job_workflow_ref of publish.yaml).
@@ -140,6 +172,7 @@ jobs:
             echo "build_version=${VERSION:-dev}"
             echo "created=$(git log -1 --format=%cI "$COMMIT_SHA")"
             echo "identity_regexp=${identity_regexp}"
+            echo "recovery=${recovery}"
           } >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
@@ -149,6 +182,7 @@ jobs:
     name: Validation gate
     runs-on: ubuntu-latest
     needs: prepare
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       contents: read
     steps:
@@ -206,6 +240,7 @@ jobs:
   integration:
     name: Integration tests
     needs: prepare
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/integration.yaml
@@ -222,6 +257,7 @@ jobs:
     name: Build and push candidate
     runs-on: ubuntu-latest
     needs: [prepare, test, integration]
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       contents: read
       packages: write
@@ -282,6 +318,7 @@ jobs:
     name: Trivy image scan (${{ matrix.platform }})
     runs-on: ubuntu-latest
     needs: [prepare, build]
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       packages: read
     strategy:
@@ -315,6 +352,7 @@ jobs:
     name: Sign and attest candidate
     runs-on: ubuntu-latest
     needs: [prepare, build, scan]
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       contents: read
       packages: write
@@ -431,18 +469,91 @@ jobs:
             --cert-oidc-issuer "$OIDC_ISSUER"
 
   # ---------------------------------------------------------------------------
+  # Recovery verification: re-verify the ORIGINAL signed candidate digest
+  # (signature, SBOM, provenance) before promoting it. Fail closed if any
+  # artifact is missing: recovery never re-signs or rebuilds.
+  # ---------------------------------------------------------------------------
+  verify_recovered:
+    name: Verify recovered candidate
+    runs-on: ubuntu-latest
+    needs: [prepare]
+    if: needs.prepare.outputs.recovery == 'true'
+    permissions:
+      packages: read
+      attestations: read
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      DIGEST: ${{ inputs.candidate_digest }}
+      COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify Cosign signature of the original candidate
+        run: |
+          set -euo pipefail
+          cosign verify \
+            --certificate-identity-regexp "$IDENTITY_REGEXP" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-sha "$COMMIT_SHA" \
+            "${IMAGE}@${DIGEST}" >/dev/null
+          echo "signature verified for recovered ${IMAGE}@${DIGEST}"
+
+      - name: Verify SPDX SBOM attestations of the original candidate
+        run: |
+          set -euo pipefail
+          cosign verify-attestation --type spdxjson \
+            --certificate-identity-regexp "$IDENTITY_REGEXP" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-sha "$COMMIT_SHA" \
+            "${IMAGE}@${DIGEST}" >/dev/null
+          echo "SBOM attestation verified for recovered ${IMAGE}@${DIGEST}"
+
+      - name: Verify build provenance of the original candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${IMAGE}@${DIGEST}" \
+            --bundle-from-oci \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/publish.yaml" \
+            --source-digest "$COMMIT_SHA" \
+            --cert-oidc-issuer "$OIDC_ISSUER"
+
+  # ---------------------------------------------------------------------------
   # Promote the verified digest: the ONLY job that writes consumer tags.
   # ---------------------------------------------------------------------------
   promote:
     name: Promote tags
     runs-on: ubuntu-latest
-    needs: [prepare, build, verify]
+    needs: [prepare, build, verify, verify_recovered]
+    # In recovery mode build/verify are skipped and the digest comes from
+    # the recovery input; verify_recovered then gates the promotion. In the
+    # normal path the promotion runs only after build and verify succeeded.
+    if: |
+      !cancelled() && (
+        (needs.prepare.outputs.recovery != 'true'
+          && needs.build.result == 'success'
+          && needs.verify.result == 'success')
+        || (needs.prepare.outputs.recovery == 'true'
+          && needs.verify_recovered.result == 'success')
+      )
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ${{ needs.prepare.outputs.image }}
-      DIGEST: ${{ needs.build.outputs.digest }}
+      DIGEST: ${{ needs.prepare.outputs.recovery == 'true' && inputs.candidate_digest || needs.build.outputs.digest }}
       CHANNEL: ${{ inputs.channel }}
       VERSION: ${{ inputs.version }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}

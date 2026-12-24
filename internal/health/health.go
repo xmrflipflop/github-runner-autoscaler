@@ -19,7 +19,12 @@ type Status struct {
 	Timestamp time.Time       `json:"timestamp"`
 }
 
-// Checker aggregates readiness conditions.
+// Checker aggregates readiness conditions. Readiness is computed, not a
+// one-way latch: every condition recorded through SetDetail must hold, and
+// readiness drops as soon as any condition is updated to false (or a new
+// condition is registered). SetReady remains the startup gate and is the
+// only condition that is one-way within a run (the controller never becomes
+// un-ready at startup once its sequence completed).
 type Checker struct {
 	mu       sync.RWMutex
 	ready    bool
@@ -51,18 +56,36 @@ func NewChecker(addr string) (*Checker, error) {
 	return c, nil
 }
 
-// SetReady marks the controller ready or not ready.
+// SetReady marks the controller ready or not ready. It is the startup gate.
 func (c *Checker) SetReady(ready bool) {
 	c.mu.Lock()
 	c.ready = ready
 	c.mu.Unlock()
 }
 
-// SetDetail records a named readiness condition.
+// SetDetail records a named readiness condition. Readiness is the AND of the
+// startup gate and every condition, so a condition turning false (an unhealthy
+// dependency, a stale reconciliation) makes /readyz report 503 again.
 func (c *Checker) SetDetail(name string, ok bool) {
 	c.mu.Lock()
 	c.details[name] = ok
 	c.mu.Unlock()
+}
+
+// IsReady reports whether the startup gate holds and every recorded
+// condition is true.
+func (c *Checker) IsReady() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.ready {
+		return false
+	}
+	for _, ok := range c.details {
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // Run serves health endpoints until ctx is done. It returns when the server
@@ -92,23 +115,31 @@ func (c *Checker) Run(ctx context.Context) error {
 }
 
 func (c *Checker) handleLive(w http.ResponseWriter, _ *http.Request) {
-	writeStatus(w, Status{Live: true, Timestamp: time.Now().UTC()})
+	writeStatus(w, Status{Live: true, Timestamp: time.Now().UTC()}, false)
 }
 
 func (c *Checker) handleReady(w http.ResponseWriter, _ *http.Request) {
 	c.mu.RLock()
 	ready := c.ready
+	for _, ok := range c.details {
+		if !ok {
+			ready = false
+			break
+		}
+	}
 	details := make(map[string]bool, len(c.details))
 	for k, v := range c.details {
 		details[k] = v
 	}
 	c.mu.RUnlock()
-	writeStatus(w, Status{Live: true, Ready: ready, Details: details, Timestamp: time.Now().UTC()})
+	writeStatus(w, Status{Live: true, Ready: ready, Details: details, Timestamp: time.Now().UTC()}, true)
 }
 
-func writeStatus(w http.ResponseWriter, s Status) {
+func writeStatus(w http.ResponseWriter, s Status, readyEndpoint bool) {
 	w.Header().Set("Content-Type", "application/json")
-	if !s.Ready {
+	// Only the readiness endpoint reports 503 when not ready; liveness is
+	// always 200 while the process is alive.
+	if readyEndpoint && !s.Ready {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 	_ = json.NewEncoder(w).Encode(s)

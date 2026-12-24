@@ -13,6 +13,7 @@ import (
 	"github.com/actions/scaleset/listener"
 	"github.com/docker/docker/api/types/container"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/reconcile"
+	"github.com/xmrflipflop/github-runner-autoscaler/internal/state"
 )
 
 // TestRecoveredUnknownContainersHoldCapacity is the regression test for the
@@ -465,5 +466,281 @@ func TestScaleAfterLoopStoppedFailsFast(t *testing.T) {
 	}
 	if err := c.Scale(context.Background(), nil); !errors.Is(err, errLoopStopped) {
 		t.Fatalf("Scale after shutdown = %v, want errLoopStopped", err)
+	}
+}
+
+// --- Registration tracking (P1) -------------------------------------------
+
+// neverRegistered is a RunnerRegistry fake that never confirms registration.
+type neverRegistered struct{}
+
+func (neverRegistered) RunnerRegistered(context.Context, string) (bool, error) { return false, nil }
+
+// flakyRegistry fails lookups until it starts confirming.
+type flakyRegistry struct {
+	confirm bool
+	calls   int
+}
+
+func (f *flakyRegistry) RunnerRegistered(context.Context, string) (bool, error) {
+	f.calls++
+	if !f.confirm {
+		return false, errors.New("github api unavailable")
+	}
+	return true, nil
+}
+
+// TestProvisionedRunnerWaitsForRegistrationConfirmation verifies that a
+// started container is not treated as registered: without an authoritative
+// GitHub confirmation the runner stays in provisioning and is not idle
+// capacity until confirmation arrives.
+func TestProvisionedRunnerWaitsForRegistrationConfirmation(t *testing.T) {
+	c, fake := testController(t)
+	c.SetRunnerRegistry(neverRegistered{})
+
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.handleMessage(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var runnerName, containerID string
+	for name, id := range fake.created {
+		runnerName, containerID = name, id
+	}
+	r, ok := c.tracker.Get(runnerName)
+	if !ok {
+		t.Fatal("runner must be tracked")
+	}
+	if r.Phase != reconcile.PhaseProvisioning {
+		t.Fatalf("phase = %s, want provisioning until GitHub confirms registration", r.Phase)
+	}
+	if r.Registered {
+		t.Fatal("container startup must not count as registration")
+	}
+	if r.ContainerID != containerID {
+		t.Fatalf("container = %s, want %s", r.ContainerID, containerID)
+	}
+	// It still holds physical capacity.
+	if c.tracker.Physical() != 1 {
+		t.Fatalf("physical = %d, want 1 (unconfirmed runners hold capacity)", c.tracker.Physical())
+	}
+}
+
+// TestRegistrationConfirmationTransitionsToIdle verifies the authoritative
+// path: once GitHub reports the runner registered, it becomes idle. The
+// flaky registry fails lookups until confirmation flips, so the first
+// provisioning attempt leaves the runner unconfirmed.
+func TestRegistrationConfirmationTransitionsToIdle(t *testing.T) {
+	c, fake := testController(t)
+	reg := &flakyRegistry{}
+	c.SetRunnerRegistry(reg)
+
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.handleMessage(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var runnerName string
+	for name := range fake.created {
+		runnerName = name
+	}
+	r, _ := c.tracker.Get(runnerName)
+	if r.Phase != reconcile.PhaseProvisioning {
+		t.Fatalf("phase = %s, want provisioning while the lookup fails", r.Phase)
+	}
+
+	// GitHub now knows the runner: the next reconciliation confirms it.
+	reg.confirm = true
+	// The per-runner lookup throttle must not block the confirmation.
+	c.registrationChecks = map[string]time.Time{}
+	fake.listResult = []container.Summary{
+		{ID: "cid-" + runnerName, State: stateRunning, Labels: managedLabels(runnerName)},
+	}
+	if err := c.reconcileDocker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = c.tracker.Get(runnerName)
+	if !r.Registered || r.Phase != reconcile.PhaseIdle {
+		t.Fatalf("registered runner = (registered=%t, phase=%s), want (true, idle)", r.Registered, r.Phase)
+	}
+}
+
+// TestUnregisteredRunnerReapedAtTimeout verifies that a runner whose
+// container started but never registered with GitHub is removed once the
+// registration timeout expires, and that confirmed runners are never reaped.
+func TestUnregisteredRunnerReapedAtTimeout(t *testing.T) {
+	c, fake := testController(t)
+	c.SetRunnerRegistry(neverRegistered{})
+
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.handleMessage(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var runnerName string
+	for name := range fake.created {
+		runnerName = name
+	}
+
+	// Inside the timeout: nothing happens.
+	c.reapExpired(context.Background())
+	if len(fake.removed) != 0 {
+		t.Fatalf("runner reaped before the registration timeout: %v", fake.removed)
+	}
+
+	// Age the container start beyond the registration timeout.
+	c.tracker.AgeStart(runnerName, c.cfg.RunnerRegistrationTimeout+time.Minute)
+
+	c.reapExpired(context.Background())
+	if len(fake.removed) == 0 {
+		t.Fatal("unregistered runner must be removed at the registration timeout")
+	}
+	if _, ok := c.tracker.Get(runnerName); ok {
+		t.Fatal("record must be released after confirmed removal")
+	}
+}
+
+// TestConfirmedRunnerIsNeverRegistrationReaped verifies the other half of
+// the guarantee: a runner GitHub confirmed as registered is never removed by
+// the registration timeout, however old its container is. Other timers may
+// still reap it (the idle timeout applies to idle runners), so this test
+// keeps the runner's idle clock fresh and ages only the registration
+// reference point.
+func TestConfirmedRunnerIsNeverRegistrationReaped(t *testing.T) {
+	c, fake := testController(t)
+	// The default registry fake confirms every runner.
+
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.handleMessage(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var runnerName string
+	for name := range fake.created {
+		runnerName = name
+	}
+	r, _ := c.tracker.Get(runnerName)
+	if !r.Registered {
+		t.Fatal("runner must be confirmed registered")
+	}
+
+	// Age only the container start (the registration-timeout reference)
+	// far beyond the registration timeout; keep the idle clock fresh by
+	// leaving StartedAt recent enough for the idle timeout.
+	c.tracker.AgeStart(runnerName, c.cfg.RunnerRegistrationTimeout+time.Minute)
+	c.reapExpired(context.Background())
+	if len(fake.removed) != 0 {
+		t.Fatalf("confirmed runner must never be registration-reaped, removed: %v", fake.removed)
+	}
+}
+
+// TestJobStartedConfirmsRegistration verifies that a job event is
+// authoritative registration evidence even when the lookup provider never
+// confirms: the runner leaves the unconfirmed set.
+func TestJobStartedConfirmsRegistration(t *testing.T) {
+	c, fake := testController(t)
+	c.SetRunnerRegistry(neverRegistered{})
+
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:  1,
+		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := c.handleMessage(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var runnerName string
+	for name := range fake.created {
+		runnerName = name
+	}
+	// The job cannot start on an unregistered runner in reality; deliver
+	// the event anyway to prove it is treated as authoritative evidence.
+	// The runner is unconfirmed and still provisioning (the lookup never
+	// confirms). GitHub cannot start a job on a runner it does not know, so
+	// the event is authoritative: it must resolve the runner into running
+	// rather than being rejected by the phase graph.
+	startMsg := &scaleset.RunnerScaleSetMessage{
+		MessageID:          2,
+		JobStartedMessages: []*scaleset.JobStarted{{RunnerName: runnerName, JobID: testJobID}},
+	}
+	if err := c.handleMessage(context.Background(), startMsg); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := c.tracker.Get(runnerName)
+	if !r.Registered {
+		t.Fatal("a job event must count as registration evidence")
+	}
+	if r.Phase != reconcile.PhaseRunning {
+		t.Fatalf("phase = %s, want running", r.Phase)
+	}
+	// With registration confirmed, the registration-timeout reaper must
+	// not remove the runner however old its container is. Age the creation
+	// and start times so the maximum-lifetime and idle timers (different
+	// guarantees) do not confound the assertion. The runner is executing a
+	// job, so the lifetime timer defers removal while running anyway.
+	c.tracker.AgeStart(runnerName, 24*time.Hour)
+	c.tracker.AgeCreated(runnerName, 24*time.Hour)
+	c.reapExpired(context.Background())
+	if _, ok := c.tracker.Get(runnerName); !ok {
+		t.Fatal("registered runner must survive the registration-timeout reaper")
+	}
+}
+
+// --- Conservative idle recovery (P1) ---------------------------------------
+
+// TestPersistedIdleRecoversAsUnknown verifies that a persisted idle record
+// with a running container is recovered as unknown: idle is only meaningful
+// with authoritative GitHub confirmation, which a restart cannot assume.
+func TestPersistedIdleRecoversAsUnknown(t *testing.T) {
+	c, fake := testController(t)
+	c.store.Upsert(state.RunnerRecord{
+		Name:        "runner-idle",
+		ContainerID: "cid-idle",
+		Phase:       state.PhaseIdle,
+		StartedAt:   time.Now().UTC().Format(time.RFC3339),
+	})
+	fake.listResult = []container.Summary{
+		{ID: "cid-idle", State: stateRunning, Labels: managedLabels("runner-idle")},
+	}
+
+	if err := c.recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r, ok := c.tracker.Get("runner-idle")
+	if !ok {
+		t.Fatal("persisted record with a running container must be retained")
+	}
+	if r.Phase != reconcile.PhaseUnknown {
+		t.Fatalf("phase = %s, want unknown: persisted idle is not authoritative across restarts", r.Phase)
+	}
+	if len(fake.removed) != 0 {
+		t.Fatalf("running container must never be removed during recovery: %v", fake.removed)
+	}
+}
+
+// --- Dynamic readiness (P1) ------------------------------------------------
+
+// TestReconciliationHealth verifies the staleness bound used by /readyz.
+func TestReconciliationHealth(t *testing.T) {
+	c, _ := testController(t)
+	if c.ReconciliationHealthy(time.Hour) {
+		t.Fatal("no reconciliation pass yet must be unhealthy")
+	}
+	c.markReconciled()
+	if !c.ReconciliationHealthy(time.Hour) {
+		t.Fatal("a fresh pass must be healthy")
+	}
+	c.mu.Lock()
+	c.lastReconcil = time.Now().Add(-2 * time.Hour)
+	c.mu.Unlock()
+	if c.ReconciliationHealthy(time.Hour) {
+		t.Fatal("a stale pass must be unhealthy")
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 )
 
 // Phase is the lifecycle phase of a tracked runner.
@@ -153,4 +154,39 @@ func (s *Store) Flush() error {
 	}
 	s.dirty = false
 	return nil
+}
+
+// lockFileName is the instance lock inside the state directory.
+const lockFileName = "controller.lock"
+
+// AcquireInstanceLock takes an exclusive, advisory lock on the state
+// directory so two controller processes cannot share one state directory and
+// ownership identity (they would race on the same runner containers). The
+// lock is held for the lifetime of the returned release function; the lock
+// file is released automatically when the process exits. An empty dir is
+// ephemeral mode: there is no shared state to protect, so locking is a
+// no-op. Contention fails closed (an error) rather than starting a second
+// controller.
+func AcquireInstanceLock(dir string) (func(), error) {
+	noop := func() {}
+	if dir == "" {
+		return noop, nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("failed to create state directory: %w", err)
+	}
+	// #nosec G304 -- dir is operator-provided configuration (STATE_DIR);
+	// the lock file name is fixed.
+	f, err := os.OpenFile(filepath.Join(dir, lockFileName), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open instance lock: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("another controller instance already holds the state directory lock (%s): refusing to start a second controller sharing this state and ownership identity", lockFileName)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }

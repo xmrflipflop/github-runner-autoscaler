@@ -315,22 +315,31 @@ func TestGetReturnsSnapshot(t *testing.T) {
 }
 
 // TestMarkRunningIsAtomic verifies the phase change and job assignment
-// happen together and respect the lifecycle graph.
+// happen together and respect the lifecycle graph. A job event is
+// authoritative registration evidence, so an unconfirmed provisioning runner
+// is resolved through unknown into running; a runner already confirmed
+// registered follows the plain provisioning->idle->running path.
 func TestMarkRunningIsAtomic(t *testing.T) {
 	tr := NewTracker(CapacityPolicy{MaxRunners: 2}, config.LimitModeAggregate)
 	_ = tr.Add(&Runner{Name: "r", Phase: PhaseProvisioning, CreatedAt: time.Now()})
-	if err := tr.MarkRunning("r", "job"); err == nil {
-		t.Fatal("provisioning->running must be rejected")
-	}
-	if got, _ := tr.Get("r"); got.JobID != "" {
-		t.Fatalf("rejected transition must not record the job, got %q", got.JobID)
-	}
-	_ = tr.Move("r", PhaseIdle)
 	if err := tr.MarkRunning("r", "job"); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := tr.Get("r"); got.Phase != PhaseRunning || got.JobID != "job" {
+	got, _ := tr.Get("r")
+	if got.Phase != PhaseRunning || got.JobID != "job" {
 		t.Fatalf("MarkRunning result wrong: %+v", got)
+	}
+	if !got.Registered {
+		t.Fatal("a job event must mark the runner registered")
+	}
+
+	// A rejected transition must not record the job: running->running is
+	// not a valid transition.
+	if err := tr.MarkRunning("r", "other"); err == nil {
+		t.Fatal("running->running must be rejected")
+	}
+	if got, _ := tr.Get("r"); got.JobID != "job" {
+		t.Fatalf("rejected transition must not record the job, got %q", got.JobID)
 	}
 }
 
