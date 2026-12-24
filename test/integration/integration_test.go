@@ -9,9 +9,11 @@
 //	make test-integration
 //
 // The tests expect a rootless Docker daemon reachable at DOCKER_HOST (or the
-// default unix:///run/ci-docker/docker.sock). Unlike a skipped suite, an
-// unavailable or incompatible daemon is a hard failure: these tests must
-// never report success without exercising the code paths.
+// default unix:///run/ci-docker/docker.sock) that can execute containers.
+// When the daemon is unreachable, not rootless, or cannot run a probe
+// container, each test is skipped with the actual cause. Release gates set
+// INTEGRATION_REQUIRED=true, which turns every skip into a fatal failure so
+// the suite can never report success without exercising the code paths.
 //
 // The default fixture image is a small local image built by the test harness
 // that provides /home/runner/run.sh, matching the official runner image's
@@ -21,7 +23,6 @@ package integration
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"os"
 	"testing"
@@ -46,9 +47,9 @@ func testEnv(t *testing.T) (*config.Config, string) {
 	if host == "" {
 		host = "unix:///run/ci-docker/docker.sock"
 	}
-	// The suite is only meaningful against a rootless daemon. When one is
-	// unavailable, skip with an explicit reason instead of failing: the
-	// limitation is the CI environment, not the code under test.
+	// The suite is only meaningful against a rootless daemon that can run
+	// containers. When one is unavailable the test is skipped with the
+	// actual cause, or fails when INTEGRATION_REQUIRED=true.
 	requireRootlessDaemon(t, host)
 	image := os.Getenv("INTEGRATION_RUNNER_IMAGE")
 	if image == "" {
@@ -83,8 +84,8 @@ func newProvisioner(t *testing.T, cfg *config.Config) *docker.Provisioner {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	p, err := docker.NewProvisioner(ctx, cfg, registry, logger)
 	if err != nil {
-		// testEnv already skipped when no rootless daemon is available, so a
-		// failure here means the daemon became unusable mid-run; fail loudly.
+		// testEnv already verified a usable rootless daemon, so a failure
+		// here means the daemon became unusable mid-run; fail loudly.
 		t.Fatalf("docker daemon not available or not rootless at %s: %v", cfg.DockerHost, err)
 	}
 	t.Cleanup(p.Close)
@@ -254,13 +255,4 @@ func TestFailedStartupCleanup(t *testing.T) {
 	if err := p.Remove(ctx, id); err != nil {
 		t.Fatalf("Remove is not idempotent: %v", err)
 	}
-}
-
-func TestDaemonRestartRecovery(t *testing.T) {
-	// Documented manual scenario: restarting the daemon must not cause the
-	// controller to delete healthy running containers. Automated verification
-	// requires daemon control outside the test's privilege scope; this test
-	// asserts the reconciliation decision function instead.
-	t.Log("see docs/operations.md for the manual daemon-restart recovery procedure")
-	fmt.Fprintln(os.Stderr, "daemon restart recovery is verified manually; see docs/operations.md")
 }
