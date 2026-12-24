@@ -81,23 +81,29 @@ docker ps --filter label=io.github-runner-autoscaler.managed=true
 There is no separate administrative drain command; graceful shutdown
 (`SIGTERM`) performs the drain:
 
+- stops the reconciliation loop and waits for it to exit,
 - stops initiating new provisioning,
-- preserves running jobs,
-- removes idle runners within `SHUTDOWN_TIMEOUT`,
+- preserves running, idle and unknown-state runners (GitHub may assign a job
+  to an idle runner at any moment; deleting it could kill that job),
+- retries pending cleanups within `SHUTDOWN_TIMEOUT`; cleanups whose removal
+  is not confirmed stay persisted and resume on the next start,
 - persists state and closes the message session,
 - never deletes the scale set.
 
-The controller confirms the drain condition (idle runners removed, running
-jobs preserved) in its shutdown log before exiting. An external "drain
-complete" claim is only valid after observing that log line.
+The controller logs `drain complete` with the number of runners remaining
+before exiting. An external "drain complete" claim is only valid after
+observing that log line.
 
 ## Reconciliation after failures
 
 | Failure | Behaviour |
 | - | - |
-| Container creation/start failure | Runner marked failed; retried on next reconcile with backoff; failed containers cleaned up |
-| Registration timeout | Runner removed after `RUNNER_REGISTRATION_TIMEOUT` |
-| Unexpected runner exit | Detected on reconcile; container removed; capacity reclaimed |
+| Container start failure | Container ID retained; runner moved to cleaning and removed; capacity held until removal is confirmed; provisioning retried with backoff |
+| Container creation failure / lost API response | Capacity held; next reconcile finds the container by its runner-name label (tracked as unknown) or confirms it absent (capacity released) |
+| JIT configuration failure | No container exists; runner marked failed; capacity reconciliation retries from the last statistics on every tick (30s) with backoff |
+| Registration timeout | Runner with a container removed after `RUNNER_REGISTRATION_TIMEOUT` |
+| Unexpected runner exit | Detected on reconcile; container removed; capacity reclaimed after confirmed removal |
+| Removal failure | Runner stays in cleaning (holding capacity); retried every tick with bounded per-runner backoff, also when the container is still running |
 | Daemon restart | Healthy running containers preserved; stale containers removed; autoscaling resumes |
 | Controller restart | State recovered from Docker ownership labels + persisted state; active jobs preserved |
 | GitHub network failure | Listener retries with bounded exponential backoff and jitter, respecting rate-limit instructions |

@@ -70,21 +70,44 @@ go mod verify
   `JITConfigProvider`) so Docker/GitHub are swappable and unit-testable.
 - Capacity: `desired = min(max_runners, assigned_jobs + min_idle_runners)`
   from authoritative GitHub statistics (`TotalAssignedJobs` alone); never
-  count job events. Capacity accounting uses `Tracker.Active()`, which
-  excludes failed and unknown records so a provisioning failure cannot
-  permanently consume capacity. Failed records are garbage-collected after
-  a retention window; provisioning retries use bounded exponential backoff.
+  count job events. `MAX_RUNNERS` bounds `Tracker.Physical()`: provisioning
+  records (including ambiguous creations without a container ID), idle and
+  running runners, and cleaning/unknown records that still reference a
+  container. Only records confirmed to hold no container (failed, or
+  cleaning/unknown without an ID) are excluded. Failed records are
+  garbage-collected after a retention window; provisioning retries use
+  bounded exponential backoff.
+- Concurrency: a single controller event loop (`eventLoop`) owns every
+  lifecycle decision. Listener messages (`Scale` -> `handleMessage`) and
+  reconciliation ticks run strictly one at a time. `Tracker.Get`/`All`
+  return copies; mutate only through Tracker methods (`Move`,
+  `SetContainer`, `MarkRunning`, ...). `serve` joins the loop before
+  `drain` and the final state write. Unit tests call `handleMessage`
+  directly; `Scale` requires a running loop.
+- Never return recoverable Docker errors from `Scale`: in scaleset v0.5.0
+  any `Scale` error stops the listener and the controller. Failed removals
+  stay in `cleaning` and the tick retries them.
 - Lifecycle: provisioning -> idle -> running -> cleaning; running->idle is
   invalid (one job per runner). `cleaning->cleaning` is valid so redelivered
   completion messages resume an interrupted cleanup (idempotent retries).
-  `PhaseUnknown` exists for runners whose state cannot be established after
-  a restart; they are retained and never removed automatically.
+  `failed->unknown|cleaning` re-attaches a container discovered for an
+  ambiguous creation. `PhaseUnknown` exists for runners whose state cannot
+  be established; they are never resolved from container age/start time
+  and never removed by timers, only by GitHub job events or a confirmed
+  container exit.
 - Runner names embed a UUID (`runner-<uuid>`) so they stay unique across
   controller restarts; an in-memory counter would collide with leftovers.
-- A continuous reconciliation loop (`reconcileDocker`, every 30s) runs
-  independent of GitHub job messages and reclaims exited/crashed runners.
-  It never removes a runner the tracker believes is running (the job
-  completion path is authoritative) and never removes unknown-state runners.
+- Each reconciliation tick (every 30s, independent of GitHub messages):
+  reconcile Docker state (exited/vanished runners, ambiguous creations by
+  runner-name label, untracked containers adopted as unknown), retry every
+  `cleaning` record on a bounded per-runner backoff (also when the
+  container is still running), apply timers, and re-run `scaleTo` from the
+  last statistics. It never removes a runner tracked as running.
+- Removal is confirmed before capacity is released: records are dropped
+  only after `Remove` succeeds (not-found counts as confirmation).
+  `CreateRunner` returns the container ID when start fails so the
+  controller can track and remove it; drain keeps unconfirmed cleanups
+  persisted for the next start.
 - Ownership labels: `io.github-runner-autoscaler.{managed,instance,scale-set-id,scale-set-name,runner-name,job-id}`.
   Never delete containers without `managed=true` + matching instance +
   matching scale set id. Scale set discovery validates group, labels and
@@ -99,7 +122,12 @@ go mod verify
   recovery aid, not the sole authority.
 - Remote Docker endpoints require mutual TLS (`DOCKER_TLS_VERIFY=1` +
   `DOCKER_CERT_PATH`); plaintext TCP is rejected. Strict resource-limit mode
-  verifies enforcement with a disposable probe container at startup.
+  verifies EFFECTIVE enforcement at startup: a disposable `managed=false`
+  probe (runner image, runner HostConfig, private cgroupns) reads
+  memory/cpu/pids limits from cgroup v2 or v1 inside the container; the
+  HostConfig echoed by the daemon is not evidence. The Docker client is
+  accessed through the `dockerAPI` interface so these paths are unit
+  tested with a fake.
 
 ## Conventions
 
