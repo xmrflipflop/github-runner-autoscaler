@@ -7,8 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/actions/scaleset"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
@@ -19,7 +22,12 @@ import (
 type Client struct {
 	inner    *scaleset.Client
 	instance string
+	// runners reads runner readiness (online/busy) from the REST API.
+	runners *restRunners
 }
+
+// restTimeout bounds every REST runner-status call.
+const restTimeout = 15 * time.Second
 
 // Options configures client creation.
 type Options struct {
@@ -60,7 +68,20 @@ func New(ctx context.Context, cfg *config.Config, registry *security.SecretRegis
 		if err != nil {
 			return nil, fmt.Errorf("failed to create GitHub App client: %w", registry.RedactError(err))
 		}
-		return &Client{inner: client, instance: cfg.ControllerInst}, nil
+		httpClient := &http.Client{Timeout: restTimeout}
+		u, err := url.Parse(cfg.GitHubURL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid GitHub URL: %w", err)
+		}
+		tokens, err := newAppInstallationTokens(apiBaseURL(u), cfg.GitHubAppClientID, cfg.GitHubAppInstallID, keyData, httpClient, registry)
+		if err != nil {
+			return nil, err
+		}
+		runners, err := newRESTRunners(cfg.GitHubURL, tokens, httpClient)
+		if err != nil {
+			return nil, err
+		}
+		return &Client{inner: client, instance: cfg.ControllerInst, runners: runners}, nil
 	}
 
 	if cfg.AllowPATAuth && cfg.PersonalAccessToken != "" {
@@ -79,7 +100,11 @@ func New(ctx context.Context, cfg *config.Config, registry *security.SecretRegis
 		if err != nil {
 			return nil, fmt.Errorf("failed to create PAT client: %w", registry.RedactError(err))
 		}
-		return &Client{inner: client, instance: cfg.ControllerInst}, nil
+		runners, err := newRESTRunners(cfg.GitHubURL, staticToken(token), &http.Client{Timeout: restTimeout})
+		if err != nil {
+			return nil, err
+		}
+		return &Client{inner: client, instance: cfg.ControllerInst, runners: runners}, nil
 	}
 
 	return nil, errors.New("no valid authentication configuration provided")
@@ -203,17 +228,42 @@ func (c *Client) MessageSession(ctx context.Context, scaleSetID int, owner strin
 	return session, nil
 }
 
-// RunnerRegistered reports whether GitHub authoritatively knows a runner
-// with the given name (registered as part of this scale set). A false result
-// with a nil error is authoritative: the runner is not registered (yet).
-// This is the only proof that a provisioned container actually registered
-// with GitHub; container startup alone is not.
-func (c *Client) RunnerRegistered(ctx context.Context, runnerName string) (bool, error) {
+// RunnerStatus returns GitHub's authoritative readiness view of a runner
+// (identity exists / online / busy). Identity existence alone is not
+// readiness: a JIT configuration creates the identity before the runner
+// process connects. Exists=false with a nil error is authoritative.
+func (c *Client) RunnerStatus(ctx context.Context, runnerName string) (RunnerStatus, error) {
+	st, err := c.runners.status(ctx, runnerName)
+	if err != nil {
+		return RunnerStatus{}, fmt.Errorf("runner status lookup for %q failed: %w", runnerName, err)
+	}
+	return st, nil
+}
+
+// ErrRunnerNotOwned reports a runner identity that does not belong to the
+// expected scale set; it is never deregistered.
+var ErrRunnerNotOwned = errors.New("runner identity belongs to a different scale set")
+
+// DeregisterRunner removes the GitHub runner identity with this name, but
+// only when it belongs to scaleSetID (ownership is established from the
+// scale set API, not from the name alone). It reports whether an identity
+// was removed; an absent identity is not an error.
+func (c *Client) DeregisterRunner(ctx context.Context, runnerName string, scaleSetID int) (bool, error) {
 	ref, err := c.inner.GetRunnerByName(ctx, runnerName)
 	if err != nil {
-		return false, fmt.Errorf("runner registration lookup for %q failed: %w", runnerName, err)
+		return false, fmt.Errorf("runner lookup for %q failed: %w", runnerName, err)
 	}
-	return ref != nil, nil
+	if ref == nil {
+		return false, nil // scaleset v0.5.0 reports "absent" as (nil, nil)
+	}
+	if ref.RunnerScaleSetID != scaleSetID {
+		return false, fmt.Errorf("%w: runner %q (id %d) is in scale set %d, expected %d",
+			ErrRunnerNotOwned, runnerName, ref.ID, ref.RunnerScaleSetID, scaleSetID)
+	}
+	if err := c.inner.RemoveRunner(ctx, int64(ref.ID)); err != nil {
+		return false, fmt.Errorf("failed to deregister runner %q (id %d): %w", runnerName, ref.ID, err)
+	}
+	return true, nil
 }
 
 // GenerateJITConfig generates a just-in-time runner configuration for the

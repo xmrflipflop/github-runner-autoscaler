@@ -31,13 +31,14 @@ the controller's network namespace):
   merely because the process started.
 
 Readiness is **dynamic**, not a one-way latch: it is re-evaluated every two
-seconds from the controller's health inputs and drops back to 503 when a
-dependency or the reconciliation loop becomes unhealthy — specifically when
-the latest reconciliation pass failed (the pass calls Docker `ListManaged`,
-so a failing Docker dependency fails it) or when no successful pass has
-completed within three reconciliation intervals (the loop appears wedged).
-Readiness recovers automatically once passes succeed again. The response
-`details` map shows the individual conditions.
+seconds and is the startup gate AND three independent signals, each shown
+in the response `details` map and each recovering automatically:
+
+| Detail | Ready when |
+| - | - |
+| `docker` | The latest Docker operation succeeded. It drops when Docker reconciliation (`ListManaged`) fails and recovers on the next successful Docker operation (reconciliation, runner creation or removal), independent of GitHub message handling. |
+| `github_session` | The latest GitHub message-session poll succeeded and one succeeded within the last 3 minutes (a long poll returns within about a minute even without messages). |
+| `event_loop` | The single decision loop completed an iteration within three reconcile intervals (it ticks every 30s), i.e. it is not wedged. |
 
 An idle scale set is **not** unhealthy: readiness does not depend on job
 availability. Temporary GitHub outages do not cause restart loops; the
@@ -110,8 +111,9 @@ observing that log line.
 | Container start failure | Container ID retained; runner moved to cleaning and removed; capacity held until removal is confirmed; provisioning retried with backoff |
 | Container creation failure / lost API response | Capacity held; next reconcile finds the container by its runner-name label (tracked as unknown) or confirms it absent (capacity released) |
 | JIT configuration failure | No container exists; runner marked failed; capacity reconciliation retries from the last statistics on every tick (30s) with backoff |
-| Registration timeout | Runner with a container removed after `RUNNER_REGISTRATION_TIMEOUT` |
-| Unexpected runner exit | Detected on reconcile; container removed; capacity reclaimed after confirmed removal |
+| Runner never connects (failed registration, expired JIT configuration) | GitHub reports the identity offline or absent; the runner is never idle; after `RUNNER_REGISTRATION_TIMEOUT` of authoritative not-connected reports the container is removed and the identity deregistered. Lookup failures defer, never remove. |
+| Unknown runner after a restart | Resolved from GitHub's runner status: online+idle -> idle (then normal scale-down/timers), busy -> running (preserved), not connected beyond the timeout -> removed and deregistered |
+| Unexpected runner exit | Detected on reconcile; container removed; capacity reclaimed after confirmed removal; runner identity deregistered from GitHub |
 | Removal failure | Runner stays in cleaning (holding capacity); retried every tick with bounded per-runner backoff, also when the container is still running |
 | Daemon restart | Healthy running containers preserved; stale containers removed; autoscaling resumes |
 | Controller restart | State recovered from Docker ownership labels + persisted state; active jobs preserved |
@@ -121,6 +123,51 @@ observing that log line.
 | Duplicate/out-of-order messages | Lifecycle transitions validated; duplicates are idempotent |
 | Image pull failure | Provisioning fails closed; error logged; retried later |
 | Partial cleanup failure | Logged; retried on next reconcile; never deletes unmanaged resources |
+
+## Release recovery and drills
+
+When a release publish fails after its candidate was built, signed and
+attested (for example during promotion), recover it without rebuilding:
+Actions -> **Release recovery** -> Run workflow on `main`, with the release
+commit SHA, the candidate index digest from the failed run's summary
+("Digest") and the version. It works after `main` has moved on; every check
+runs before a consumer tag is written:
+
+- tag `v<version>` exists and resolves to the commit, which is in `main`'s
+  history;
+- the candidate holds exactly `linux/amd64` + `linux/arm64`, and each
+  platform's `org.opencontainers.image.version`/`.revision` labels equal the
+  version and commit (an edge candidate, labelled `dev`, is rejected);
+- the Cosign signature and SPDX SBOMs carry the `publish.yaml@refs/heads/main`
+  identity and workflow SHA `<commit>`; the provenance's source digest is
+  `<commit>`;
+- the candidate passes the native amd64/arm64 tests.
+
+Promotion scripts and guards come from the current `main`. A recovery and a
+normal release publish never run concurrently: both call `publish.yaml` with
+`channel: release`, which serialises on the `publish-image-release` group
+(the recovery caller takes no lock of its own).
+
+**Release drill** (exercise recovery with a disposable prerelease):
+
+1. On `main` at commit A, run **Release drill** with `drill_id` N. It creates
+   tag `v0.0.0-drill.N` at A (no GitHub Release, so Release Please ignores it)
+   and runs the full release pipeline. Drill versions are promoted only as
+   `0.0.0-drill.N`: never `latest`/`<major>`/`<major.minor>` and never
+   `sha-<A>`. Note the candidate digest D from the run summary.
+2. After `main` advances to B, run **Release recovery** with commit A, digest
+   D and version `0.0.0-drill.N`. Expect: no test/build/sign jobs,
+   `verify_recovered` and `native` pass, `promote` reports the
+   `0.0.0-drill.N` tag as an unchanged no-op (same digest), nothing else is
+   written.
+3. Negative: run it with commit A, version `0.0.0-drill.N` and the **edge**
+   index digest of A (`docker buildx imagetools inspect
+   ghcr.io/<repo>:sha-edge-<A>`). Expect `verify_recovered` to fail on the
+   OCI version label (`dev`), with `native` and `promote` skipped.
+4. Negative: run it with a version that has no tag (e.g. `0.0.0-drill.999999`).
+   Expect `prepare` to fail ("release tag ... does not exist").
+5. Clean up: `gh api -X DELETE repos/<repo>/git/refs/tags/v0.0.0-drill.N`.
+   The `0.0.0-drill.N` image tag can be deleted from the GHCR package page.
 
 ## Backups
 

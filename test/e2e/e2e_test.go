@@ -342,6 +342,12 @@ func TestStaleRunnerRecovery(t *testing.T) {
 		h.logState()
 		t.Fatalf("reconciliation did not reclaim the stopped runner container: %v", err)
 	}
+	// Unexpected termination must not leave the runner identity behind on
+	// GitHub (checked before harness cleanup, which would hide a leak).
+	if err := h.waitIdentityGone(idle.Labels[docker.LabelRunner], 3*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("RESULT: unexpectedly terminated runner %q removed and deregistered from GitHub", idle.Labels[docker.LabelRunner])
 	var replacement container.Summary
 	err = h.waitFor(8*time.Minute, pollInterval, "a replacement idle runner container", func(ctx context.Context) (bool, error) {
 		list, err := runningManaged(ctx)

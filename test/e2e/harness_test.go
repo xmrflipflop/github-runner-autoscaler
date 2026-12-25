@@ -54,6 +54,11 @@ type harnessOptions struct {
 	MaxRunners                int
 	MinIdleRunners            int
 	MaxConcurrentProvisioning int
+	// RegistrationTimeout overrides RUNNER_REGISTRATION_TIMEOUT (default 5m).
+	RegistrationTimeout string
+	// RunnerImage overrides E2E_RUNNER_IMAGE (e.g. a local fixture image
+	// that never connects to GitHub); it disables the digest requirement.
+	RunnerImage string
 }
 
 // harness runs the real controller in-process against the dedicated test
@@ -69,7 +74,7 @@ type harness struct {
 	instance     string
 	stateDir     string
 	docker       *client.Client // test-side Docker client (inspection, exec, fault injection)
-	admin        *gh.Client     // test-side Scale Set client (cleanup only)
+	admin        *gh.Client     // test-side GitHub client (runner status assertions, cleanup)
 
 	mu         sync.Mutex
 	runIDs     []int64
@@ -108,6 +113,14 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 	instance := "e2e-" + suffix
 	stateDir := t.TempDir()
 
+	registrationTimeout := opts.RegistrationTimeout
+	if registrationTimeout == "" {
+		registrationTimeout = "5m"
+	}
+	runnerImage, requireDigest := s.RunnerImage, "true"
+	if opts.RunnerImage != "" {
+		runnerImage, requireDigest = opts.RunnerImage, "false"
+	}
 	cfg, err := config.Load(config.Env{
 		"GITHUB_URL":                  s.GitHubURL,
 		"GITHUB_APP_CLIENT_ID":        s.AppClientID,
@@ -120,12 +133,12 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 		"MIN_IDLE_RUNNERS":            strconv.Itoa(opts.MinIdleRunners),
 		"MAX_RUNNERS":                 strconv.Itoa(opts.MaxRunners),
 		"MAX_CONCURRENT_PROVISIONING": strconv.Itoa(opts.MaxConcurrentProvisioning),
-		"RUNNER_IMAGE":                s.RunnerImage,
+		"RUNNER_IMAGE":                runnerImage,
 		"DOCKER_HOST":                 s.DockerHost,
 		"REQUIRE_ROOTLESS_DOCKER":     "true",
-		"REQUIRE_RUNNER_IMAGE_DIGEST": "true",
+		"REQUIRE_RUNNER_IMAGE_DIGEST": requireDigest,
 		"ALLOW_PAT_AUTH":              "false",
-		"RUNNER_REGISTRATION_TIMEOUT": "5m",
+		"RUNNER_REGISTRATION_TIMEOUT": registrationTimeout,
 		"RUNNER_IDLE_TIMEOUT":         "15m",
 		"RUNNER_MAX_LIFETIME":         "1h",
 		"SHUTDOWN_TIMEOUT":            "30s",

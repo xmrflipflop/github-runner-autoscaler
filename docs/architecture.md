@@ -76,12 +76,15 @@ Each tick, independent of GitHub messages:
    unknown); running runners whose container exited are given a bounded
    grace window for the (possibly lost) GitHub completion event and are
    cleaned up when it expires;
-2. confirms runner registration with GitHub for containers that started but
-   were never authoritatively confirmed (a started container is not proof of
-   registration); confirmed runners become idle and schedulable;
+2. resolves runners whose readiness is not established (unconfirmed
+   provisioning runners, and unknown runners after a restart or adoption)
+   from GitHub's authoritative runner status (online/busy, REST runners
+   API); online and not busy runners become idle and schedulable, busy
+   runners running;
 3. retries every pending cleanup on a bounded per-runner backoff, including
    containers that are still running;
-4. applies idle, lifetime, registration and retention timers;
+4. applies idle, lifetime, not-connected and retention timers, and retries
+   pending runner-identity deregistrations;
 5. re-runs capacity reconciliation from the last authoritative statistics,
    so failed provisioning is retried without a new GitHub message.
 
@@ -100,16 +103,31 @@ Requested -> Provisioning -> Registered/Idle -> Running -> Completed -> Cleaning
   transition and is rejected.
 - Completed runners are removed, never restarted for another job.
 - Failed and abandoned runners are reconciled on the next pass.
-- A Docker container start is **not** proof of GitHub registration. New
-  runners stay in *provisioning* (holding capacity) until GitHub
-  authoritatively confirms registration (a registration lookup or a job
-  event); runners that never confirm are removed at
-  `RUNNER_REGISTRATION_TIMEOUT`.
-- Runners whose state cannot be established (for example containers
-  recovered after a restart, or persisted *idle* records that no
-  authoritative source confirms) are tracked as *unknown*. They are never
-  classified from container age or start time and never removed by timers;
-  only a GitHub job event or a confirmed container exit resolves them.
+- Neither a Docker container start nor the existence of a runner identity
+  is proof of readiness: `GenerateJitRunnerConfig` creates the identity
+  (offline) before the runner process connects, and the Scale Set SDK's
+  runner reference carries no online/busy state. Readiness comes from the
+  GitHub REST runners API (`status` online/offline, `busy`), authenticated
+  with an installation token minted from the same App credentials (or the
+  PAT). New runners stay in *provisioning* (holding capacity, never
+  schedulable) until GitHub reports them online, or a job event arrives.
+- Runners whose state cannot be established (containers recovered after a
+  restart, persisted *idle* records, adopted containers) are tracked as
+  *unknown* and resolved from the same status: online and not busy ->
+  idle; busy -> running (never retired by scale-down or timers). They are
+  never classified from container age or start time.
+- A runner GitHub reports **not connected** (identity absent, or present
+  but offline) and not busy, continuously for longer than
+  `RUNNER_REGISTRATION_TIMEOUT` with no failed lookup since, is removed:
+  it cannot be executing a job. This covers failed registration, expired
+  JIT configurations and unknown runners that never reconnect. A failed
+  status lookup changes nothing, so uncertainty alone never removes a
+  runner. Without a status source, unknown runners are retained.
+- After a confirmed container removal without a job completion (failed
+  registration, unexpected termination, scale-down, timers), the runner's
+  GitHub identity is deregistered, only if it belongs to this scale set
+  (checked through the Scale Set API), with bounded retries. Completed
+  ephemeral runners deregister themselves.
 - A runner tracked as *running* whose container exited is preserved while
   its GitHub completion event may still arrive, but only within a bounded
   grace window: the exit is timestamped once and the runner is cleaned up
@@ -141,6 +159,17 @@ container IDs, phases and timestamps. Writes are atomic (temp file +
 rename). Corrupt or foreign state is ignored rather than trusted. Without
 `STATE_DIR` the controller runs ephemeral and relies solely on Docker
 ownership labels plus GitHub state for recovery.
+
+At startup the controller takes an exclusive `flock` on `controller.lock`
+in `STATE_DIR` and fails closed if another process holds it. **Scope:** the
+lock only protects against two controller processes on the same host
+sharing the same state directory. It is not distributed scale set
+ownership or leader election: two controllers on different hosts, or with
+different state directories, configured for the same scale set are not
+prevented by it (the ownership labels still stop one instance from
+deleting the other's containers, but both would compete for the scale set's
+jobs and message session). Run exactly one controller per scale set.
+Ephemeral mode (no `STATE_DIR`) takes no lock.
 
 ## Backend abstraction
 

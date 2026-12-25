@@ -6,8 +6,9 @@ name: Publish image
 # Flow (each arrow is a job dependency; any failure stops everything after it
 # and leaves every consumer tag untouched):
 #
-#   prepare ─┬─> test ────────┬─> build ─> scan (amd64, arm64) ─> sign ─> verify ─> promote ─> published (amd64, arm64)
-#            └─> integration ─┘
+#   prepare ─┬─> test ────────┬─> build ─> scan (amd64, arm64) ─> sign ─> verify ─┬─> native (amd64, arm64) ─> promote
+#            └─> integration ─┘                                                       │
+#   (recovery) prepare ─> verify_recovered ───────────────────────────────────────────┘
 #
 #   prepare      resolve COMMIT_SHA once (inputs.commit_sha || github.sha),
 #                validate channel/version/prerelease, compute image names.
@@ -26,17 +27,29 @@ name: Publish image
 #   verify       cosign verify + verify-attestation (spdxjson) and
 #                gh attestation verify (provenance) against this repository's
 #                publish workflow identity. Read-only.
+#   native       per architecture, on a native runner (ubuntu-24.04 /
+#                ubuntu-24.04-arm) with NO registry credentials: anonymous
+#                pull of the exact signed CANDIDATE digest, cosign verify +
+#                verify-attestation, then --version, validate-config and
+#                preflight through the Compose controller service against
+#                rootless DinD. promote requires both legs to succeed, so a
+#                failed architecture leaves every consumer tag (latest,
+#                <major>, <major.minor>, <version>, edge, sha-...) unchanged
+#                (test/workflow/publish_graph_test.py).
 #   promote      .github/scripts/promote.sh: plan all tags first (immutable
 #                sha-/version tags never overwritten, latest/major/minor
 #                monotonic, prereleases never get stable tags), then create
 #                them from the exact digest with `imagetools create` (no
 #                rebuild); finally log out and verify the tags, pulls and
 #                signatures anonymously.
-#   published    per architecture, on a native runner with NO registry
-#                credentials: anonymous pull of the promoted digest, cosign
-#                verify + verify-attestation, then run the image (--version,
-#                validate-config, preflight) through the shipped Compose
-#                controller service against the rootless DinD daemon.
+#
+# Release recovery (release-recovery.yaml, recovery=true) skips test ..
+# verify and instead runs verify_recovered against an EXISTING candidate of
+# a historical release commit: the v<version> tag must resolve to that
+# commit, the commit must be in the triggering branch's history, the
+# candidate's per-platform OCI version/revision labels must match, and its
+# signature, SBOMs and provenance must be bound to that commit. Promotion
+# scripts always come from the triggering commit, never the historical one.
 
 on:
   workflow_call:
@@ -112,10 +125,12 @@ jobs:
       recovery: ${{ steps.ctx.outputs.recovery }}
     steps:
       # The ONLY place the commit is resolved from the inputs; every later job
-      # uses needs.prepare.outputs.commit_sha.
+      # uses needs.prepare.outputs.commit_sha. The checkout is the commit to
+      # build (== github.sha) on the normal path; in recovery it is the
+      # triggering commit, whose scripts validate the historical one.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit_sha || github.sha }}
+          ref: ${{ inputs.recovery && github.sha || inputs.commit_sha || github.sha }}
           persist-credentials: false
 
       - name: Resolve and validate
@@ -127,22 +142,28 @@ jobs:
           PRERELEASE: ${{ inputs.prerelease }}
           RECOVERY: ${{ inputs.recovery }}
           CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           prerelease=$(.github/scripts/promote.sh validate-inputs)
 
           head=$(git rev-parse HEAD)
-          if [ "$head" != "$COMMIT_SHA" ]; then
-            echo "::error::checked out $head, expected $COMMIT_SHA"
-            exit 1
-          fi
-          # The reusable integration workflow, the build provenance
-          # (source digest) and the Cosign certificate (workflow SHA) are all
-          # bound to github.sha. Building a different commit would publish an
-          # image whose tests and provenance describe another commit, so a
-          # mismatch fails closed.
-          if [ "$COMMIT_SHA" != "$GITHUB_SHA" ]; then
-            echo "::error::commit_sha $COMMIT_SHA differs from the triggering commit $GITHUB_SHA; refusing to publish"
+          if [ "$RECOVERY" != "true" ]; then
+            if [ "$head" != "$COMMIT_SHA" ]; then
+              echo "::error::checked out $head, expected $COMMIT_SHA"
+              exit 1
+            fi
+            # The reusable integration workflow, the build provenance
+            # (source digest) and the Cosign certificate (workflow SHA) are
+            # all bound to github.sha. Building a different commit would
+            # publish an image whose tests and provenance describe another
+            # commit, so a mismatch fails closed.
+            if [ "$COMMIT_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::commit_sha $COMMIT_SHA differs from the triggering commit $GITHUB_SHA; refusing to publish"
+              exit 1
+            fi
+          elif [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::error::recovery must run the triggering commit's scripts; checked out $head, expected $GITHUB_SHA"
             exit 1
           fi
 
@@ -159,6 +180,37 @@ jobs:
               echo "::error::recovery requires candidate_digest in sha256:<64 hex> form (got '$CANDIDATE_DIGEST')"
               exit 1
             fi
+            # The release being recovered must exist as a git tag that
+            # resolves to the requested commit (annotated tags are
+            # dereferenced). A wrong or missing version fails here.
+            tag="v${VERSION}"
+            ref_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>/dev/null) || {
+              echo "::error::release tag ${tag} does not exist; recovery only promotes an existing release"
+              exit 1
+            }
+            obj_type=$(jq -r .object.type <<<"$ref_json")
+            obj_sha=$(jq -r .object.sha <<<"$ref_json")
+            for _ in 1 2 3 4 5; do
+              [ "$obj_type" = "tag" ] || break
+              tag_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")
+              obj_type=$(jq -r .object.type <<<"$tag_json")
+              obj_sha=$(jq -r .object.sha <<<"$tag_json")
+            done
+            if [ "$obj_type" != "commit" ] || [ "$obj_sha" != "$COMMIT_SHA" ]; then
+              echo "::error::release tag ${tag} resolves to ${obj_type} ${obj_sha}, not commit ${COMMIT_SHA}"
+              exit 1
+            fi
+            echo "release tag ${tag} -> ${COMMIT_SHA}"
+            # The historical commit must be in the triggering branch's
+            # history (main only moved forward since the release).
+            status=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${COMMIT_SHA}...${GITHUB_SHA}" --jq .status)
+            case "$status" in
+              ahead|identical) echo "release commit ${COMMIT_SHA} is an ancestor of ${GITHUB_SHA} (${status})" ;;
+              *)
+                echo "::error::release commit ${COMMIT_SHA} is not an ancestor of the triggering commit ${GITHUB_SHA} (compare status: ${status})"
+                exit 1
+                ;;
+            esac
             recovery=true
           elif [ -n "$CANDIDATE_DIGEST" ]; then
             echo "::error::candidate_digest is only valid together with recovery=true"
@@ -175,7 +227,8 @@ jobs:
             echo "candidate=candidate-${COMMIT_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             echo "prerelease=${prerelease}"
             echo "build_version=${VERSION:-dev}"
-            echo "created=$(git log -1 --format=%cI "$COMMIT_SHA")"
+            # Only the build (normal path, HEAD == COMMIT_SHA) uses it.
+            echo "created=$(git log -1 --format=%cI HEAD)"
             echo "identity_regexp=${identity_regexp}"
             echo "recovery=${recovery}"
           } >> "$GITHUB_OUTPUT"
@@ -236,6 +289,7 @@ jobs:
           command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck; }
           shellcheck -x .github/scripts/promote.sh test/workflow/*.sh
           bash test/workflow/promote_test.sh
+          python3 test/workflow/publish_graph_test.py
 
   # ---------------------------------------------------------------------------
   # Gate: Docker integration tests in required (fail-closed) mode against
@@ -484,19 +538,38 @@ jobs:
     needs: [prepare]
     if: needs.prepare.outputs.recovery == 'true'
     permissions:
+      contents: read
       packages: read
       attestations: read
     env:
       IMAGE: ${{ needs.prepare.outputs.image }}
       DIGEST: ${{ inputs.candidate_digest }}
+      VERSION: ${{ inputs.version }}
       COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
       IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
     steps:
+      # Scripts from the triggering commit (never the historical one).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Bind the candidate to the requested release
+        id: bind
+        run: |
+          set -euo pipefail
+          # Exactly linux/amd64 + linux/arm64, and on EACH platform the OCI
+          # version label equals the requested version and the revision
+          # label equals the release commit. Rejects edge candidates
+          # (version "dev") and builds of other commits or versions.
+          .github/scripts/promote.sh verify-candidate "$IMAGE" "$DIGEST" "$VERSION" "$COMMIT_SHA"
+          echo "platforms=$(.github/scripts/promote.sh platforms "$IMAGE" "$DIGEST")" >> "$GITHUB_OUTPUT"
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -513,15 +586,20 @@ jobs:
           echo "signature verified for recovered ${IMAGE}@${DIGEST}"
 
       - name: Verify SPDX SBOM attestations of the original candidate
+        env:
+          PLATFORMS: ${{ steps.bind.outputs.platforms }}
         run: |
           set -euo pipefail
-          cosign verify-attestation --type spdxjson \
-            --certificate-identity-regexp "$IDENTITY_REGEXP" \
-            --certificate-oidc-issuer "$OIDC_ISSUER" \
-            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
-            --certificate-github-workflow-sha "$COMMIT_SHA" \
-            "${IMAGE}@${DIGEST}" >/dev/null
-          echo "SBOM attestation verified for recovered ${IMAGE}@${DIGEST}"
+          # Index and every platform manifest, as in the normal verify job.
+          for ref in "${IMAGE}@${DIGEST}" $(jq -r --arg i "$IMAGE" '.[] | "\($i)@\(.digest)"' <<<"$PLATFORMS"); do
+            cosign verify-attestation --type spdxjson \
+              --certificate-identity-regexp "$IDENTITY_REGEXP" \
+              --certificate-oidc-issuer "$OIDC_ISSUER" \
+              --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+              --certificate-github-workflow-sha "$COMMIT_SHA" \
+              "$ref" >/dev/null
+            echo "SBOM attestation verified for recovered ${ref}"
+          done
 
       - name: Verify build provenance of the original candidate
         env:
@@ -536,15 +614,13 @@ jobs:
             --cert-oidc-issuer "$OIDC_ISSUER"
 
   # ---------------------------------------------------------------------------
-  # Promote the verified digest: the ONLY job that writes consumer tags.
+  # Run the exact signed candidate on native hardware BEFORE any consumer tag
+  # exists. promote requires both legs; a failed architecture leaves latest,
+  # <major>, <major.minor>, <version>, edge and sha-* tags untouched.
   # ---------------------------------------------------------------------------
-  promote:
-    name: Promote tags
-    runs-on: ubuntu-latest
+  native:
+    name: Run candidate (${{ matrix.platform }})
     needs: [prepare, build, verify, verify_recovered]
-    # In recovery mode build/verify are skipped and the digest comes from
-    # the recovery input; verify_recovered then gates the promotion. In the
-    # normal path the promotion runs only after build and verify succeeded.
     if: |
       !cancelled() && (
         (needs.prepare.outputs.recovery != 'true'
@@ -553,92 +629,6 @@ jobs:
         || (needs.prepare.outputs.recovery == 'true'
           && needs.verify_recovered.result == 'success')
       )
-    permissions:
-      contents: read
-      packages: write
-    env:
-      IMAGE: ${{ needs.prepare.outputs.image }}
-      DIGEST: ${{ needs.prepare.outputs.recovery == 'true' && inputs.candidate_digest || needs.build.outputs.digest }}
-      CHANNEL: ${{ inputs.channel }}
-      VERSION: ${{ inputs.version }}
-      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-      COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
-      IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.prepare.outputs.commit_sha }}
-          persist-credentials: false
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Promote digest (guarded)
-        run: |
-          set -euo pipefail
-          .github/scripts/promote.sh promote | tee "${RUNNER_TEMP}/promoted-tags"
-
-      - name: Drop registry credentials
-        run: |
-          set -euo pipefail
-          docker logout "$REGISTRY"
-          if [ -f "$HOME/.docker/config.json" ] && jq -e --arg r "$REGISTRY" '(.auths // {}) | has($r)' "$HOME/.docker/config.json" >/dev/null; then
-            echo "::error::credentials for $REGISTRY still present after logout"
-            exit 1
-          fi
-
-      - name: Verify promoted tags anonymously
-        run: |
-          set -euo pipefail
-          mapfile -t tags < <(grep -v '^$' "${RUNNER_TEMP}/promoted-tags")
-          # Every promoted tag resolves to the verified digest without
-          # credentials (the package must be public).
-          .github/scripts/promote.sh verify-tags "$IMAGE" "$DIGEST" "${tags[@]}"
-          for platform in linux/amd64 linux/arm64; do
-            docker pull --platform "$platform" "${IMAGE}:${tags[0]}"
-          done
-          for tag in "${tags[@]}"; do
-            cosign verify \
-              --certificate-identity-regexp "$IDENTITY_REGEXP" \
-              --certificate-oidc-issuer "$OIDC_ISSUER" \
-              "${IMAGE}:${tag}" >/dev/null
-            echo "anonymous signature verification ok: ${IMAGE}:${tag}"
-          done
-
-      - name: Write publish summary
-        if: always()
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          {
-            echo "## ${IMAGE}"
-            echo
-            echo "- Channel: \`${CHANNEL}\`"
-            echo "- Version: \`${VERSION:-edge}\` (prerelease: ${PRERELEASE}) ${RELEASE_TAG:+(git tag \`${RELEASE_TAG}\`)}"
-            echo "- Commit: \`${COMMIT_SHA}\`"
-            echo "- Digest: \`${DIGEST}\`"
-            echo "- Promoted tags: $(tr '\n' ' ' < "${RUNNER_TEMP}/promoted-tags" 2>/dev/null || echo none)"
-            echo
-            echo "Verify the signature:"
-            echo '```bash'
-            echo "cosign verify --certificate-oidc-issuer=${OIDC_ISSUER} \\"
-            echo "  --certificate-identity-regexp='${IDENTITY_REGEXP}' \\"
-            echo "  ${IMAGE}@${DIGEST}"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  published:
-    name: Run published image (${{ matrix.platform }})
-    needs: [prepare, build, promote]
-    if: ${{ !cancelled() && needs.promote.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -649,7 +639,8 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     # No packages permission and no docker login: every registry access in
-    # this job is anonymous, exactly like a consumer's.
+    # this job is anonymous, exactly like a consumer's (the package is
+    # public, so the candidate digest pulls without credentials).
     permissions:
       contents: read
     env:
@@ -658,9 +649,11 @@ jobs:
       COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
       IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
       PLATFORM: ${{ matrix.platform }}
-      COMPOSE_PROJECT_NAME: gra-published-${{ github.run_id }}-${{ strategy.job-index }}
+      COMPOSE_PROJECT_NAME: gra-candidate-${{ github.run_id }}-${{ strategy.job-index }}
       COMPOSE_FILE: examples/rootless-dind/compose.yaml
     steps:
+      # The Compose example of the commit the candidate was built from (the
+      # historical release commit in recovery mode).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
@@ -736,7 +729,7 @@ jobs:
           out="$(docker compose run --rm --no-deps controller preflight)"
           echo "$out"
           grep -q '^preflight passed' <<<"$out"
-          echo "RESULT: ${IMAGE}@${PLATFORM_DIGEST} (${PLATFORM}) passed --version, validate-config and preflight"
+          echo "RESULT: candidate ${IMAGE}@${PLATFORM_DIGEST} (${PLATFORM}) passed --version, validate-config and preflight"
 
       - name: Diagnostics
         if: failure()
@@ -747,3 +740,107 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose down -v --remove-orphans || true
+
+  # ---------------------------------------------------------------------------
+  # Promote the verified digest: the ONLY job that writes consumer tags.
+  # ---------------------------------------------------------------------------
+  promote:
+    name: Promote tags
+    runs-on: ubuntu-latest
+    needs: [prepare, build, verify, verify_recovered, native]
+    # In recovery mode build/verify are skipped and the digest comes from
+    # the recovery input; verify_recovered then gates the promotion. In the
+    # normal path the promotion runs only after build and verify succeeded.
+    # On both paths both native architecture legs must have succeeded.
+    if: |
+      !cancelled() && needs.native.result == 'success' && (
+        (needs.prepare.outputs.recovery != 'true'
+          && needs.build.result == 'success'
+          && needs.verify.result == 'success')
+        || (needs.prepare.outputs.recovery == 'true'
+          && needs.verify_recovered.result == 'success')
+      )
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      DIGEST: ${{ needs.prepare.outputs.recovery == 'true' && inputs.candidate_digest || needs.build.outputs.digest }}
+      CHANNEL: ${{ inputs.channel }}
+      VERSION: ${{ inputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
+    steps:
+      # Promotion guards from the triggering commit (== commit_sha on the
+      # normal path; current main in recovery, never the historical copy).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Promote digest (guarded)
+        run: |
+          set -euo pipefail
+          .github/scripts/promote.sh promote | tee "${RUNNER_TEMP}/promoted-tags"
+
+      - name: Drop registry credentials
+        run: |
+          set -euo pipefail
+          docker logout "$REGISTRY"
+          if [ -f "$HOME/.docker/config.json" ] && jq -e --arg r "$REGISTRY" '(.auths // {}) | has($r)' "$HOME/.docker/config.json" >/dev/null; then
+            echo "::error::credentials for $REGISTRY still present after logout"
+            exit 1
+          fi
+
+      - name: Verify promoted tags anonymously
+        run: |
+          set -euo pipefail
+          mapfile -t tags < <(grep -v '^$' "${RUNNER_TEMP}/promoted-tags")
+          # Every promoted tag resolves to the verified digest without
+          # credentials (the package must be public).
+          .github/scripts/promote.sh verify-tags "$IMAGE" "$DIGEST" "${tags[@]}"
+          for platform in linux/amd64 linux/arm64; do
+            docker pull --platform "$platform" "${IMAGE}:${tags[0]}"
+          done
+          for tag in "${tags[@]}"; do
+            cosign verify \
+              --certificate-identity-regexp "$IDENTITY_REGEXP" \
+              --certificate-oidc-issuer "$OIDC_ISSUER" \
+              "${IMAGE}:${tag}" >/dev/null
+            echo "anonymous signature verification ok: ${IMAGE}:${tag}"
+          done
+
+      - name: Write publish summary
+        if: always()
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          {
+            echo "## ${IMAGE}"
+            echo
+            echo "- Channel: \`${CHANNEL}\`"
+            echo "- Version: \`${VERSION:-edge}\` (prerelease: ${PRERELEASE}) ${RELEASE_TAG:+(git tag \`${RELEASE_TAG}\`)}"
+            echo "- Commit: \`${COMMIT_SHA}\`"
+            echo "- Digest: \`${DIGEST}\`"
+            echo "- Promoted tags: $(tr '\n' ' ' < "${RUNNER_TEMP}/promoted-tags" 2>/dev/null || echo none)"
+            echo
+            echo "Verify the signature:"
+            echo '```bash'
+            echo "cosign verify --certificate-oidc-issuer=${OIDC_ISSUER} \\"
+            echo "  --certificate-identity-regexp='${IDENTITY_REGEXP}' \\"
+            echo "  ${IMAGE}@${DIGEST}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+

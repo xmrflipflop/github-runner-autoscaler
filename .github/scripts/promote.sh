@@ -10,6 +10,7 @@
 # Usage (from the workflow):
 #   promote.sh validate-inputs   # env: CHANNEL VERSION PRERELEASE COMMIT_SHA
 #   promote.sh platforms IMAGE DIGEST
+#   promote.sh verify-candidate IMAGE DIGEST VERSION COMMIT_SHA
 #   promote.sh promote           # env: IMAGE DIGEST CHANNEL VERSION COMMIT_SHA PRERELEASE
 #   promote.sh verify-tags IMAGE DIGEST TAG...
 #
@@ -35,6 +36,9 @@
 #   - Prereleases (explicit flag or a SemVer prerelease suffix) only ever get
 #     `<version>` and `sha-<sha>`; never `latest`, `<major>` or
 #     `<major.minor>`.
+#   - Release drills (`0.0.0-drill.<n>`, release-drill.yaml) only get
+#     `<version>`: a drill never claims the `sha-<sha>` tag that a real
+#     release of the same commit will use.
 
 OCI_VERSION_LABEL="org.opencontainers.image.version"
 OCI_REVISION_LABEL="org.opencontainers.image.revision"
@@ -198,6 +202,12 @@ validate_inputs() {
 	esac
 }
 
+# is_drill_version VERSION -> 0 for the disposable release-drill versions
+# 0.0.0-drill.<n> (see .github/workflows/release-drill.yaml).
+is_drill_version() {
+	[[ "$1" =~ ^0\.0\.0-drill\.[0-9]+$ ]]
+}
+
 # compute_tags CHANNEL VERSION COMMIT_SHA PRERELEASE_FLAG
 # Prints "<kind> <tag>" lines. Kinds: immutable, floating, mutable.
 # Immutable tags are listed first so the plan checks them before anything
@@ -217,6 +227,9 @@ compute_tags() {
 		;;
 	release)
 		echo "immutable ${version}"
+		if is_drill_version "$version"; then
+			return 0
+		fi
 		echo "immutable sha-${sha}"
 		if [[ "$pre" == "false" ]]; then
 			local major minor
@@ -320,6 +333,31 @@ validate_platforms() {
 		return 1
 	}
 	printf '%s\n' "$result"
+}
+
+# verify_candidate IMAGE DIGEST VERSION COMMIT_SHA -> binds a candidate index
+# to a release: exactly linux/amd64 + linux/arm64, and EACH platform image's
+# OCI labels must carry version == VERSION and revision == COMMIT_SHA. An
+# edge candidate (version label "dev") or a build of another commit is
+# rejected. Used by release recovery before any consumer tag is written.
+verify_candidate() {
+	local image="$1" digest="$2" version="$3" sha="$4" platforms row platform pdigest got
+	platforms=$(validate_platforms "$image" "$digest") || return 1
+	for row in $(jq -c '.[]' <<<"$platforms"); do
+		platform=$(jq -r .platform <<<"$row")
+		pdigest=$(jq -r .digest <<<"$row")
+		got=$(image_label "${image}@${pdigest}" "$OCI_VERSION_LABEL") || return 1
+		if [[ "$got" != "$version" ]]; then
+			err "candidate ${image}@${digest} ${platform} has ${OCI_VERSION_LABEL}='${got}', expected '${version}' (edge or foreign build?)"
+			return 1
+		fi
+		got=$(image_label "${image}@${pdigest}" "$OCI_REVISION_LABEL") || return 1
+		if [[ "$got" != "$sha" ]]; then
+			err "candidate ${image}@${digest} ${platform} has ${OCI_REVISION_LABEL}='${got}', expected '${sha}'"
+			return 1
+		fi
+		note "candidate ${platform} ${pdigest}: version ${version}, revision ${sha}"
+	done
 }
 
 # ---------------------------------------------------------------------------
@@ -492,6 +530,10 @@ main() {
 		[[ $# -eq 2 ]] || { err "usage: promote.sh platforms IMAGE DIGEST"; return 2; }
 		validate_platforms "$1" "$2"
 		;;
+	verify-candidate)
+		[[ $# -eq 4 ]] || { err "usage: promote.sh verify-candidate IMAGE DIGEST VERSION COMMIT_SHA"; return 2; }
+		verify_candidate "$@"
+		;;
 	promote)
 		_require_env IMAGE DIGEST CHANNEL COMMIT_SHA PRERELEASE
 		promote "$IMAGE" "$DIGEST" "$CHANNEL" "$VERSION" "$COMMIT_SHA" "$PRERELEASE"
@@ -501,7 +543,7 @@ main() {
 		verify_tags "$@"
 		;;
 	*)
-		err "usage: promote.sh {validate-inputs|platforms|promote|verify-tags} ..."
+		err "usage: promote.sh {validate-inputs|platforms|verify-candidate|promote|verify-tags} ..."
 		return 2
 		;;
 	esac

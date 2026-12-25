@@ -443,6 +443,72 @@ test_platforms_single_manifest_fails() {
 	! validate_platforms "$IMAGE" "$D_NEW" >/dev/null 2>&1 || fail "must fail"
 }
 
+# --- candidate binding (release recovery) ---------------------------------
+
+# platform_image DIGEST VERSION REVISION: single-platform image config.
+platform_image() {
+	printf '{"config":{"Labels":{"org.opencontainers.image.version":"%s","org.opencontainers.image.revision":"%s"}}}\n' "$2" "$3" \
+		>"$FAKE_REGISTRY/images/${1#sha256:}.json"
+}
+
+test_verify_candidate_accepts_matching_release_build() {
+	raw_index "$(m "$D_AMD" linux amd64)" "$(m "$D_ARM" linux arm64)" "$(att "$D_ATT" "$D_AMD")"
+	platform_image "$D_AMD" 1.2.3 "$SHA"
+	platform_image "$D_ARM" 1.2.3 "$SHA"
+	verify_candidate "$IMAGE" "$D_NEW" 1.2.3 "$SHA"
+	# CLI entry point used by publish.yaml.
+	(cd "$ROOT" && .github/scripts/promote.sh verify-candidate "$IMAGE" "$D_NEW" 1.2.3 "$SHA") 2>/dev/null
+}
+
+test_verify_candidate_rejects_edge_build() {
+	raw_index "$(m "$D_AMD" linux amd64)" "$(m "$D_ARM" linux arm64)"
+	platform_image "$D_AMD" dev "$SHA"
+	platform_image "$D_ARM" dev "$SHA"
+	local out
+	out=$(verify_candidate "$IMAGE" "$D_NEW" 1.2.3 "$SHA" 2>&1) && fail "edge candidate accepted"
+	assert_contains "$out" "org.opencontainers.image.version='dev', expected '1.2.3'"
+}
+
+test_verify_candidate_rejects_revision_mismatch_on_one_platform() {
+	raw_index "$(m "$D_AMD" linux amd64)" "$(m "$D_ARM" linux arm64)"
+	platform_image "$D_AMD" 1.2.3 "$SHA"
+	platform_image "$D_ARM" 1.2.3 "fedcba9876543210fedcba9876543210fedcba98"
+	local out
+	out=$(verify_candidate "$IMAGE" "$D_NEW" 1.2.3 "$SHA" 2>&1) && fail "foreign arm64 build accepted"
+	assert_contains "$out" "linux/arm64 has org.opencontainers.image.revision"
+}
+
+test_verify_candidate_rejects_version_mismatch() {
+	raw_index "$(m "$D_AMD" linux amd64)" "$(m "$D_ARM" linux arm64)"
+	platform_image "$D_AMD" 1.2.2 "$SHA"
+	platform_image "$D_ARM" 1.2.2 "$SHA"
+	! verify_candidate "$IMAGE" "$D_NEW" 1.2.3 "$SHA" >/dev/null 2>&1 || fail "older release build accepted as 1.2.3"
+}
+
+test_verify_candidate_requires_both_platforms() {
+	raw_index "$(m "$D_AMD" linux amd64)"
+	platform_image "$D_AMD" 1.2.3 "$SHA"
+	! verify_candidate "$IMAGE" "$D_NEW" 1.2.3 "$SHA" >/dev/null 2>&1 || fail "single-platform candidate accepted"
+}
+
+test_compute_tags_drill_gets_only_its_version() {
+	assert_eq "$(compute_tags release 0.0.0-drill.7 "$SHA" true)" "immutable 0.0.0-drill.7"
+	assert_eq "$(compute_tags release 0.0.0-drill.7 "$SHA" false)" "immutable 0.0.0-drill.7"
+	# Only the exact drill form is special.
+	assert_eq "$(compute_tags release 0.0.1-drill.7 "$SHA" false)" "immutable 0.0.1-drill.7
+immutable sha-$SHA"
+}
+
+test_promote_drill_rerun_writes_nothing() {
+	set_tag 0.0.0-drill.7 "$D_NEW"
+	local out
+	out=$(promote "$IMAGE" "$D_NEW" release 0.0.0-drill.7 "$SHA" true)
+	assert_eq "$(create_calls)" 0
+	assert_eq "$(get_tag "sha-$SHA")" absent
+	assert_eq "$(get_tag latest)" absent
+	assert_contains "$out" "0.0.0-drill.7"
+}
+
 # --- runner ---------------------------------------------------------------
 
 ORIG_PATH="$PATH"

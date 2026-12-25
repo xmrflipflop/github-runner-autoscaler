@@ -107,6 +107,19 @@ type Runner struct {
 	// long a missing GitHub completion event defers cleanup (see
 	// ObserveExit/ExitGraceExpired). Zero means no exit was observed.
 	ExitObservedAt time.Time
+	// NotReadySince records when an authoritative GitHub lookup first
+	// reported the runner neither connected nor busy (identity absent, or
+	// present but offline). Any lookup reporting it online or busy clears
+	// it. Zero means no such observation (or readiness was seen since).
+	NotReadySince time.Time
+	// LookupFailing reports that the most recent GitHub status lookup
+	// failed. A runner is never removed on the strength of a stale
+	// observation while lookups fail.
+	LookupFailing bool
+	// Completed records that GitHub reported the runner's job completed.
+	// The ephemeral runner deregisters itself then, so the controller does
+	// not deregister its identity.
+	Completed bool
 }
 
 // CapacityPolicy computes desired runner capacity from authoritative GitHub
@@ -273,6 +286,75 @@ func (t *Tracker) MarkRegistered(name string) error {
 	}
 	r.Registered = true
 	return nil
+}
+
+// RecordLookup records the outcome of an authoritative GitHub status lookup
+// for a runner: failed lookups mark LookupFailing (keeping any earlier
+// observation), successful ones clear it and either start (notReady) or
+// clear the NotReadySince window.
+func (t *Tracker) RecordLookup(name string, notReady, failed bool, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.runners[name]
+	if !ok {
+		return
+	}
+	if failed {
+		r.LookupFailing = true
+		return
+	}
+	r.LookupFailing = false
+	switch {
+	case !notReady:
+		r.NotReadySince = time.Time{}
+	case r.NotReadySince.IsZero():
+		r.NotReadySince = now
+	}
+}
+
+// NotReadyExpired returns runners that GitHub has authoritatively reported
+// as not connected and not busy for longer than timeout: unconfirmed
+// provisioning runners and unknown runners that hold a container. Runners
+// whose latest lookup failed are excluded, so uncertainty alone never
+// removes a runner. Idle and running runners are excluded: their state was
+// confirmed by GitHub.
+func (t *Tracker) NotReadyExpired(timeout time.Duration, now time.Time) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []string
+	for _, r := range t.runners {
+		if r.ContainerID == "" || r.LookupFailing || r.NotReadySince.IsZero() {
+			continue
+		}
+		unconfirmed := r.Phase == PhaseProvisioning && !r.Registered
+		if !unconfirmed && r.Phase != PhaseUnknown {
+			continue
+		}
+		if now.Sub(r.NotReadySince) > timeout {
+			out = append(out, r.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AgeNotReady ages a runner's NotReadySince observation back by d (see
+// AgeStart for why this exists). It is a no-op without an observation.
+func (t *Tracker) AgeNotReady(name string, d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.runners[name]; ok && !r.NotReadySince.IsZero() {
+		r.NotReadySince = r.NotReadySince.Add(-d)
+	}
+}
+
+// MarkCompleted records that GitHub reported the runner's job completed.
+func (t *Tracker) MarkCompleted(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.runners[name]; ok {
+		r.Completed = true
+	}
 }
 
 // ObserveExit records that reconciliation saw the runner's container in a
