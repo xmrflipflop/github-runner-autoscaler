@@ -145,22 +145,23 @@ func TestStrictProbeAcceptsEnforcedLimits(t *testing.T) {
 // the limits but does not apply them (no cgroup delegation) must be
 // rejected, naming the specific resource.
 func TestStrictProbeDetectsUnenforcedLimits(t *testing.T) {
+	const wantSwapUnenforced = "swap limit not enforced"
 	cases := map[string]struct {
 		out  string
 		want string
 	}{
 		"memory unlimited":       {"cgroup=v2\nmemory=max\nswap=0\ncpu=50000 100000\npids=128\n", "memory limit not enforced"},
 		"memory mismatch":        {"cgroup=v2\nmemory=1073741824\nswap=0\ncpu=50000 100000\npids=128\n", "memory limit mismatch"},
-		"swap unlimited":         {"cgroup=v2\nmemory=536870912\nswap=max\ncpu=50000 100000\npids=128\n", "swap limit not enforced"},
-		"swap allowed":           {"cgroup=v2\nmemory=536870912\nswap=536870912\ncpu=50000 100000\npids=128\n", "swap limit not enforced"},
-		"swap controller absent": {"cgroup=v2\nmemory=536870912\ncpu=50000 100000\npids=128\n", "swap limit not enforced"},
+		"swap unlimited":         {"cgroup=v2\nmemory=536870912\nswap=max\ncpu=50000 100000\npids=128\n", wantSwapUnenforced},
+		"swap allowed":           {"cgroup=v2\nmemory=536870912\nswap=536870912\ncpu=50000 100000\npids=128\n", wantSwapUnenforced},
+		"swap controller absent": {"cgroup=v2\nmemory=536870912\ncpu=50000 100000\npids=128\n", wantSwapUnenforced},
 		"cpu unlimited":          {"cgroup=v2\nmemory=536870912\nswap=0\ncpu=max 100000\npids=128\n", "CPU limit not enforced"},
 		"cpu mismatch":           {"cgroup=v2\nmemory=536870912\nswap=0\ncpu=100000 100000\npids=128\n", "CPU limit mismatch"},
 		"pids unlimited":         {"cgroup=v2\nmemory=536870912\nswap=0\ncpu=50000 100000\npids=max\n", "PIDs limit not enforced"},
 		"pids controller absent": {"cgroup=v2\nmemory=536870912\nswap=0\ncpu=50000 100000\n", "PIDs limit not enforced"},
 		"no cgroup information":  {"", "no cgroup information"},
 		"v1 cpu unlimited":       {"cgroup=v1\nmemory=536870912\nmemsw=536870912\ncpu=-1 100000\npids=128\n", "CPU limit not enforced"},
-		"v1 swap allowed":        {"cgroup=v1\nmemory=536870912\nmemsw=1073741824\ncpu=50000 100000\npids=128\n", "swap limit not enforced"},
+		"v1 swap allowed":        {"cgroup=v1\nmemory=536870912\nmemsw=1073741824\ncpu=50000 100000\npids=128\n", wantSwapUnenforced},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
