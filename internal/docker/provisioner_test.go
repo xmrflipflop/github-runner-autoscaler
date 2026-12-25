@@ -94,6 +94,9 @@ func TestRunnerHostConfigStrictMode(t *testing.T) {
 	if hc.Memory != 2048*1024*1024 {
 		t.Errorf("memory = %d", hc.Memory)
 	}
+	if hc.MemorySwap != hc.Memory {
+		t.Errorf("memorySwap = %d, want %d (no swap beyond the memory limit)", hc.MemorySwap, hc.Memory)
+	}
 	if hc.NanoCPUs != 1000000000 {
 		t.Errorf("nanoCPUs = %d", hc.NanoCPUs)
 	}

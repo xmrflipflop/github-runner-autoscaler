@@ -124,7 +124,10 @@ services:
 
     # Aggregate resource budget for all nested runners (see
     # RUNNER_RESOURCE_LIMIT_MODE=aggregate in docs/configuration.md).
+    # memswap_limit equal to mem_limit means no swap: left unset, Docker
+    # allows swap equal to mem_limit, doubling the effective memory budget.
     mem_limit: ${DIND_MEMORY:-8g}
+    memswap_limit: ${DIND_MEMORY:-8g}
     cpus: ${DIND_CPUS:-4}
     pids_limit: ${DIND_PIDS:-2048}
 
@@ -205,6 +208,7 @@ services:
       STATE_DIR: /var/lib/github-runner-autoscaler
 
     mem_limit: ${CONTROLLER_MEMORY:-512m}
+    memswap_limit: ${CONTROLLER_MEMORY:-512m}
     cpus: ${CONTROLLER_CPUS:-1}
     pids_limit: ${CONTROLLER_PIDS:-128}
 

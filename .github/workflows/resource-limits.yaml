@@ -1,0 +1,274 @@
+name: Resource limits
+
+# Runtime evidence that resource limits are enforced by the kernel under
+# load, for both supported limit modes:
+#
+#   aggregate  The default deployment (examples/rootless-dind). Runners have
+#              no per-container limits; the DinD container's Compose budget
+#              (mem_limit/memswap_limit, cpus, pids_limit) bounds them all.
+#              Verified from the host: the DinD container's cgroup values,
+#              an over-budget allocation in a nested container is OOM-killed
+#              (no swap), nested busy loops are throttled to the CPU budget,
+#              and the nested daemon stays healthy.
+#   strict     Per-runner limits on a rootless daemon WITH cgroup v2
+#              controller delegation (the external rootless daemon
+#              deployment). The nested DinD daemon lacks delegation, so
+#              strict mode refuses to start there (TestStrictModeResourceLimits
+#              in integration.yaml). Here a host rootless daemon runs under a
+#              systemd user instance with memory/cpu/pids delegated and
+#              TestStrictLimitsEnforcedUnderLoad (tag "limits") proves
+#              memory (no swap), PIDs and CPU enforcement under load.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "internal/docker/**"
+      - "test/integration/**"
+      - "examples/rootless-dind/compose.yaml"
+      - "examples/rootless-dind/.env.example"
+      - ".github/workflows/resource-limits.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "internal/docker/**"
+      - "test/integration/**"
+      - "examples/rootless-dind/compose.yaml"
+      - "examples/rootless-dind/.env.example"
+      - ".github/workflows/resource-limits.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: resource-limits-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  aggregate:
+    name: Aggregate budget (rootless DinD Compose)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      COMPOSE_PROJECT_NAME: gra-limits-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPOSE_FILE: examples/rootless-dind/compose.yaml
+      # A small budget keeps the load test fast; Compose interpolation
+      # prefers these over .env.
+      DIND_MEMORY: 1g
+      DIND_CPUS: "1"
+      DIND_PIDS: "512"
+      LOAD_IMAGE: alpine:3.20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Allow unprivileged user namespaces on the CI host
+        run: |
+          # See integration.yaml: rootlesskit must create a user namespace.
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Start the rootless DinD daemon with a reduced budget
+        run: |
+          set -euo pipefail
+          dir=examples/rootless-dind
+          sed -e 's/^GITHUB_APP_CLIENT_ID=$/GITHUB_APP_CLIENT_ID=ci-placeholder/' \
+              -e 's/^GITHUB_APP_INSTALLATION_ID=$/GITHUB_APP_INSTALLATION_ID=1/' \
+              "$dir/.env.example" > "$dir/.env"
+          echo "DIND_IMAGE=$(sed -n 's/^DIND_IMAGE=//p' "$dir/.env")" >> "$GITHUB_ENV"
+          docker compose up -d docker
+          cid="$(docker compose ps -a -q docker)"
+          deadline=$(( $(date +%s) + 300 ))
+          until [ "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = healthy ]; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              docker compose logs --no-color init docker
+              echo "::error::DinD daemon not healthy after 300s"
+              exit 1
+            fi
+            sleep 5
+          done
+          sock_vol="$(docker volume ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --filter label=com.docker.compose.volume=docker-socket)"
+          echo "DIND_CID=$cid" >> "$GITHUB_ENV"
+          echo "SOCKET_VOLUME=$sock_vol" >> "$GITHUB_ENV"
+          # The DinD container's cgroup on the host (cgroup v2).
+          pid="$(docker inspect -f '{{.State.Pid}}' "$cid")"
+          cg="/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/$pid/cgroup")"
+          test -f "$cg/memory.max"
+          echo "DIND_CGROUP=$cg" >> "$GITHUB_ENV"
+          echo "DinD cgroup: $cg"
+
+      - name: Assert the budget is applied to the DinD cgroup
+        run: |
+          set -euo pipefail
+          fail=0
+          check() {
+            got="$(cat "$DIND_CGROUP/$1")"
+            echo "$1 = $got"
+            if [ "$got" != "$2" ]; then
+              echo "::error::$1 is '$got', want '$2'"
+              fail=1
+            fi
+          }
+          check memory.max 1073741824
+          check memory.swap.max 0
+          check cpu.max "100000 100000"
+          check pids.max 512
+          exit "$fail"
+
+      - name: Over-budget allocation in a nested container is OOM-killed
+        run: |
+          set -euo pipefail
+          nested() {
+            docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true \
+              -v "$SOCKET_VOLUME:/run/ci-docker:ro" --entrypoint docker "$DIND_IMAGE" \
+              -H unix:///run/ci-docker/docker.sock "$@"
+          }
+          nested pull -q "$LOAD_IMAGE"
+          before="$(awk '$1=="oom_kill"{print $2}' "$DIND_CGROUP/memory.events")"
+          # 1.5 GiB in one buffer exceeds the 1 GiB budget; with no swap the
+          # kernel must kill it. The nested container has no limits of its
+          # own (aggregate mode), so only the DinD budget can stop it.
+          out="$(nested run --rm "$LOAD_IMAGE" sh -c 'dd if=/dev/zero of=/dev/null bs=1536M count=1 2>/dev/null; echo dd_exit=$?')"
+          after="$(awk '$1=="oom_kill"{print $2}' "$DIND_CGROUP/memory.events")"
+          echo "$out"
+          echo "DinD memory.events oom_kill: $before -> $after"
+          grep -qx 'dd_exit=137' <<<"$out" || { echo "::error::over-budget allocation was not killed"; exit 1; }
+          [ "$after" -gt "$before" ] || { echo "::error::no OOM kill recorded in the DinD cgroup"; exit 1; }
+          echo "RESULT: 1.5 GiB allocation under a 1 GiB aggregate budget was OOM-killed"
+
+      - name: Nested busy loops are throttled to the CPU budget
+        run: |
+          set -euo pipefail
+          stat() { awk -v k="$1" '$1==k{print $2}' "$DIND_CGROUP/cpu.stat"; }
+          u0="$(stat usage_usec)"; t0="$(stat nr_throttled)"; s0="$(date +%s%N)"
+          docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$SOCKET_VOLUME:/run/ci-docker:ro" --entrypoint docker "$DIND_IMAGE" \
+            -H unix:///run/ci-docker/docker.sock \
+            run --rm "$LOAD_IMAGE" sh -c 'sh -c "while :; do :; done" & a=$!; sh -c "while :; do :; done" & b=$!; sleep 10; kill $a $b'
+          u1="$(stat usage_usec)"; t1="$(stat nr_throttled)"; s1="$(date +%s%N)"
+          used=$(( u1 - u0 )); wall=$(( (s1 - s0) / 1000 )); throttled=$(( t1 - t0 ))
+          echo "DinD cgroup: cpu usage ${used}us over ${wall}us wall, nr_throttled +${throttled}"
+          [ "$throttled" -gt 0 ] || { echo "::error::busy loops were never throttled"; exit 1; }
+          # A 1 CPU budget allows at most ~wall CPU time (+10% slack); two
+          # unthrottled busy loops would use ~2x wall on this 4-vCPU host.
+          [ "$used" -le $(( wall * 11 / 10 )) ] || { echo "::error::cpu usage exceeds the 1 CPU budget"; exit 1; }
+          echo "RESULT: 2 busy loops held to $(( used * 100 / wall ))% of one CPU (budget 100%)"
+
+      - name: The nested daemon stays healthy after the load
+        run: |
+          set -euo pipefail
+          docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$SOCKET_VOLUME:/run/ci-docker:ro" --entrypoint docker "$DIND_IMAGE" \
+            -H unix:///run/ci-docker/docker.sock run --rm "$LOAD_IMAGE" true
+          [ "$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$DIND_CID")" = "running 0" ]
+          echo "nested daemon healthy, DinD container never restarted"
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color init docker || true
+          for f in memory.max memory.swap.max memory.events cpu.max cpu.stat pids.max pids.events; do
+            echo "== $f"; cat "$DIND_CGROUP/$f" 2>/dev/null || true
+          done
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v --remove-orphans || true
+
+  strict:
+    name: Strict per-runner limits (host rootless daemon, delegated cgroups)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+
+      - name: Allow unprivileged user namespaces on the CI host
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Delegate cgroup controllers to the user's systemd instance
+        run: |
+          set -euo pipefail
+          # The documented prerequisite for limits on a rootless daemon:
+          # https://rootlesscontaine.rs/getting-started/common/cgroup2/
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger "$USER"
+          uid="$(id -u)"
+          for _ in $(seq 60); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+          test -S "/run/user/$uid/bus"
+          controllers="$(cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers")"
+          echo "delegated controllers: $controllers"
+          for c in memory cpu pids; do
+            grep -qw "$c" <<<"$controllers" || { echo "::error::controller $c not delegated"; exit 1; }
+          done
+
+      - name: Install and start a rootless Docker daemon
+        run: |
+          set -euo pipefail
+          if ! command -v dockerd-rootless-setuptool.sh >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q uidmap docker-ce-rootless-extras
+          fi
+          uid="$(id -u)"
+          export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+          # --force: the CI host also runs a rootful daemon, which this
+          # job never uses.
+          dockerd-rootless-setuptool.sh install --force
+          sock="unix://$XDG_RUNTIME_DIR/docker.sock"
+          for _ in $(seq 60); do docker -H "$sock" info >/dev/null 2>&1 && break; sleep 1; done
+          docker -H "$sock" info --format '{{json .}}' | jq '{SecurityOptions, CgroupDriver, CgroupVersion, MemoryLimit, SwapLimit, CpuCfsQuota, PidsLimit, Warnings}'
+          echo "DOCKER_HOST=$sock" >> "$GITHUB_ENV"
+
+      - name: Run the strict limit tests
+        id: suite
+        run: |
+          set +e
+          INTEGRATION_REQUIRED=true INTEGRATION_RUNNER_IMAGE='' GOTOOLCHAIN=local \
+            go test -tags "integration limits" -count=1 -json -timeout 15m \
+            -run '^TestStrictLimitsEnforcedUnderLoad$' ./test/integration/... \
+            > "$RUNNER_TEMP/limits.json"
+          status=$?
+          set -e
+          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          jq -j 'select(.Action == "output") | .Output' "$RUNNER_TEMP/limits.json" || true
+          echo "go test exit code: $status"
+
+      - name: Summarise results (executed/passed/failed/skipped)
+        if: always() && steps.suite.outcome == 'success'
+        run: |
+          go run ./test/tools/testsummary \
+            -title "Strict per-runner limits (host rootless daemon)" \
+            -required=true \
+            -input "$RUNNER_TEMP/limits.json" \
+            -summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if go test failed
+        if: always() && steps.suite.outcome == 'success'
+        env:
+          EXIT_CODE: ${{ steps.suite.outputs.exit_code }}
+        run: |
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "::error::go test exited with status $EXIT_CODE"
+            exit 1
+          fi
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          journalctl --user -u docker --no-pager -n 200 2>/dev/null || true
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user status docker --no-pager || true
