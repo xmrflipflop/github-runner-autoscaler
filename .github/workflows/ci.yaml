@@ -55,6 +55,9 @@ jobs:
       - name: Promotion guard tests
         run: bash test/workflow/promote_test.sh
 
+      - name: Publish job-graph tests
+        run: python3 test/workflow/publish_graph_test.py
+
   build-image:
     name: Build controller image (no push)
     runs-on: ubuntu-latest

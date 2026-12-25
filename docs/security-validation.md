@@ -132,9 +132,10 @@ Each property is classified as:
 | Plaintext TCP Docker endpoints | unsupported (rejected) | `TestNewDockerClientRejectsPlaintextTCP` |
 | `verify.sh` detects misconfiguration | tested (stubbed docker); unverified on a real stack | `verify_test.sh` (46 cases) |
 | Image built once, scanned per platform, signed, attested and verified before promotion | configured, unverified | `publish.yaml` has not run since the rewrite |
-| Promotion guards (immutable tags, `latest` monotonicity, prereleases) | tested (script) | `test/workflow/promote_test.sh` (35 cases, incl. channel-namespaced `sha-edge-<sha>`) |
+| The exact signed candidate runs on native amd64 and arm64 before any consumer tag is written; a failed architecture leaves `latest` unchanged | configured, tested (job graph) | `publish.yaml` `native` job; `test/workflow/publish_graph_test.py` evaluates `promote`'s `if:` for every upstream result combination (fails against the previous post-promote layout) |
+| Promotion guards (immutable tags, `latest` monotonicity, prereleases) | tested (script) | `test/workflow/promote_test.sh` (42 cases, incl. channel-namespaced `sha-edge-<sha>`, drill versions, candidate binding) |
 | Edge and release publishes cannot race on one SHA tag | tested (script) | Separate namespaces `sha-<sha>` (release) and `sha-edge-<sha>` (edge); `test_edge_and_release_sha_tags_do_not_collide` |
-| Failed release publish recoverable without rebuild/re-sign | configured | `release-recovery.yaml` re-verifies the original candidate digest (`verify_recovered`) and re-promotes through the same guards |
+| Failed release publish recoverable without rebuild/re-sign | configured, tested (script) | `release-recovery.yaml` binds the original candidate to the release (tag -> commit, ancestry, per-platform OCI version/revision labels via `promote.sh verify-candidate`, signature/SBOM/provenance bound to the commit), runs `native`, re-promotes through the same guards; works after `main` advanced; drill procedure in `docs/operations.md` (not yet executed) |
 | Second controller sharing state directory and identity refused | tested (unit) | `TestAcquireInstanceLockIsExclusive` (flock on `controller.lock`, fail closed) |
 | Readiness drops when a dependency or reconciliation becomes unhealthy | tested (unit) | `TestReadinessIsComputed`, `TestReadyzEndpointStatus`, `TestReconciliationHealth` |
 | Anonymous GHCR pull of promoted tags | configured, unverified | Final step of `publish.yaml`; depends on the package staying public |

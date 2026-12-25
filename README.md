@@ -243,8 +243,11 @@ All images are multi-platform (`linux/amd64`, `linux/arm64`) and published to
    checks it contains exactly `linux/amd64` and `linux/arm64`, scans each
    platform with Trivy, signs it with Cosign (keyless, GitHub OIDC), attaches
    SPDX SBOM and build provenance attestations, verifies the signature and
-   attestations, and only then promotes the **same immutable digest** to the
-   consumer tags.
+   attestations, runs that exact candidate on native `linux/amd64` and
+   `linux/arm64` runners without registry credentials (`--version`,
+   `validate-config`, `preflight` against rootless DinD), and only then
+   promotes the **same immutable digest** to the consumer tags. A failed
+   architecture leaves every consumer tag, including `latest`, unchanged.
 
 ### Security properties
 
@@ -260,9 +263,15 @@ All images are multi-platform (`linux/amd64`, `linux/arm64`) and published to
 - Publishes are serialised per channel. Edge and release publishes of the
   same commit write different SHA tag namespaces, so they cannot race.
 - A failed release publish can be recovered with the **Release recovery**
-  workflow (`release-recovery.yaml`): it re-verifies the original signed
-  candidate digest and re-promotes it — no rebuild, no re-sign, immutable
-  tags never overwritten.
+  workflow (`release-recovery.yaml`), also after `main` has moved on: it
+  binds the original candidate to the requested release (the `v<version>`
+  tag must resolve to the release commit; both platforms' OCI version and
+  revision labels must match, which rejects edge candidates; signature,
+  SBOMs and provenance must name that commit), re-runs the native
+  architecture tests and re-promotes it — no rebuild, no re-sign, immutable
+  tags never overwritten. It is exercised with a disposable
+  `0.0.0-drill.<n>` prerelease (`release-drill.yaml`, see
+  [docs/operations.md](docs/operations.md#release-recovery-and-drills)).
 - All GitHub Actions are pinned to full commit SHAs; workflow permissions are
   least-privilege per job.
 - The final publish step verifies the promoted tags can be pulled and their

@@ -122,6 +122,51 @@ observing that log line.
 | Image pull failure | Provisioning fails closed; error logged; retried later |
 | Partial cleanup failure | Logged; retried on next reconcile; never deletes unmanaged resources |
 
+## Release recovery and drills
+
+When a release publish fails after its candidate was built, signed and
+attested (for example during promotion), recover it without rebuilding:
+Actions -> **Release recovery** -> Run workflow on `main`, with the release
+commit SHA, the candidate index digest from the failed run's summary
+("Digest") and the version. It works after `main` has moved on; every check
+runs before a consumer tag is written:
+
+- tag `v<version>` exists and resolves to the commit, which is in `main`'s
+  history;
+- the candidate holds exactly `linux/amd64` + `linux/arm64`, and each
+  platform's `org.opencontainers.image.version`/`.revision` labels equal the
+  version and commit (an edge candidate, labelled `dev`, is rejected);
+- the Cosign signature and SPDX SBOMs carry the `publish.yaml@refs/heads/main`
+  identity and workflow SHA `<commit>`; the provenance's source digest is
+  `<commit>`;
+- the candidate passes the native amd64/arm64 tests.
+
+Promotion scripts and guards come from the current `main`. A recovery and a
+normal release publish never run concurrently: both call `publish.yaml` with
+`channel: release`, which serialises on the `publish-image-release` group
+(the recovery caller takes no lock of its own).
+
+**Release drill** (exercise recovery with a disposable prerelease):
+
+1. On `main` at commit A, run **Release drill** with `drill_id` N. It creates
+   tag `v0.0.0-drill.N` at A (no GitHub Release, so Release Please ignores it)
+   and runs the full release pipeline. Drill versions are promoted only as
+   `0.0.0-drill.N`: never `latest`/`<major>`/`<major.minor>` and never
+   `sha-<A>`. Note the candidate digest D from the run summary.
+2. After `main` advances to B, run **Release recovery** with commit A, digest
+   D and version `0.0.0-drill.N`. Expect: no test/build/sign jobs,
+   `verify_recovered` and `native` pass, `promote` reports the
+   `0.0.0-drill.N` tag as an unchanged no-op (same digest), nothing else is
+   written.
+3. Negative: run it with commit A, version `0.0.0-drill.N` and the **edge**
+   index digest of A (`docker buildx imagetools inspect
+   ghcr.io/<repo>:sha-edge-<A>`). Expect `verify_recovered` to fail on the
+   OCI version label (`dev`), with `native` and `promote` skipped.
+4. Negative: run it with a version that has no tag (e.g. `0.0.0-drill.999999`).
+   Expect `prepare` to fail ("release tag ... does not exist").
+5. Clean up: `gh api -X DELETE repos/<repo>/git/refs/tags/v0.0.0-drill.N`.
+   The `0.0.0-drill.N` image tag can be deleted from the GHCR package page.
+
 ## Backups
 
 If `STATE_DIR` is used, back up the state directory (it contains only

@@ -12,9 +12,23 @@ name: Release recovery
 # publish.yaml (immutable tags are never overwritten, floating tags are
 # monotonic).
 #
-# Usage: Actions -> Release recovery -> Run workflow, with the commit SHA of
-# the failed release and the candidate digest reported by that run (its
-# "Digest" summary line, sha256:...).
+# Recovery works after main has moved on: it runs from the CURRENT main (its
+# scripts and guards), while everything about the candidate is checked
+# against the HISTORICAL release commit before any consumer tag is written:
+#   - tag v<version> exists and resolves to commit_sha, which is in main's
+#     history;
+#   - the candidate index holds exactly linux/amd64 + linux/arm64 and each
+#     platform's OCI labels are version=<version>, revision=<commit_sha>
+#     (an edge candidate, labelled version "dev", is rejected);
+#   - Cosign signature and SPDX SBOMs (index + platforms) carry the publish
+#     workflow identity on main and workflow SHA <commit_sha>; the build
+#     provenance's source digest is <commit_sha>;
+#   - the candidate runs on native amd64 and arm64 (publish.yaml `native`).
+#
+# Usage: Actions -> Release recovery -> Run workflow (on main), with the
+# commit SHA of the failed release, the candidate digest reported by that
+# run (its "Digest" summary line, sha256:...) and the release version.
+# Exercise it with release-drill.yaml (docs/operations.md, "Release drill").
 
 on:
   workflow_dispatch:
@@ -34,15 +48,32 @@ on:
 
 permissions: {}
 
-# Same per-channel concurrency group as publish.yaml so a recovery promotion
-# can never interleave with a normal release publish.
-concurrency:
-  group: publish-image-release
-  cancel-in-progress: false
+# No caller-level concurrency: publish.yaml serialises on
+# publish-image-<channel>, and both a normal release publish
+# (release-please.yaml) and a recovery call it with channel=release, so they
+# are mutually exclusive through that single group. Taking the same group
+# here as well made the caller and the reusable workflow wait on each other.
 
 jobs:
+  guard:
+    name: Require main
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Refuse to run outside main
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          # The signing identity publish.yaml checks is publish.yaml on main,
+          # and the promotion guards must be main's.
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::release recovery runs from main only (got $REF)"
+            exit 1
+          fi
+
   recover:
     name: Re-verify and promote the original candidate
+    needs: guard
     permissions:
       contents: read
       packages: write

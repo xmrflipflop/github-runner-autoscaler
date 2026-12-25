@@ -1,0 +1,74 @@
+name: Release drill
+
+# Disposable release used to exercise release recovery end to end (see
+# docs/operations.md, "Release drill"). It publishes the current main commit
+# through the real release pipeline (publish.yaml: tests, integration, build,
+# scan, sign, verify, native amd64/arm64, promote) as the SemVer prerelease
+# 0.0.0-drill.<drill_id>:
+#   - git tag v0.0.0-drill.<drill_id> is created at github.sha (no GitHub
+#     Release, so Release Please, which matches releases/tags against the
+#     manifest version, never sees it);
+#   - promote.sh gives drill versions ONLY the 0.0.0-drill.<drill_id> tag:
+#     never latest/<major>/<major.minor> and never sha-<sha>, which a real
+#     release of the same commit will use.
+# The run's summary reports the candidate digest that release-recovery.yaml
+# is then dispatched against after main has moved on.
+
+on:
+  workflow_dispatch:
+    inputs:
+      drill_id:
+        description: "Drill number N (creates tag v0.0.0-drill.N; must not exist yet)"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  tag:
+    name: Create drill tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Create v0.0.0-drill.<drill_id> at the triggering commit
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRILL_ID: ${{ inputs.drill_id }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          # The publish workflow's signing identity is publish.yaml on main.
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::release drills run from main only (got $REF)"
+            exit 1
+          fi
+          if [[ ! "$DRILL_ID" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            echo "::error::drill_id must be a positive integer (got '$DRILL_ID')"
+            exit 1
+          fi
+          version="0.0.0-drill.${DRILL_ID}"
+          # Fails (HTTP 422) if the tag already exists: drills are never reused.
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/v${version}" -f sha="$GITHUB_SHA" >/dev/null
+          echo "created tag v${version} at ${GITHUB_SHA}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish drill release
+    needs: tag
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/publish.yaml
+    with:
+      channel: release
+      version: ${{ needs.tag.outputs.version }}
+      tag: v${{ needs.tag.outputs.version }}
+      prerelease: true
+    secrets: inherit
