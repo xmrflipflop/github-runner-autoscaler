@@ -101,9 +101,30 @@ go mod verify
   completion messages resume an interrupted cleanup (idempotent retries).
   `failed->unknown|cleaning` re-attaches a container discovered for an
   ambiguous creation. `PhaseUnknown` exists for runners whose state cannot
-  be established; they are never resolved from container age/start time
-  and never removed by timers, only by GitHub job events or a confirmed
-  container exit.
+  be established; they are never resolved from container age/start time.
+- Readiness of a runner = GitHub REST runner status (`internal/github/runners.go`:
+  GET .../actions/runners?name=, exact match; installation token minted from
+  the App credentials, or the PAT). Identity existence is NOT readiness
+  (verified live: GenerateJitRunnerConfig creates the identity offline before
+  the process connects; the SDK's RunnerReference has only id/name/scale
+  set). `observeRunner` (unconfirmed provisioning + unknown, throttled 15s):
+  online&&!busy -> idle, busy -> running, absent/offline -> not-ready window
+  (`Runner.NotReadySince`), lookup error -> `LookupFailing`, nothing
+  inferred. `reapExpired` removes runners not-ready beyond
+  RUNNER_REGISTRATION_TIMEOUT only when the latest lookup succeeded
+  (`Tracker.NotReadyExpired`); with no status source the old
+  provisioning-only timeout applies and unknown runners are retained.
+- After a confirmed container removal without a job completion
+  (`Runner.Completed` set by handleJobCompleted), the identity is
+  deregistered via `DeregisterRunner` only if GetRunnerByName shows it in
+  this scale set (`gh.ErrRunnerNotOwned` otherwise); bounded retries in
+  `pendingDeregister`. E2E GitHub-side checks must run BEFORE harness
+  cleanup, which deregisters leftovers itself.
+- Readiness signals (`Controller.ReadinessDetails`): `docker` (latest Docker
+  op), `github_session` (polls via the `observedSession` listener-client
+  wrapper, stale after 3m), `event_loop` (heartbeat, stale after 3 ticks).
+- `controller.lock` (flock in STATE_DIR) only stops two processes on one
+  host sharing a state dir; it is NOT distributed ownership/leader election.
 - Runner names embed a UUID (`runner-<uuid>`) so they stay unique across
   controller restarts; an in-memory counter would collide with leftovers.
 - Each reconciliation tick (every 30s, independent of GitHub messages):
@@ -180,11 +201,36 @@ go mod verify
   provenance) -> `verify` (cosign verify / verify-attestation, gh
   attestation verify) -> `promote` (`.github/scripts/promote.sh`:
   `imagetools create` from the digest; then anonymous pull + verify).
-  No consumer tag exists before `promote`. After promote, `published`
-  (matrix ubuntu-24.04 / ubuntu-24.04-arm, no registry credentials) pulls
-  the digest anonymously, cosign-verifies signature + SPDX attestation and
-  runs `--version`, `validate-config` and `preflight` via the Compose
-  controller service against rootless DinD.
+  No consumer tag exists before `promote`. Before promote, `native` (matrix
+  ubuntu-24.04 / ubuntu-24.04-arm, NO registry credentials) pulls the exact
+  signed CANDIDATE digest anonymously, cosign-verifies signature + SPDX
+  attestation, checks `--version` names the commit and runs
+  `validate-config` + `preflight` via the Compose controller service on
+  rootless DinD. promote needs native and its `if:` requires
+  `needs.native.result == 'success'` on both paths, so a failed
+  architecture leaves latest and all consumer tags unchanged
+  (`test/workflow/publish_graph_test.py` evaluates the `if:` for every
+  upstream result combination; runs in CI lint and the publish validation
+  gate). The anonymous verify-tags/pull/cosign checks after promotion
+  remain in promote.
+- Release recovery (`release-recovery.yaml` -> publish.yaml `recovery=true`)
+  runs from main only (guard job) and works after main advanced: only in
+  recovery may commit_sha != github.sha; prepare requires tag `v<version>`
+  -> commit_sha (annotated tags dereferenced) and commit_sha an ancestor of
+  github.sha; verify_recovered runs `promote.sh verify-candidate IMAGE
+  DIGEST VERSION SHA` (exactly amd64+arm64; per-platform OCI
+  version/revision labels; rejects edge candidates labelled `dev`), then
+  signature + SPDX bound via `--certificate-github-workflow-sha` and
+  provenance `--source-digest`. prepare/verify_recovered/promote check out
+  github.sha (current main's scripts); only `native` checks out the
+  historical commit. release-recovery.yaml takes NO concurrency group (caller
+  and callee on the same group deadlocked); mutual exclusion with normal
+  releases is publish.yaml's `publish-image-<channel>` group.
+- `release-drill.yaml` (main only): tag `v0.0.0-drill.<n>` at github.sha (no
+  GitHub Release; release-please 17.13.1 only matches releases/tags equal
+  to the manifest version) + publish.yaml prerelease; promote.sh gives
+  `0.0.0-drill.<n>` ONLY its version tag. Procedure: docs/operations.md
+  "Release recovery and drills".
 - Promotion guards (tested by `test/workflow/promote_test.sh`): immutable
   `sha-<sha>`/`<version>` tags never move to a different digest (except
   `sha-<sha>` already built from the same commit by the other channel);

@@ -76,7 +76,7 @@ is never disabled and plaintext TCP is never accepted.
 
 | Variable | Default | Description |
 | - | - | - |
-| `RUNNER_REGISTRATION_TIMEOUT` | `5m` | Runners stuck provisioning beyond this are removed. |
+| `RUNNER_REGISTRATION_TIMEOUT` | `5m` | How long GitHub may report a provisioning or unknown runner as not connected (identity offline or absent) and not busy before it is removed and its identity deregistered. |
 | `RUNNER_IDLE_TIMEOUT` | `10m` | Idle runners beyond this are removed (scale-to-zero). |
 | `RUNNER_MAX_LIFETIME` | `6h` | Maximum runner lifetime. Running jobs are deferred, not killed. |
 | `SHUTDOWN_TIMEOUT` | `45s` | Graceful shutdown deadline for draining. |
@@ -154,7 +154,7 @@ The probe image is pulled first if absent, the probe is labelled
 | `LOG_FORMAT` | `json` | `json` (default) or `text`. Structured JSON by default. |
 | `METRICS_ADDR` | (empty) | When set, enables the metrics endpoint. Bind to loopback or a firewalled address; metrics are never published by default. |
 | `HEALTH_ADDR` | `127.0.0.1:8080` | Liveness/readiness endpoint address inside the controller's network namespace. |
-| `STATE_DIR` | (empty) | Directory for minimal reconciliation state. Empty means ephemeral mode. |
+| `STATE_DIR` | (empty) | Directory for minimal reconciliation state. Empty means ephemeral mode. Holds `controller.lock`, which only stops two controllers on the same host sharing this directory; it is not distributed scale set ownership or leader election (run one controller per scale set). |
 
 ## Validation commands
 

@@ -31,13 +31,14 @@ the controller's network namespace):
   merely because the process started.
 
 Readiness is **dynamic**, not a one-way latch: it is re-evaluated every two
-seconds from the controller's health inputs and drops back to 503 when a
-dependency or the reconciliation loop becomes unhealthy — specifically when
-the latest reconciliation pass failed (the pass calls Docker `ListManaged`,
-so a failing Docker dependency fails it) or when no successful pass has
-completed within three reconciliation intervals (the loop appears wedged).
-Readiness recovers automatically once passes succeed again. The response
-`details` map shows the individual conditions.
+seconds and is the startup gate AND three independent signals, each shown
+in the response `details` map and each recovering automatically:
+
+| Detail | Ready when |
+| - | - |
+| `docker` | The latest Docker operation succeeded. It drops when Docker reconciliation (`ListManaged`) fails and recovers on the next successful Docker operation (reconciliation, runner creation or removal), independent of GitHub message handling. |
+| `github_session` | The latest GitHub message-session poll succeeded and one succeeded within the last 3 minutes (a long poll returns within about a minute even without messages). |
+| `event_loop` | The single decision loop completed an iteration within three reconcile intervals (it ticks every 30s), i.e. it is not wedged. |
 
 An idle scale set is **not** unhealthy: readiness does not depend on job
 availability. Temporary GitHub outages do not cause restart loops; the
@@ -110,8 +111,9 @@ observing that log line.
 | Container start failure | Container ID retained; runner moved to cleaning and removed; capacity held until removal is confirmed; provisioning retried with backoff |
 | Container creation failure / lost API response | Capacity held; next reconcile finds the container by its runner-name label (tracked as unknown) or confirms it absent (capacity released) |
 | JIT configuration failure | No container exists; runner marked failed; capacity reconciliation retries from the last statistics on every tick (30s) with backoff |
-| Registration timeout | Runner with a container removed after `RUNNER_REGISTRATION_TIMEOUT` |
-| Unexpected runner exit | Detected on reconcile; container removed; capacity reclaimed after confirmed removal |
+| Runner never connects (failed registration, expired JIT configuration) | GitHub reports the identity offline or absent; the runner is never idle; after `RUNNER_REGISTRATION_TIMEOUT` of authoritative not-connected reports the container is removed and the identity deregistered. Lookup failures defer, never remove. |
+| Unknown runner after a restart | Resolved from GitHub's runner status: online+idle -> idle (then normal scale-down/timers), busy -> running (preserved), not connected beyond the timeout -> removed and deregistered |
+| Unexpected runner exit | Detected on reconcile; container removed; capacity reclaimed after confirmed removal; runner identity deregistered from GitHub |
 | Removal failure | Runner stays in cleaning (holding capacity); retried every tick with bounded per-runner backoff, also when the container is still running |
 | Daemon restart | Healthy running containers preserved; stale containers removed; autoscaling resumes |
 | Controller restart | State recovered from Docker ownership labels + persisted state; active jobs preserved |
