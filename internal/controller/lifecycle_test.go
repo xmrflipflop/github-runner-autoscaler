@@ -12,6 +12,7 @@ import (
 	"github.com/actions/scaleset"
 	"github.com/actions/scaleset/listener"
 	"github.com/docker/docker/api/types/container"
+	gh "github.com/xmrflipflop/github-runner-autoscaler/internal/github"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/reconcile"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/state"
 )
@@ -63,6 +64,9 @@ func TestRecoveredUnknownContainersHoldCapacity(t *testing.T) {
 // which idle-timeout or scale-down could remove a runner executing a job.
 func TestReconcileNeverResolvesUnknownFromStartTime(t *testing.T) {
 	c, fake := testController(t)
+	// No authoritative status source: only container data is available,
+	// which must never resolve an unknown runner.
+	c.SetRunnerRegistry(nil)
 	fake.startedAt = time.Now() // well within the idle timeout
 	fake.listResult = []container.Summary{
 		{ID: "cid-u", State: stateRunning, Labels: managedLabels("runner-u")},
@@ -469,35 +473,12 @@ func TestScaleAfterLoopStoppedFailsFast(t *testing.T) {
 	}
 }
 
-// --- Registration tracking (P1) -------------------------------------------
+// --- Registration readiness (identity existence is not readiness) ---------
 
-// neverRegistered is a RunnerRegistry fake that never confirms registration.
-type neverRegistered struct{}
-
-func (neverRegistered) RunnerRegistered(context.Context, string) (bool, error) { return false, nil }
-
-// flakyRegistry fails lookups until it starts confirming.
-type flakyRegistry struct {
-	confirm bool
-	calls   int
-}
-
-func (f *flakyRegistry) RunnerRegistered(context.Context, string) (bool, error) {
-	f.calls++
-	if !f.confirm {
-		return false, errors.New("github api unavailable")
-	}
-	return true, nil
-}
-
-// TestProvisionedRunnerWaitsForRegistrationConfirmation verifies that a
-// started container is not treated as registered: without an authoritative
-// GitHub confirmation the runner stays in provisioning and is not idle
-// capacity until confirmation arrives.
-func TestProvisionedRunnerWaitsForRegistrationConfirmation(t *testing.T) {
-	c, fake := testController(t)
-	c.SetRunnerRegistry(neverRegistered{})
-
+// provisionOne provisions a single runner for one assigned job and returns
+// its name and container ID.
+func provisionOne(t *testing.T, c *Controller, fake *fakeProvisioner) (string, string) {
+	t.Helper()
 	msg := &scaleset.RunnerScaleSetMessage{
 		MessageID:  1,
 		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
@@ -505,191 +486,281 @@ func TestProvisionedRunnerWaitsForRegistrationConfirmation(t *testing.T) {
 	if err := c.handleMessage(context.Background(), msg); err != nil {
 		t.Fatal(err)
 	}
-	var runnerName, containerID string
 	for name, id := range fake.created {
-		runnerName, containerID = name, id
+		return name, id
 	}
-	r, ok := c.tracker.Get(runnerName)
-	if !ok {
-		t.Fatal("runner must be tracked")
-	}
-	if r.Phase != reconcile.PhaseProvisioning {
-		t.Fatalf("phase = %s, want provisioning until GitHub confirms registration", r.Phase)
-	}
-	if r.Registered {
-		t.Fatal("container startup must not count as registration")
-	}
-	if r.ContainerID != containerID {
-		t.Fatalf("container = %s, want %s", r.ContainerID, containerID)
-	}
-	// It still holds physical capacity.
-	if c.tracker.Physical() != 1 {
-		t.Fatalf("physical = %d, want 1 (unconfirmed runners hold capacity)", c.tracker.Physical())
-	}
+	t.Fatal("no runner provisioned")
+	return "", ""
 }
 
-// TestRegistrationConfirmationTransitionsToIdle verifies the authoritative
-// path: once GitHub reports the runner registered, it becomes idle. The
-// flaky registry fails lookups until confirmation flips, so the first
-// provisioning attempt leaves the runner unconfirmed.
-func TestRegistrationConfirmationTransitionsToIdle(t *testing.T) {
-	c, fake := testController(t)
-	reg := &flakyRegistry{}
-	c.SetRunnerRegistry(reg)
-
-	msg := &scaleset.RunnerScaleSetMessage{
-		MessageID:  1,
-		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
-	}
-	if err := c.handleMessage(context.Background(), msg); err != nil {
-		t.Fatal(err)
-	}
-	var runnerName string
-	for name := range fake.created {
-		runnerName = name
-	}
-	r, _ := c.tracker.Get(runnerName)
-	if r.Phase != reconcile.PhaseProvisioning {
-		t.Fatalf("phase = %s, want provisioning while the lookup fails", r.Phase)
-	}
-
-	// GitHub now knows the runner: the next reconciliation confirms it.
-	reg.confirm = true
-	// The per-runner lookup throttle must not block the confirmation.
-	c.registrationChecks = map[string]time.Time{}
-	fake.listResult = []container.Summary{
-		{ID: "cid-" + runnerName, State: stateRunning, Labels: managedLabels(runnerName)},
+// observeNow runs a reconciliation pass that reports the given containers
+// as running, with the per-runner status throttle cleared.
+func observeNow(t *testing.T, c *Controller, fake *fakeProvisioner, running map[string]string) {
+	t.Helper()
+	c.statusChecks = map[string]time.Time{}
+	fake.listResult = nil
+	for name, id := range running {
+		fake.listResult = append(fake.listResult, container.Summary{ID: id, State: stateRunning, Labels: managedLabels(name)})
 	}
 	if err := c.reconcileDocker(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	r, _ = c.tracker.Get(runnerName)
-	if !r.Registered || r.Phase != reconcile.PhaseIdle {
-		t.Fatalf("registered runner = (registered=%t, phase=%s), want (true, idle)", r.Registered, r.Phase)
+}
+
+// TestOfflineIdentityIsNotReadiness is the regression test for treating a
+// runner identity's existence as registration: GenerateJitRunnerConfig
+// creates the identity (offline) before the runner connects, so an
+// existing-but-offline runner must stay unconfirmed provisioning, holding
+// capacity, and never become schedulable idle.
+func TestOfflineIdentityIsNotReadiness(t *testing.T) {
+	c, fake := testController(t)
+	c.SetRunnerRegistry(&fakeRegistry{def: offline})
+	name, id := provisionOne(t, c, fake)
+
+	for range 3 {
+		observeNow(t, c, fake, map[string]string{name: id})
+	}
+	r, _ := c.tracker.Get(name)
+	if r.Phase != reconcile.PhaseProvisioning || r.Registered {
+		t.Fatalf("offline identity = (phase %s, registered %t), want (provisioning, false)", r.Phase, r.Registered)
+	}
+	if c.tracker.IdleCount() != 0 {
+		t.Fatal("an offline runner must never count as idle capacity")
+	}
+	if c.tracker.Physical() != 1 {
+		t.Fatalf("physical = %d, want 1 (unconfirmed runners hold capacity)", c.tracker.Physical())
+	}
+	if r.NotReadySince.IsZero() {
+		t.Fatal("an authoritative offline observation must start the not-ready window")
 	}
 }
 
-// TestUnregisteredRunnerReapedAtTimeout verifies that a runner whose
-// container started but never registered with GitHub is removed once the
-// registration timeout expires, and that confirmed runners are never reaped.
-func TestUnregisteredRunnerReapedAtTimeout(t *testing.T) {
+// TestOnlineRunnerBecomesIdle verifies the authoritative path to idle.
+func TestOnlineRunnerBecomesIdle(t *testing.T) {
 	c, fake := testController(t)
-	c.SetRunnerRegistry(neverRegistered{})
+	reg := &fakeRegistry{def: offline}
+	c.SetRunnerRegistry(reg)
+	name, id := provisionOne(t, c, fake)
 
-	msg := &scaleset.RunnerScaleSetMessage{
-		MessageID:  1,
-		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
-	}
-	if err := c.handleMessage(context.Background(), msg); err != nil {
-		t.Fatal(err)
-	}
-	var runnerName string
-	for name := range fake.created {
-		runnerName = name
-	}
-
-	// Inside the timeout: nothing happens.
-	c.reapExpired(context.Background())
-	if len(fake.removed) != 0 {
-		t.Fatalf("runner reaped before the registration timeout: %v", fake.removed)
-	}
-
-	// Age the container start beyond the registration timeout.
-	c.tracker.AgeStart(runnerName, c.cfg.RunnerRegistrationTimeout+time.Minute)
-
-	c.reapExpired(context.Background())
-	if len(fake.removed) == 0 {
-		t.Fatal("unregistered runner must be removed at the registration timeout")
-	}
-	if _, ok := c.tracker.Get(runnerName); ok {
-		t.Fatal("record must be released after confirmed removal")
+	reg.set(name, onlineIdle)
+	observeNow(t, c, fake, map[string]string{name: id})
+	r, _ := c.tracker.Get(name)
+	if r.Phase != reconcile.PhaseIdle || !r.Registered || !r.NotReadySince.IsZero() {
+		t.Fatalf("online runner = (phase %s, registered %t, notReadySince %v), want (idle, true, zero)", r.Phase, r.Registered, r.NotReadySince)
 	}
 }
 
-// TestConfirmedRunnerIsNeverRegistrationReaped verifies the other half of
-// the guarantee: a runner GitHub confirmed as registered is never removed by
-// the registration timeout, however old its container is. Other timers may
-// still reap it (the idle timeout applies to idle runners), so this test
-// keeps the runner's idle clock fresh and ages only the registration
-// reference point.
-func TestConfirmedRunnerIsNeverRegistrationReaped(t *testing.T) {
+// TestBusyRunnerTrackedAsRunning verifies that a runner GitHub reports busy
+// is tracked as running (never idle), so scale-down and timers cannot
+// remove it while it executes a job.
+func TestBusyRunnerTrackedAsRunning(t *testing.T) {
 	c, fake := testController(t)
-	// The default registry fake confirms every runner.
+	reg := &fakeRegistry{def: offline}
+	c.SetRunnerRegistry(reg)
+	name, id := provisionOne(t, c, fake)
 
-	msg := &scaleset.RunnerScaleSetMessage{
-		MessageID:  1,
-		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	reg.set(name, onlineBusy)
+	observeNow(t, c, fake, map[string]string{name: id})
+	r, _ := c.tracker.Get(name)
+	if r.Phase != reconcile.PhaseRunning {
+		t.Fatalf("busy runner phase = %s, want running", r.Phase)
 	}
-	if err := c.handleMessage(context.Background(), msg); err != nil {
+	if err := c.scaleTo(context.Background(), 0); err != nil {
 		t.Fatal(err)
 	}
-	var runnerName string
-	for name := range fake.created {
-		runnerName = name
-	}
-	r, _ := c.tracker.Get(runnerName)
-	if !r.Registered {
-		t.Fatal("runner must be confirmed registered")
-	}
-
-	// Age only the container start (the registration-timeout reference)
-	// far beyond the registration timeout; keep the idle clock fresh by
-	// leaving StartedAt recent enough for the idle timeout.
-	c.tracker.AgeStart(runnerName, c.cfg.RunnerRegistrationTimeout+time.Minute)
+	c.tracker.AgeStart(name, 24*time.Hour)
+	c.tracker.AgeCreated(name, 24*time.Hour)
 	c.reapExpired(context.Background())
 	if len(fake.removed) != 0 {
-		t.Fatalf("confirmed runner must never be registration-reaped, removed: %v", fake.removed)
+		t.Fatalf("a busy runner must never be removed by scale-down or timers: %v", fake.removed)
+	}
+}
+
+// TestNotConnectedRunnerRemovedAndDeregistered verifies failed registration
+// cleanup: a runner GitHub reports not connected beyond the registration
+// timeout is removed and its identity deregistered; before the timeout it
+// is kept.
+func TestNotConnectedRunnerRemovedAndDeregistered(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status gh.RunnerStatus
+	}{
+		{"identity offline (container cannot connect)", offline},
+		{"identity absent (expired or removed JIT identity)", absent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, fake := testController(t)
+			reg := &fakeRegistry{def: tc.status}
+			c.SetRunnerRegistry(reg)
+			name, id := provisionOne(t, c, fake)
+			observeNow(t, c, fake, map[string]string{name: id})
+
+			c.reapExpired(context.Background())
+			if len(fake.removed) != 0 {
+				t.Fatalf("removed before the registration timeout: %v", fake.removed)
+			}
+			c.tracker.AgeNotReady(name, c.cfg.RunnerRegistrationTimeout+time.Minute)
+			c.reapExpired(context.Background())
+			if len(fake.removed) != 1 || fake.removed[0] != id {
+				t.Fatalf("removed = %v, want [%s]", fake.removed, id)
+			}
+			if _, ok := c.tracker.Get(name); ok {
+				t.Fatal("record must be released after confirmed removal")
+			}
+			if got := reg.deregs(); len(got) != 1 || got[0] != name {
+				t.Fatalf("deregistered = %v, want [%s]", got, name)
+			}
+		})
+	}
+}
+
+// TestLookupFailureNeverRemoves verifies the conservative fallback: while
+// GitHub status lookups fail, nothing is inferred and nothing is removed,
+// however old the last not-ready observation is.
+func TestLookupFailureNeverRemoves(t *testing.T) {
+	c, fake := testController(t)
+	reg := &fakeRegistry{def: offline}
+	c.SetRunnerRegistry(reg)
+	name, id := provisionOne(t, c, fake)
+	c.tracker.AgeNotReady(name, c.cfg.RunnerRegistrationTimeout+time.Minute)
+
+	reg.mu.Lock()
+	reg.err = errors.New("github api unavailable")
+	reg.mu.Unlock()
+	observeNow(t, c, fake, map[string]string{name: id})
+	c.tracker.AgeStart(name, 24*time.Hour)
+	c.reapExpired(context.Background())
+	if len(fake.removed) != 0 {
+		t.Fatalf("a runner must not be removed while status lookups fail: %v", fake.removed)
+	}
+	r, _ := c.tracker.Get(name)
+	if r.Phase != reconcile.PhaseProvisioning {
+		t.Fatalf("phase = %s, want provisioning (nothing inferred from a failed lookup)", r.Phase)
+	}
+
+	// Lookups recover and still report offline: the original window (not a
+	// new one) is already past the timeout.
+	reg.mu.Lock()
+	reg.err = nil
+	reg.mu.Unlock()
+	observeNow(t, c, fake, map[string]string{name: id})
+	c.reapExpired(context.Background())
+	if len(fake.removed) != 1 {
+		t.Fatalf("removed = %v, want the runner once lookups succeed again", fake.removed)
 	}
 }
 
 // TestJobStartedConfirmsRegistration verifies that a job event is
-// authoritative registration evidence even when the lookup provider never
-// confirms: the runner leaves the unconfirmed set.
+// authoritative registration evidence even while GitHub's status lookup
+// still reports the runner offline.
 func TestJobStartedConfirmsRegistration(t *testing.T) {
 	c, fake := testController(t)
-	c.SetRunnerRegistry(neverRegistered{})
+	c.SetRunnerRegistry(&fakeRegistry{def: offline})
+	name, _ := provisionOne(t, c, fake)
 
-	msg := &scaleset.RunnerScaleSetMessage{
-		MessageID:  1,
-		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
-	}
-	if err := c.handleMessage(context.Background(), msg); err != nil {
-		t.Fatal(err)
-	}
-	var runnerName string
-	for name := range fake.created {
-		runnerName = name
-	}
-	// The job cannot start on an unregistered runner in reality; deliver
-	// the event anyway to prove it is treated as authoritative evidence.
-	// The runner is unconfirmed and still provisioning (the lookup never
-	// confirms). GitHub cannot start a job on a runner it does not know, so
-	// the event is authoritative: it must resolve the runner into running
-	// rather than being rejected by the phase graph.
 	startMsg := &scaleset.RunnerScaleSetMessage{
 		MessageID:          2,
-		JobStartedMessages: []*scaleset.JobStarted{{RunnerName: runnerName, JobID: testJobID}},
+		JobStartedMessages: []*scaleset.JobStarted{{RunnerName: name, JobID: testJobID}},
 	}
 	if err := c.handleMessage(context.Background(), startMsg); err != nil {
 		t.Fatal(err)
 	}
-	r, _ := c.tracker.Get(runnerName)
-	if !r.Registered {
-		t.Fatal("a job event must count as registration evidence")
+	r, _ := c.tracker.Get(name)
+	if !r.Registered || r.Phase != reconcile.PhaseRunning {
+		t.Fatalf("runner = (registered %t, phase %s), want (true, running)", r.Registered, r.Phase)
 	}
-	if r.Phase != reconcile.PhaseRunning {
-		t.Fatalf("phase = %s, want running", r.Phase)
-	}
-	// With registration confirmed, the registration-timeout reaper must
-	// not remove the runner however old its container is. Age the creation
-	// and start times so the maximum-lifetime and idle timers (different
-	// guarantees) do not confound the assertion. The runner is executing a
-	// job, so the lifetime timer defers removal while running anyway.
-	c.tracker.AgeStart(runnerName, 24*time.Hour)
-	c.tracker.AgeCreated(runnerName, 24*time.Hour)
+	c.tracker.AgeNotReady(name, 24*time.Hour)
+	c.tracker.AgeStart(name, 24*time.Hour)
+	c.tracker.AgeCreated(name, 24*time.Hour)
 	c.reapExpired(context.Background())
-	if _, ok := c.tracker.Get(runnerName); !ok {
-		t.Fatal("registered runner must survive the registration-timeout reaper")
+	if _, ok := c.tracker.Get(name); !ok {
+		t.Fatal("a running runner must survive the not-ready reaper")
+	}
+}
+
+// --- Abandoned identity cleanup -------------------------------------------
+
+// TestJobCompletionDoesNotDeregister verifies that a runner removed after
+// its job completed is not deregistered by the controller: the ephemeral
+// runner deregisters itself.
+func TestJobCompletionDoesNotDeregister(t *testing.T) {
+	c, fake := testController(t)
+	reg := &fakeRegistry{def: onlineIdle}
+	c.SetRunnerRegistry(reg)
+	name, _ := provisionOne(t, c, fake)
+	msg := &scaleset.RunnerScaleSetMessage{
+		MessageID:            2,
+		JobStartedMessages:   []*scaleset.JobStarted{{RunnerName: name, JobID: testJobID}},
+		JobCompletedMessages: []*scaleset.JobCompleted{{RunnerName: name, JobID: testJobID, Result: "succeeded"}},
+	}
+	if err := c.handleMessage(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.removed) != 1 {
+		t.Fatalf("removed = %v, want the completed runner", fake.removed)
+	}
+	if got := reg.deregs(); len(got) != 0 {
+		t.Fatalf("completed runner must not be deregistered by the controller, got %v", got)
+	}
+}
+
+// TestUnexpectedTerminationDeregisters verifies that a runner whose
+// container exited without any job event is removed and its identity
+// deregistered.
+func TestUnexpectedTerminationDeregisters(t *testing.T) {
+	c, fake := testController(t)
+	reg := &fakeRegistry{def: onlineIdle}
+	c.SetRunnerRegistry(reg)
+	name, id := provisionOne(t, c, fake)
+	if r, _ := c.tracker.Get(name); r.Phase != reconcile.PhaseIdle {
+		t.Fatalf("phase = %s, want idle", r.Phase)
+	}
+	fake.listResult = []container.Summary{{ID: id, State: "exited", Labels: managedLabels(name)}}
+	if err := c.reconcileDocker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.removed) != 1 {
+		t.Fatalf("removed = %v, want the exited runner", fake.removed)
+	}
+	if got := reg.deregs(); len(got) != 1 || got[0] != name {
+		t.Fatalf("deregistered = %v, want [%s]", got, name)
+	}
+}
+
+// TestDeregistrationRetriesAndOwnership verifies bounded retries of a
+// failed deregistration and that identities owned by another scale set are
+// never retried.
+func TestDeregistrationRetriesAndOwnership(t *testing.T) {
+	c, fake := testController(t)
+	reg := &fakeRegistry{def: onlineIdle, deregErr: errors.New("github api unavailable")}
+	c.SetRunnerRegistry(reg)
+	name, _ := provisionOne(t, c, fake)
+	if err := c.scaleTo(context.Background(), 0); err != nil { // retire the surplus idle runner
+		t.Fatal(err)
+	}
+	if _, pending := c.pendingDeregister[name]; !pending {
+		t.Fatal("a failed deregistration must be retried")
+	}
+	reg.mu.Lock()
+	reg.deregErr = nil
+	reg.mu.Unlock()
+	st := c.pendingDeregister[name]
+	st.next = time.Time{}
+	c.pendingDeregister[name] = st
+	c.retryDeregistrations(context.Background())
+	if _, pending := c.pendingDeregister[name]; pending || len(reg.deregs()) != 1 {
+		t.Fatalf("retry must deregister the identity (pending=%v, deregistered=%v)", pending, reg.deregs())
+	}
+
+	c2, fake2 := testController(t)
+	reg2 := &fakeRegistry{def: onlineIdle, notOwned: true}
+	c2.SetRunnerRegistry(reg2)
+	name2, _ := provisionOne(t, c2, fake2)
+	if err := c2.scaleTo(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, pending := c2.pendingDeregister[name2]; pending {
+		t.Fatal("an identity owned by another scale set must not be retried")
 	}
 }
 
@@ -725,22 +796,221 @@ func TestPersistedIdleRecoversAsUnknown(t *testing.T) {
 	}
 }
 
-// --- Dynamic readiness (P1) ------------------------------------------------
-
-// TestReconciliationHealth verifies the staleness bound used by /readyz.
-func TestReconciliationHealth(t *testing.T) {
-	c, _ := testController(t)
-	if c.ReconciliationHealthy(time.Hour) {
-		t.Fatal("no reconciliation pass yet must be unhealthy")
+// recoverOne persists a record with the given phase and a running
+// container, then runs restart recovery.
+func recoverOne(t *testing.T, c *Controller, fake *fakeProvisioner, name, id string, phase state.Phase) {
+	t.Helper()
+	c.store.Upsert(state.RunnerRecord{
+		Name: name, ContainerID: id, Phase: phase,
+		StartedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+	})
+	fake.listResult = []container.Summary{{ID: id, State: stateRunning, Labels: managedLabels(name)}}
+	if err := c.recover(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	c.markReconciled()
-	if !c.ReconciliationHealthy(time.Hour) {
-		t.Fatal("a fresh pass must be healthy")
+	if r, _ := c.tracker.Get(name); r.Phase != reconcile.PhaseUnknown {
+		t.Fatalf("recovered phase = %s, want unknown", r.Phase)
+	}
+}
+
+// TestRestartWithWarmIdleRunnerScalesToZero verifies that a warm idle
+// runner recovered as unknown is resolved to idle from GitHub's status (not
+// from container age) and then retired by scale-to-zero, with its identity
+// deregistered.
+func TestRestartWithWarmIdleRunnerScalesToZero(t *testing.T) {
+	c, fake := testController(t)
+	reg := &fakeRegistry{def: onlineIdle}
+	c.SetRunnerRegistry(reg)
+	recoverOne(t, c, fake, "runner-warm", "cid-warm", state.PhaseIdle)
+	if c.tracker.Physical() != 1 {
+		t.Fatal("the unknown runner must hold capacity until resolved")
+	}
+
+	observeNow(t, c, fake, map[string]string{"runner-warm": "cid-warm"})
+	if r, _ := c.tracker.Get("runner-warm"); r.Phase != reconcile.PhaseIdle {
+		t.Fatalf("phase = %s, want idle (GitHub reports it online and idle)", r.Phase)
+	}
+	if err := c.scaleTo(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.removed) != 1 || fake.removed[0] != "cid-warm" || c.tracker.Physical() != 0 {
+		t.Fatalf("scale-to-zero after restart: removed=%v physical=%d", fake.removed, c.tracker.Physical())
+	}
+	if got := reg.deregs(); len(got) != 1 {
+		t.Fatalf("deregistered = %v, want the retired runner", got)
+	}
+}
+
+const (
+	runnerReg = "runner-reg"
+	cidReg    = "cid-reg"
+)
+
+// TestRestartDuringRegistration verifies a runner that was still
+// registering when the controller restarted: it is held as unknown while
+// GitHub reports it offline, becomes idle once online, and is removed (and
+// deregistered) if it never connects within the registration timeout.
+func TestRestartDuringRegistration(t *testing.T) {
+	t.Run("connects after restart", func(t *testing.T) {
+		c, fake := testController(t)
+		reg := &fakeRegistry{def: offline}
+		c.SetRunnerRegistry(reg)
+		recoverOne(t, c, fake, runnerReg, cidReg, state.PhaseProvisioning)
+		observeNow(t, c, fake, map[string]string{runnerReg: cidReg})
+		c.reapExpired(context.Background())
+		if r, _ := c.tracker.Get(runnerReg); r.Phase != reconcile.PhaseUnknown || len(fake.removed) != 0 {
+			t.Fatalf("offline after restart: phase=%s removed=%v, want unknown and kept", r.Phase, fake.removed)
+		}
+		reg.set(runnerReg, onlineIdle)
+		observeNow(t, c, fake, map[string]string{runnerReg: cidReg})
+		if r, _ := c.tracker.Get(runnerReg); r.Phase != reconcile.PhaseIdle {
+			t.Fatalf("phase = %s, want idle once online", r.Phase)
+		}
+	})
+	t.Run("never connects", func(t *testing.T) {
+		c, fake := testController(t)
+		reg := &fakeRegistry{def: offline}
+		c.SetRunnerRegistry(reg)
+		recoverOne(t, c, fake, runnerReg, cidReg, state.PhaseProvisioning)
+		observeNow(t, c, fake, map[string]string{runnerReg: cidReg})
+		c.tracker.AgeNotReady(runnerReg, c.cfg.RunnerRegistrationTimeout+time.Minute)
+		c.reapExpired(context.Background())
+		if len(fake.removed) != 1 || len(reg.deregs()) != 1 {
+			t.Fatalf("removed=%v deregistered=%v, want the runner removed and deregistered", fake.removed, reg.deregs())
+		}
+	})
+}
+
+// TestUnknownBusyRunnerIsPreserved verifies that an unknown runner GitHub
+// reports busy is never terminated: it becomes running and survives every
+// timer.
+func TestUnknownBusyRunnerIsPreserved(t *testing.T) {
+	c, fake := testController(t)
+	c.SetRunnerRegistry(&fakeRegistry{def: onlineBusy})
+	recoverOne(t, c, fake, "runner-busy", "cid-busy", state.PhaseIdle)
+	observeNow(t, c, fake, map[string]string{"runner-busy": "cid-busy"})
+	if r, _ := c.tracker.Get("runner-busy"); r.Phase != reconcile.PhaseRunning {
+		t.Fatalf("phase = %s, want running", r.Phase)
+	}
+	if err := c.scaleTo(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	c.tracker.AgeStart("runner-busy", 24*time.Hour)
+	c.reapExpired(context.Background())
+	if len(fake.removed) != 0 {
+		t.Fatalf("a busy runner must never be removed: %v", fake.removed)
+	}
+}
+
+// TestUnknownWithoutStatusSourceIsRetained verifies that without an
+// authoritative status source an unknown runner is never resolved or
+// removed by inference.
+func TestUnknownWithoutStatusSourceIsRetained(t *testing.T) {
+	c, fake := testController(t)
+	c.SetRunnerRegistry(nil)
+	recoverOne(t, c, fake, "runner-u", "cid-u", state.PhaseIdle)
+	observeNow(t, c, fake, map[string]string{"runner-u": "cid-u"})
+	c.tracker.AgeStart("runner-u", 24*time.Hour)
+	c.tracker.AgeCreated("runner-u", 24*time.Hour)
+	c.reapExpired(context.Background())
+	if r, _ := c.tracker.Get("runner-u"); r.Phase != reconcile.PhaseUnknown || len(fake.removed) != 0 {
+		t.Fatalf("phase=%s removed=%v, want unknown and retained", r.Phase, fake.removed)
+	}
+}
+
+// --- Readiness signals ----------------------------------------------------
+
+// TestReadinessDetails verifies the independent readiness signals: Docker
+// drops on a failed Docker reconciliation and recovers on the next
+// successful Docker operation; the GitHub session drops on a failed or
+// stale poll; the event loop drops when it stops iterating.
+func TestReadinessDetails(t *testing.T) {
+	c, fake := testController(t)
+	d := c.ReadinessDetails()
+	if d[ReadyDocker] || d[ReadyGitHubSession] || d[ReadyEventLoop] {
+		t.Fatalf("nothing has run yet, every signal must be false: %v", d)
+	}
+
+	if err := c.reconcileDocker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !c.ReadinessDetails()[ReadyDocker] {
+		t.Fatal("a successful Docker reconciliation must mark Docker ready")
+	}
+	fake.listErr = errors.New("docker daemon unreachable")
+	if err := c.reconcileDocker(context.Background()); err == nil {
+		t.Fatal("expected a reconciliation error")
+	}
+	if c.ReadinessDetails()[ReadyDocker] {
+		t.Fatal("a failed Docker reconciliation must mark Docker not ready")
+	}
+	fake.listErr = nil
+	if _, _ = provisionOne(t, c, fake); !c.ReadinessDetails()[ReadyDocker] {
+		t.Fatal("a successful Docker operation must restore Docker readiness")
+	}
+
+	c.recordSessionPoll(nil)
+	if !c.ReadinessDetails()[ReadyGitHubSession] {
+		t.Fatal("a successful poll must mark the session ready")
+	}
+	c.recordSessionPoll(errors.New("session expired"))
+	if c.ReadinessDetails()[ReadyGitHubSession] {
+		t.Fatal("a failed poll must mark the session not ready")
+	}
+	c.recordSessionPoll(nil)
+	c.mu.Lock()
+	c.sessionLastOK = time.Now().Add(-2 * sessionStaleAfter)
+	c.mu.Unlock()
+	if c.ReadinessDetails()[ReadyGitHubSession] {
+		t.Fatal("a stale session must be not ready")
+	}
+
+	c.beat()
+	if !c.ReadinessDetails()[ReadyEventLoop] {
+		t.Fatal("a fresh heartbeat must mark the event loop ready")
 	}
 	c.mu.Lock()
-	c.lastReconcil = time.Now().Add(-2 * time.Hour)
+	c.loopHeartbeat = time.Now().Add(-4 * c.reconcileInterval)
 	c.mu.Unlock()
-	if c.ReconciliationHealthy(time.Hour) {
-		t.Fatal("a stale pass must be unhealthy")
+	if c.ReadinessDetails()[ReadyEventLoop] {
+		t.Fatal("a stale event loop must be not ready")
 	}
+}
+
+// TestObservedSessionRecordsPolls verifies that every message-session poll
+// feeds the session readiness signal, except shutdown cancellation.
+func TestObservedSessionRecordsPolls(t *testing.T) {
+	c, _ := testController(t)
+	fs := &fakeSession{}
+	s := &observedSession{Client: fs, ctrl: c}
+	if _, err := s.GetMessage(context.Background(), 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !c.ReadinessDetails()[ReadyGitHubSession] {
+		t.Fatal("successful poll must be recorded")
+	}
+	fs.err = errors.New("unauthorized")
+	_, _ = s.GetMessage(context.Background(), 0, 1)
+	if c.ReadinessDetails()[ReadyGitHubSession] {
+		t.Fatal("failed poll must be recorded")
+	}
+	c.recordSessionPoll(nil)
+	fs.err = context.Canceled
+	_, _ = s.GetMessage(context.Background(), 0, 1)
+	if !c.ReadinessDetails()[ReadyGitHubSession] {
+		t.Fatal("cancellation is not a session failure")
+	}
+}
+
+type fakeSession struct{ err error }
+
+func (f *fakeSession) GetMessage(context.Context, int, int) (*scaleset.RunnerScaleSetMessage, error) {
+	return nil, f.err
+}
+func (f *fakeSession) DeleteMessage(context.Context, int) error { return nil }
+func (f *fakeSession) AcquireJobs(context.Context, []int64) ([]int64, error) {
+	return nil, nil
+}
+func (f *fakeSession) Session() scaleset.RunnerScaleSetSession {
+	return scaleset.RunnerScaleSetSession{}
 }

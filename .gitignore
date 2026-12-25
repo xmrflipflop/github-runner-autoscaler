@@ -24,3 +24,6 @@ go.work.sum
 
 # Agent scratch files
 /.agents_tmp/
+
+# Agent worktrees
+/.claude/

@@ -12,6 +12,7 @@ import (
 	"github.com/actions/scaleset"
 	"github.com/docker/docker/api/types/container"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
+	gh "github.com/xmrflipflop/github-runner-autoscaler/internal/github"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/reconcile"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/security"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/state"
@@ -192,10 +193,10 @@ func testController(t *testing.T) (*Controller, *fakeProvisioner) {
 	fake := newFake()
 	c := New(cfg, nil, fake, store, registry, logger, telemetry.New())
 	c.SetJITProvider(fakeJIT{})
-	// Confirm registration immediately by default: provisioning tracks new
-	// containers as unconfirmed until GitHub reports them registered; tests
-	// that exercise the unconfirmed path override this fake.
-	c.SetRunnerRegistry(allRegistered{})
+	// GitHub reports every runner online and idle by default, so a new
+	// runner is confirmed on its first status check; tests that exercise
+	// the unconfirmed, offline or busy paths override this fake.
+	c.SetRunnerRegistry(&fakeRegistry{def: onlineIdle})
 	c.scaleSetID = 1
 	return c, fake
 }
@@ -206,10 +207,68 @@ func (fakeJIT) GenerateJITConfig(_ context.Context, _ int, name string) (string,
 	return "jit-config-for-" + name, nil
 }
 
-// allRegistered is a RunnerRegistry fake confirming every runner.
-type allRegistered struct{}
+// Runner status fixtures for fakeRegistry.
+var (
+	onlineIdle = gh.RunnerStatus{Exists: true, ID: 7, Online: true}
+	onlineBusy = gh.RunnerStatus{Exists: true, ID: 7, Online: true, Busy: true}
+	offline    = gh.RunnerStatus{Exists: true, ID: 7} // identity created by the JIT config, process not connected
+	absent     = gh.RunnerStatus{}
+)
 
-func (allRegistered) RunnerRegistered(context.Context, string) (bool, error) { return true, nil }
+// fakeRegistry is a RunnerRegistry fake: per-runner status (def for
+// runners without an entry), an optional lookup error, and a record of
+// deregistrations.
+type fakeRegistry struct {
+	mu           sync.Mutex
+	def          gh.RunnerStatus
+	status       map[string]gh.RunnerStatus
+	err          error
+	calls        int
+	deregErr     error
+	notOwned     bool
+	deregistered []string
+}
+
+func (f *fakeRegistry) RunnerStatus(_ context.Context, name string) (gh.RunnerStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.err != nil {
+		return gh.RunnerStatus{}, f.err
+	}
+	if st, ok := f.status[name]; ok {
+		return st, nil
+	}
+	return f.def, nil
+}
+
+func (f *fakeRegistry) set(name string, st gh.RunnerStatus) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.status == nil {
+		f.status = map[string]gh.RunnerStatus{}
+	}
+	f.status[name] = st
+}
+
+func (f *fakeRegistry) DeregisterRunner(_ context.Context, name string, _ int) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deregErr != nil {
+		return false, f.deregErr
+	}
+	if f.notOwned {
+		return false, gh.ErrRunnerNotOwned
+	}
+	f.deregistered = append(f.deregistered, name)
+	return true, nil
+}
+
+func (f *fakeRegistry) deregs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.deregistered...)
+}
 
 func TestScaleToZeroWhenIdle(t *testing.T) {
 	c, fake := testController(t)

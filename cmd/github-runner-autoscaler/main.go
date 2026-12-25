@@ -166,12 +166,11 @@ func cmdRun(args []string) int {
 	}()
 
 	// Dynamic readiness is re-evaluated on every health tick: /readyz is 503
-	// until the startup sequence completed AND the latest reconciliation
-	// pass succeeded AND the pass is fresh (the event loop reconciles every
-	// 30s; three missed intervals mean the loop is wedged). reconcileDocker
-	// calls ListManaged, so a failing Docker dependency fails the pass and
-	// drops readiness; readiness recovers automatically once passes
-	// succeed again.
+	// until the startup sequence completed AND every independent signal
+	// holds: the latest Docker operation succeeded, the GitHub message
+	// session polled successfully recently, and the event loop is not
+	// stale (see Controller.ReadinessDetails). Each signal recovers
+	// automatically.
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -181,11 +180,10 @@ func cmdRun(args []string) int {
 				healthChecker.SetReady(false)
 				return
 			case <-ticker.C:
-				started := ctrl.Ready()
-				fresh := ctrl.ReconciliationHealthy(3 * ctrl.ReconcileInterval())
-				healthChecker.SetReady(started)
-				healthChecker.SetDetail("docker", fresh)
-				healthChecker.SetDetail("reconciliation", fresh)
+				healthChecker.SetReady(ctrl.Ready())
+				for name, ok := range ctrl.ReadinessDetails() {
+					healthChecker.SetDetail(name, ok)
+				}
 			}
 		}
 	}()
