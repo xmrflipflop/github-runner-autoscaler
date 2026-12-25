@@ -251,11 +251,13 @@ const strictProbeScript = `
 if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
   echo "cgroup=v2"
   [ -r /sys/fs/cgroup/memory.max ] && echo "memory=$(cat /sys/fs/cgroup/memory.max)"
+  [ -r /sys/fs/cgroup/memory.swap.max ] && echo "swap=$(cat /sys/fs/cgroup/memory.swap.max)"
   [ -r /sys/fs/cgroup/cpu.max ] && echo "cpu=$(cat /sys/fs/cgroup/cpu.max)"
   [ -r /sys/fs/cgroup/pids.max ] && echo "pids=$(cat /sys/fs/cgroup/pids.max)"
 else
   echo "cgroup=v1"
   [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ] && echo "memory=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes)"
+  [ -r /sys/fs/cgroup/memory/memory.memsw.limit_in_bytes ] && echo "memsw=$(cat /sys/fs/cgroup/memory/memory.memsw.limit_in_bytes)"
   if [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then
     echo "cpu=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us) $(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)"
   fi
@@ -376,6 +378,17 @@ func checkEffectiveLimits(want container.Resources, probeOutput string) error {
 			problems = append(problems, fmt.Sprintf("memory limit not enforced (requested %d bytes, effective %q)", want.Memory, v))
 		} else if n, err := strconv.ParseInt(v, 10, 64); err != nil || n != want.Memory {
 			problems = append(problems, fmt.Sprintf("memory limit mismatch (requested %d bytes, effective %q)", want.Memory, v))
+		}
+	}
+	if want.Memory > 0 && want.MemorySwap == want.Memory {
+		// No swap: cgroup v2 reports the swap allowance alone (must be 0),
+		// v1 the memory+swap total (must equal the memory limit).
+		key, expect := "swap", "0"
+		if got["cgroup"] == "v1" {
+			key, expect = "memsw", strconv.FormatInt(want.Memory, 10)
+		}
+		if v := got[key]; v != expect {
+			problems = append(problems, fmt.Sprintf("swap limit not enforced (requested no swap, effective %s=%q)", key, v))
 		}
 	}
 	if want.NanoCPUs > 0 {
@@ -640,8 +653,8 @@ func (p *Provisioner) RunnerHostConfig() *container.HostConfig {
 		SecurityOpt:    []string{"no-new-privileges:true"},
 		NetworkMode:    container.NetworkMode("bridge"),
 		IpcMode:        container.IpcMode("private"),
-		PidMode:        container.PidMode("private"),
-		ReadonlyRootfs: false, // the official runner requires writable registration and execution paths
+		PidMode:        container.PidMode(""), // new private PID namespace; the daemon rejects "private"
+		ReadonlyRootfs: false,                 // the official runner requires writable registration and execution paths
 		RestartPolicy:  container.RestartPolicy{Name: "no"},
 		PortBindings:   nat.PortMap{},
 		Binds:          []string{},
@@ -661,10 +674,15 @@ func (p *Provisioner) RunnerHostConfig() *container.HostConfig {
 		hc.Resources = container.Resources{}
 	} else {
 		pids := p.cfg.RunnerPIDsLimit
+		memory := p.cfg.RunnerMemoryMiB * 1024 * 1024
 		hc.Resources = container.Resources{
-			Memory:    p.cfg.RunnerMemoryMiB * 1024 * 1024,
-			NanoCPUs:  p.cfg.RunnerNanoCPUs,
-			PidsLimit: &pids,
+			Memory: memory,
+			// MemorySwap is the memory+swap total. Left unset, Docker
+			// allows swap equal to the memory limit, doubling the
+			// effective budget; equal to Memory, the runner gets no swap.
+			MemorySwap: memory,
+			NanoCPUs:   p.cfg.RunnerNanoCPUs,
+			PidsLimit:  &pids,
 		}
 	}
 	return hc

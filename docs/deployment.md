@@ -23,6 +23,7 @@ cap_drop: [ALL]
 security_opt: ["no-new-privileges:true"]
 restart: unless-stopped
 mem_limit: 512m
+memswap_limit: 512m
 cpus: 1.0
 pids_limit: 128
 stop_grace_period: 60s

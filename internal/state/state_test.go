@@ -108,3 +108,36 @@ func TestFlushOnlyWhenDirty(t *testing.T) {
 		t.Fatal("flush without changes should not write")
 	}
 }
+
+func TestAcquireInstanceLockIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	release, err := AcquireInstanceLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second controller sharing the state directory must fail closed.
+	if _, err := AcquireInstanceLock(dir); err == nil {
+		release()
+		t.Fatal("a second instance must be refused while the lock is held")
+	}
+	release()
+	// After release the lock is available again.
+	release2, err := AcquireInstanceLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release2()
+}
+
+func TestAcquireInstanceLockEphemeralIsNoop(t *testing.T) {
+	release, err := AcquireInstanceLock("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	release2, err := AcquireInstanceLock("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release2()
+}

@@ -89,8 +89,10 @@ is **not** a hostile multi-tenant sandbox.
 
 - Docker Engine with Compose v2 on the deployment host.
 - A GitHub App with:
-  - **Repository permissions:** *Administration: Read & write*, *Self-hosted
-    scale sets: Read & write*.
+  - **Repository-level scale sets:** repository permission *Administration:
+    Read & write* (*Metadata: Read-only* is granted automatically).
+  - **Organisation-level scale sets:** organisation permission *Self-hosted
+    runners: Read & write*.
   - Installed on the target repository or organisation.
 - The App private key (PEM) available to save into the deployment directory.
 
@@ -132,8 +134,10 @@ services are required.
 ## GitHub App setup
 
 1. Create a GitHub App (Settings → Developer settings → GitHub Apps).
-2. Set repository permissions: *Administration: Read & write* and *Self-hosted
-   scale sets: Read & write* (see [docs/authentication.md](docs/authentication.md)).
+2. Set permissions (see [docs/authentication.md](docs/authentication.md)):
+   repository permission *Administration: Read & write* for repository-level
+   scale sets, or organisation permission *Self-hosted runners: Read & write*
+   for organisation-level scale sets.
 3. Generate a private key and download the PEM.
 4. Install the App on the target repository or organisation and note the
    installation ID and client ID.
@@ -215,7 +219,8 @@ Git tags are created.
 | Tag | Meaning | Updated by |
 | - | - | - |
 | `edge` | Latest successfully validated build from `main`. | `edge.yaml` (push to main) |
-| `sha-<full-commit-sha>` | Traceable development build. | `edge.yaml` and release publishes |
+| `sha-<full-commit-sha>` | Traceable **release** build of a commit. | Release publishes |
+| `sha-edge-<full-commit-sha>` | Traceable **edge** build of a commit (separate namespace so edge and release publishes of the same commit cannot race on one tag). | `edge.yaml` |
 | `latest` | Latest successfully validated **stable** release. | Release publish (stable only) |
 | `0.1.0`, `0.1`, `0` | Semantic version tags. | Release publish |
 
@@ -248,11 +253,16 @@ All images are multi-platform (`linux/amd64`, `linux/arm64`) and published to
   branches.
 - No consumer tag exists before every validation, signing and verification
   step succeeds; any failure leaves the previous tags untouched.
-- Immutable tags (`sha-<sha>`, `<version>`) are never moved to a different
-  digest; `latest`, `<major>` and `<major.minor>` are never moved to an older
-  version; pre-releases get only their exact version tag. These guards are
-  covered by `test/workflow/promote_test.sh`.
-- Publishes are serialised per channel.
+- Immutable tags (`sha-<sha>`, `sha-edge-<sha>`, `<version>`) are never moved
+  to a different digest; `latest`, `<major>` and `<major.minor>` are never
+  moved to an older version; pre-releases get only their exact version tag.
+  These guards are covered by `test/workflow/promote_test.sh`.
+- Publishes are serialised per channel. Edge and release publishes of the
+  same commit write different SHA tag namespaces, so they cannot race.
+- A failed release publish can be recovered with the **Release recovery**
+  workflow (`release-recovery.yaml`): it re-verifies the original signed
+  candidate digest and re-promotes it — no rebuild, no re-sign, immutable
+  tags never overwritten.
 - All GitHub Actions are pinned to full commit SHAs; workflow permissions are
   least-privilege per job.
 - The final publish step verifies the promoted tags can be pulled and their

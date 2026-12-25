@@ -97,6 +97,16 @@ type Runner struct {
 	Phase       Phase
 	CreatedAt   time.Time
 	StartedAt   time.Time // when the container started running
+	// Registered reports whether GitHub authoritatively confirmed the runner
+	// registered (a registration lookup or a job event). Container startup
+	// is NOT registration proof: unregistered runners are reaped by the
+	// registration timeout.
+	Registered bool
+	// ExitObservedAt records when reconciliation first observed the runner's
+	// container exited while the runner was tracked as running. It bounds how
+	// long a missing GitHub completion event defers cleanup (see
+	// ObserveExit/ExitGraceExpired). Zero means no exit was observed.
+	ExitObservedAt time.Time
 }
 
 // CapacityPolicy computes desired runner capacity from authoritative GitHub
@@ -224,7 +234,12 @@ func (t *Tracker) SetContainer(name, containerID string, startedAt time.Time) er
 }
 
 // MarkRunning transitions a runner to running and records the job it
-// executes, atomically.
+// executes, atomically. A job event is authoritative registration evidence
+// (GitHub cannot start a job on a runner it does not know), so the runner is
+// marked registered. A runner still in the provisioning phase (its container
+// started but registration was never confirmed) is first resolved through
+// the unknown phase: the event proves GitHub knows the runner, but the
+// pre-registration phase was ambiguous, so unknown is the safe intermediate.
 func (t *Tracker) MarkRunning(name, jobID string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -232,12 +247,101 @@ func (t *Tracker) MarkRunning(name, jobID string) error {
 	if !ok {
 		return fmt.Errorf("runner %q not tracked", name)
 	}
+	if r.Phase == PhaseProvisioning && !r.Registered {
+		if err := Transition(r.Phase, PhaseUnknown); err != nil {
+			return err
+		}
+		r.Phase = PhaseUnknown
+	}
 	if err := Transition(r.Phase, PhaseRunning); err != nil {
 		return err
 	}
 	r.Phase = PhaseRunning
 	r.JobID = jobID
+	r.Registered = true
 	return nil
+}
+
+// MarkRegistered records that GitHub authoritatively confirmed the runner
+// registered. It is idempotent.
+func (t *Tracker) MarkRegistered(name string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.runners[name]
+	if !ok {
+		return fmt.Errorf("runner %q not tracked", name)
+	}
+	r.Registered = true
+	return nil
+}
+
+// ObserveExit records that reconciliation saw the runner's container in a
+// non-running state while the runner was tracked as running. The first
+// observation stamps ExitObservedAt; later observations keep the original
+// stamp so the grace deadline cannot be extended. It reports whether the
+// bounded grace has expired and the runner must be cleaned up even though
+// no GitHub completion event arrived. Runners not tracked as running are
+// never stamped here (other phases resolve exits through their own paths).
+func (t *Tracker) ObserveExit(name string, now time.Time) (firstObserved bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.runners[name]
+	if !ok || r.Phase != PhaseRunning {
+		return false
+	}
+	if r.ExitObservedAt.IsZero() {
+		r.ExitObservedAt = now
+		return true
+	}
+	return false
+}
+
+// ExitGraceExpired reports whether a runner whose container exit was
+// observed has waited beyond the given grace window without a GitHub
+// completion event. Runners with no observed exit are never expired.
+func (t *Tracker) ExitGraceExpired(name string, grace time.Duration, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.runners[name]
+	if !ok || r.ExitObservedAt.IsZero() {
+		return false
+	}
+	return now.Sub(r.ExitObservedAt) > grace
+}
+
+// AgeExitObservation ages a runner's recorded container-exit observation
+// back by d. It exists so tests of the bounded exited-container recovery can
+// simulate the passage of time without sleeping; production code never ages
+// observations. It is a no-op when the runner is not tracked or has no
+// recorded exit.
+func (t *Tracker) AgeExitObservation(name string, d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.runners[name]; ok && !r.ExitObservedAt.IsZero() {
+		r.ExitObservedAt = r.ExitObservedAt.Add(-d)
+	}
+}
+
+// AgeStart ages a runner's recorded container start back by d. It exists so
+// tests can simulate runners that started long ago without sleeping;
+// production code never ages records. It is a no-op when the runner is not
+// tracked.
+func (t *Tracker) AgeStart(name string, d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.runners[name]; ok && !r.StartedAt.IsZero() {
+		r.StartedAt = r.StartedAt.Add(-d)
+	}
+}
+
+// AgeCreated ages a runner's record creation time back by d (see AgeStart
+// for why this exists). It is a no-op when the runner is not tracked.
+func (t *Tracker) AgeCreated(name string, d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.runners[name]; ok {
+		r.CreatedAt = r.CreatedAt.Add(-d)
+	}
 }
 
 // Move transitions a runner, validating the phase graph.
@@ -389,16 +493,40 @@ func (t *Tracker) ExpireLifetime(maxLifetime time.Duration, now time.Time) []str
 	return out
 }
 
-// RegistrationTimeoutExceeded returns names of runners stuck in provisioning
-// beyond the registration timeout.
+// RegistrationTimeoutExceeded returns names of runners that started a
+// container but were never authoritatively confirmed as registered with
+// GitHub beyond the registration timeout. A running container is NOT
+// proof of registration: the runner process may have failed to register
+// (bad JIT config, network failure, image mismatch). Runners already
+// confirmed registered (a GitHub lookup or a job event) are never returned.
+// Runners in terminal phases (cleaning, failed) and unknown runners are
+// excluded: unknown runners are never resolved by inference (their state
+// requires a GitHub job event or a confirmed container exit).
 func (t *Tracker) RegistrationTimeoutExceeded(timeout time.Duration, now time.Time) []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var out []string
 	for _, r := range t.runners {
-		if r.Phase == PhaseProvisioning && !r.CreatedAt.IsZero() && now.Sub(r.CreatedAt) > timeout {
-			out = append(out, r.Name)
+		if r.Registered {
+			continue
 		}
+		switch r.Phase {
+		case PhaseProvisioning, PhaseIdle:
+			// These phases assert the runner is usable; without registration
+			// confirmation that assertion is unverified.
+		default:
+			continue
+		}
+		// The deadline runs from container start when known, otherwise
+		// from record creation.
+		ref := r.CreatedAt
+		if !r.StartedAt.IsZero() {
+			ref = r.StartedAt
+		}
+		if ref.IsZero() || now.Sub(ref) <= timeout {
+			continue
+		}
+		out = append(out, r.Name)
 	}
 	sort.Strings(out)
 	return out

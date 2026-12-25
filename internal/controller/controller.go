@@ -46,22 +46,40 @@ type JITConfigProvider interface {
 	GenerateJITConfig(ctx context.Context, scaleSetID int, runnerName string) (string, error)
 }
 
+// RunnerRegistry is the authoritative GitHub-side view of runner
+// registration. A Docker container start is not proof that the runner
+// registered with GitHub (the runner process may fail to register), so the
+// controller confirms registration through this lookup and reaps runners
+// that never confirm within RUNNER_REGISTRATION_TIMEOUT. The nil value
+// (unset provider) disables confirmation: registration tracking then has no
+// authoritative source and must not infer registration from containers.
+type RunnerRegistry interface {
+	// RunnerRegistered reports whether GitHub knows a runner with this
+	// name. A false result with a nil error is authoritative: the runner
+	// is not (yet) registered.
+	RunnerRegistered(ctx context.Context, runnerName string) (bool, error)
+}
+
 // stateRunning is the Docker container state reported for running runners.
 const stateRunning = "running"
 
 // Controller drives one scale set.
 type Controller struct {
-	cfg        *config.Config
-	gh         *gh.Client
-	jit        JITConfigProvider
-	provision  RunnerProvisioner
-	tracker    *reconcile.Tracker
-	store      *state.Store
-	registry   *security.SecretRegistry
-	logger     *slog.Logger
-	metrics    *telemetry.Metrics
-	scaleSetID int
-	session    listener.Client
+	cfg *config.Config
+	gh  *gh.Client
+	jit JITConfigProvider
+	// registryLookup confirms runner registration with GitHub. It is set in
+	// New when the concrete client supports it (see RunnerRegistry); tests
+	// may override it. Nil disables registration confirmation.
+	registryLookup RunnerRegistry
+	provision      RunnerProvisioner
+	tracker        *reconcile.Tracker
+	store          *state.Store
+	registry       *security.SecretRegistry
+	logger         *slog.Logger
+	metrics        *telemetry.Metrics
+	scaleSetID     int
+	session        listener.Client
 
 	mu           sync.Mutex
 	lastStats    *scaleset.RunnerScaleSetStatistic
@@ -81,6 +99,10 @@ type Controller struct {
 	// cleanupRetry holds the per-runner bounded retry schedule for pending
 	// removals. Owned by the event loop.
 	cleanupRetry map[string]retryState
+
+	// registrationChecks throttles authoritative GitHub registration lookups
+	// per runner. Owned by the event loop.
+	registrationChecks map[string]time.Time
 
 	// provisionFailures and lastProvisionFailure track consecutive
 	// provisioning failures for bounded exponential-backoff retries. UUID
@@ -112,6 +134,17 @@ const defaultReconcileInterval = 30 * time.Second
 // observability before being garbage-collected.
 const failedRecordRetention = 10 * time.Minute
 
+// exitedGrace bounds how long reconciliation defers cleanup of a runner
+// tracked as running whose container exited, waiting for a GitHub completion
+// event that may be delayed or lost. A container that exited cannot execute
+// a job, so the cleanup is safe once the grace expires.
+const exitedGrace = 2 * time.Minute
+
+// registrationCheckInterval is the minimum time between authoritative
+// GitHub registration lookups for the same runner. Registration confirmation
+// is best-effort; failures fall back to the registration-timeout reaper.
+const registrationCheckInterval = 15 * time.Second
+
 // New builds a controller from validated components.
 func New(cfg *config.Config, ghClient *gh.Client, provisioner RunnerProvisioner, store *state.Store, registry *security.SecretRegistry, logger *slog.Logger, metrics *telemetry.Metrics) *Controller {
 	policy := reconcile.CapacityPolicy{
@@ -119,24 +152,43 @@ func New(cfg *config.Config, ghClient *gh.Client, provisioner RunnerProvisioner,
 		MinIdleRunners: cfg.MinIdleRunners,
 	}
 	return &Controller{
-		cfg:        cfg,
-		gh:         ghClient,
-		jit:        ghClient,
-		provision:  provisioner,
-		tracker:    reconcile.NewTracker(policy, cfg.RunnerResourceLimitMode),
-		store:      store,
-		registry:   registry,
-		logger:     logger.With("component", "controller"),
-		metrics:    metrics,
-		shutdownCh: make(chan struct{}),
-		readyCh:    make(chan struct{}),
+		cfg:            cfg,
+		gh:             ghClient,
+		jit:            ghClient,
+		registryLookup: registryLookup(ghClient),
+		provision:      provisioner,
+		tracker:        reconcile.NewTracker(policy, cfg.RunnerResourceLimitMode),
+		store:          store,
+		registry:       registry,
+		logger:         logger.With("component", "controller"),
+		metrics:        metrics,
+		shutdownCh:     make(chan struct{}),
+		readyCh:        make(chan struct{}),
 
-		requests:          make(chan loopRequest),
-		loopStopped:       make(chan struct{}),
-		reconcileInterval: defaultReconcileInterval,
-		cleanupRetry:      map[string]retryState{},
+		requests:           make(chan loopRequest),
+		loopStopped:        make(chan struct{}),
+		reconcileInterval:  defaultReconcileInterval,
+		cleanupRetry:       map[string]retryState{},
+		registrationChecks: map[string]time.Time{},
 	}
 }
+
+// registryLookup returns the authoritative registration lookup for the
+// concrete GitHub client, or nil when it does not provide one. A nil client
+// (test wiring) has no lookup.
+func registryLookup(client *gh.Client) RunnerRegistry {
+	if client == nil {
+		return nil
+	}
+	if r, ok := any(client).(RunnerRegistry); ok {
+		return r
+	}
+	return nil
+}
+
+// SetRunnerRegistry overrides the authoritative runner-registration lookup.
+// It is used by tests; production wiring happens in New.
+func (c *Controller) SetRunnerRegistry(r RunnerRegistry) { c.registryLookup = r }
 
 // SetJITProvider overrides the JIT config provider (used by tests).
 func (c *Controller) SetJITProvider(p JITConfigProvider) { c.jit = p }
@@ -149,6 +201,22 @@ func (c *Controller) LastReconciliation() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lastReconcil
+}
+
+// ReconcileInterval returns the reconciliation tick interval of the event
+// loop.
+func (c *Controller) ReconcileInterval() time.Duration { return c.reconcileInterval }
+
+// ReconciliationHealthy reports whether the controller has completed a
+// successful reconciliation pass within the given staleness bound. A zero
+// LastReconciliation (no pass yet) is unhealthy. It never marks readiness
+// before the startup latch (see Ready): callers combine both.
+func (c *Controller) ReconciliationHealthy(maxAge time.Duration) bool {
+	last := c.LastReconciliation()
+	if last.IsZero() {
+		return false
+	}
+	return time.Since(last) <= maxAge
 }
 
 // ShutdownRequested reports whether graceful shutdown has begun.
@@ -372,15 +440,31 @@ func (c *Controller) reconcileDocker(ctx context.Context) error {
 		}
 
 		if summary.State == stateRunning {
+			// Confirm registration with GitHub: a started container is not
+			// proof that the runner registered (best-effort; failures are
+			// retried by the registration-timeout reaper, never fatal).
+			c.confirmRegistration(ctx, name)
 			continue
 		}
 		switch r.Phase {
 		case reconcile.PhaseRunning:
-			// A runner tracked as running may be executing a legitimate job
-			// whose completion event has not been delivered yet; the job
-			// completion path is the authoritative remover.
-			c.logger.Warn("reconciliation: running runner container exited; deferring removal until job completion is delivered",
-				slog.String("runner", name))
+			// A runner tracked as running whose container exited may be
+			// executing a legitimate job whose completion event has not been
+			// delivered yet; the completion path is the authoritative
+			// remover. But the event may never arrive (lost message, session
+			// gap), so the wait is BOUNDED: the exit is timestamped once and
+			// the runner is cleaned up after exitedGrace without a completion
+			// event. A container that exited cannot execute a job anymore, so
+			// cleaning it up cannot terminate work.
+			c.tracker.ObserveExit(name, time.Now())
+			if c.tracker.ExitGraceExpired(name, exitedGrace, time.Now()) {
+				c.logger.Warn("reconciliation: running runner container exited and the completion grace expired without a job completion event; removing",
+					slog.String("runner", name))
+				c.attemptRemoval(ctx, name)
+			} else {
+				c.logger.Warn("reconciliation: running runner container exited; deferring removal until job completion is delivered",
+					slog.String("runner", name))
+			}
 			continue
 		case reconcile.PhaseCleaning:
 			continue // retried by retryCleanup on its own schedule
@@ -470,7 +554,10 @@ func (c *Controller) reconcileContainerless(ctx context.Context, r reconcile.Run
 		return
 	}
 	// The runner may already have registered and accepted a job; track it
-	// conservatively as unknown so it is never removed by inference.
+	// conservatively as unknown so it is never removed by inference. It is
+	// unconfirmed (the registration lookup could not run for it), so the
+	// registration-timeout reaper may still reap it if GitHub never
+	// reports it registered.
 	if err := c.tracker.Move(r.Name, reconcile.PhaseUnknown); err != nil {
 		c.logger.Warn("reconciliation: lifecycle transition rejected",
 			slog.String("runner", r.Name), slog.String("error", err.Error()))
@@ -623,6 +710,49 @@ func (c *Controller) sessionAcquire(ctx context.Context, requestIDs []int64) ([]
 	return c.session.AcquireJobs(ctx, requestIDs)
 }
 
+// confirmRegistration asks GitHub whether a runner registered. It is the
+// only authoritative path from provisioning to idle: a container that
+// started is not proof of registration. Lookups are throttled per runner;
+// errors (including a missing lookup provider) are best-effort — the
+// registration-timeout reaper removes runners that never confirm.
+func (c *Controller) confirmRegistration(ctx context.Context, name string) {
+	if c.registryLookup == nil {
+		return
+	}
+	r, ok := c.tracker.Get(name)
+	if !ok || r.Registered || r.Phase != reconcile.PhaseProvisioning {
+		return
+	}
+	now := time.Now()
+	if last, ok := c.registrationChecks[name]; ok && now.Sub(last) < registrationCheckInterval {
+		return
+	}
+	c.registrationChecks[name] = now
+
+	registered, err := c.registryLookup.RunnerRegistered(ctx, name)
+	if err != nil {
+		c.metrics.IncGitHubFailure()
+		c.logger.Warn("runner registration lookup failed; retrying later",
+			slog.String("runner", name),
+			slog.String("error", c.registry.RedactError(err).Error()))
+		return
+	}
+	if !registered {
+		return
+	}
+	if err := c.tracker.MarkRegistered(name); err != nil {
+		return
+	}
+	if err := c.tracker.Move(name, reconcile.PhaseIdle); err != nil {
+		c.logger.Warn("lifecycle transition rejected", slog.String("runner", name), slog.String("error", err.Error()))
+		return
+	}
+	delete(c.registrationChecks, name)
+	c.persist(name)
+	c.logger.Info("runner registered with GitHub; now idle and schedulable",
+		slog.String("runner", name))
+}
+
 // handleJobStarted records that a runner is executing a job. A job started
 // on an unknown runner resolves its phase: GitHub confirms the runner is
 // real and executing a job.
@@ -673,6 +803,12 @@ func (c *Controller) handleJobCompleted(ctx context.Context, job *scaleset.JobCo
 // or cleaning records that still hold a container. Scale-down is active:
 // surplus idle runners are retired immediately while running jobs are always
 // preserved.
+//
+// A newly provisioned container is tracked as provisioning (not idle):
+// container startup is not proof of GitHub registration. The runner becomes
+// idle only when an authoritative registration lookup (or a job event)
+// confirms it; the registration-timeout reaper removes runners that never
+// confirm.
 func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 	desired := c.policyDesired(assignedJobs)
 	c.logger.Info("capacity check",
@@ -746,10 +882,17 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 		c.provisionSucceeded()
 		c.metrics.AddProvisionLatency(time.Since(provisionStart).Seconds())
 		_ = c.tracker.SetContainer(name, containerID, time.Now())
-		if err := c.tracker.Move(name, reconcile.PhaseIdle); err != nil {
-			c.logger.Warn("lifecycle transition rejected", slog.String("runner", name), slog.String("error", err.Error()))
-		}
+		// Container startup is not proof of GitHub registration. The runner
+		// stays in provisioning (still holding capacity) until an
+		// authoritative registration lookup or a job event confirms it;
+		// reconcileDocker/confirmRegistration drives that transition and
+		// reapExpired reaps runners that never confirm within
+		// RUNNER_REGISTRATION_TIMEOUT.
 		c.persist(name)
+		// Confirm registration immediately when GitHub already knows the
+		// runner. Registration is confirmed asynchronously by subsequent
+		// reconciliation ticks; the runner holds capacity until then.
+		c.confirmRegistration(ctx, name)
 	}
 	return c.store.Flush()
 }
@@ -842,12 +985,17 @@ func (c *Controller) reapExpired(ctx context.Context) {
 	}
 	for _, name := range c.tracker.RegistrationTimeoutExceeded(c.cfg.RunnerRegistrationTimeout, now) {
 		r, ok := c.tracker.Get(name)
-		if !ok || r.ContainerID == "" {
+		if !ok {
+			continue
+		}
+		if r.ContainerID == "" {
 			// Containerless provisioning records are ambiguous creations;
 			// reconcileDocker resolves them against ownership labels.
 			continue
 		}
-		c.logger.Warn("runner exceeded registration timeout; removing", slog.String("runner", name))
+		c.logger.Warn("runner exceeded registration timeout without confirmed GitHub registration; removing",
+			slog.String("runner", name),
+			slog.String("phase", r.Phase.String()))
 		c.attemptRemoval(ctx, name)
 	}
 	// Garbage-collect failed records past the retention window so the
@@ -903,6 +1051,7 @@ func (c *Controller) scheduleCleanupRetry(name string) time.Duration {
 // forget drops a runner whose container is confirmed gone.
 func (c *Controller) forget(name string) {
 	delete(c.cleanupRetry, name)
+	delete(c.registrationChecks, name)
 	c.tracker.Remove(name)
 	c.store.Delete(name)
 }
@@ -1006,19 +1155,19 @@ func (c *Controller) recover(ctx context.Context) error {
 		}
 
 		// The container is running. Trust the persisted phase only when it
-		// is consistent: running stays running; cleaning resumes cleanup;
-		// idle is retained only if the record was recently started (an idle
-		// runner that has been running a long time with no job events is
-		// ambiguous and becomes unknown).
+		// is consistent with what Docker can prove: running stays running;
+		// cleaning resumes cleanup. A persisted idle record is NEVER trusted
+		// across a restart: idle means "waiting for a job", which only
+		// GitHub can confirm, and the confirmation may have been lost. It is
+		// recovered as unknown unless a later authoritative registration
+		// lookup or job event resolves it; unknown runners are never removed
+		// by timers.
 		phase := persistedPhase
 		var started time.Time
 		if rec.StartedAt != "" {
 			started, _ = time.Parse(time.RFC3339, rec.StartedAt)
 		}
-		if phase == reconcile.PhaseIdle && !started.IsZero() && time.Since(started) > c.cfg.RunnerIdleTimeout {
-			// An idle record older than the idle timeout with a running
-			// container is ambiguous after a restart: treat as unknown rather
-			// than risk terminating a legitimate job.
+		if phase == reconcile.PhaseIdle {
 			phase = reconcile.PhaseUnknown
 		}
 		if phase == reconcile.PhaseProvisioning {

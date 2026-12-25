@@ -51,9 +51,10 @@ and set `RUNNER_IMAGE=ghcr.io/actions/actions-runner@sha256:<digest>`.
 
 ## Scale set not created / permission errors
 
-Verify the GitHub App has *Administration: Read & write* and *Self-hosted
-scale sets: Read & write*, and is installed on the target repository or
-organisation. Check `GITHUB_APP_INSTALLATION_ID` matches the installation.
+Verify the GitHub App has the repository permission *Administration: Read &
+write* (repository-level scale sets) or the organisation permission
+*Self-hosted runners: Read & write* (organisation-level scale sets), and is
+installed on the target repository or organisation. Check `GITHUB_APP_INSTALLATION_ID` matches the installation.
 
 ## Runners never start
 

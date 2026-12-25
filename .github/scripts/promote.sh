@@ -18,12 +18,14 @@
 # main and never changes shell options.
 #
 # Guards enforced before ANY tag is written (plan first, then apply):
-#   - Immutable tags (exact `<version>`, `sha-<sha>`): an existing tag with a
-#     different digest fails the promotion; the same digest is a no-op.
-#     Exception, logged as a warning: an existing `sha-<sha>` whose
-#     org.opencontainers.image.revision label equals <sha> is a build of the
-#     same commit from the other channel (edge and release both publish the
-#     release commit); it is kept, never overwritten.
+#   - Immutable tags (exact `<version>`, `sha-<sha>`, `sha-edge-<sha>`): an
+#     existing tag with a different digest fails the promotion; the same
+#     digest is a no-op. Exception, logged as a warning: an existing SHA tag
+#     whose org.opencontainers.image.revision label equals <sha> is a build
+#     of the same commit (a retry of the same channel); it is kept, never
+#     overwritten. The edge and release channels use SEPARATE SHA tag
+#     namespaces (`sha-edge-<sha>` vs `sha-<sha>`) so a concurrent edge and
+#     release publish of the same commit can never race on one tag.
 #   - Floating tags (`latest`, `<major>`, `<major.minor>`): monotonic. The
 #     version behind the current tag (org.opencontainers.image.version label)
 #     is compared with SemVer 2.0 precedence; a newer current version is never
@@ -207,7 +209,10 @@ compute_tags() {
 	pre=$(effective_prerelease "$channel" "$version" "$flag")
 	case "$channel" in
 	edge)
-		echo "immutable sha-${sha}"
+		# Channel-namespaced SHA tag: the edge channel never writes the
+		# shared sha-<sha> tag, so a concurrent edge and release publish of
+		# the same commit cannot race on it.
+		echo "immutable sha-edge-${sha}"
 		echo "mutable edge"
 		;;
 	release)
@@ -340,7 +345,7 @@ plan_tag() {
 
 	case "$kind" in
 	immutable)
-		if [[ "$tag" == "sha-${sha}" ]]; then
+		if [[ "$tag" == "sha-${sha}" || "$tag" == "sha-edge-${sha}" ]]; then
 			local rev
 			rev=$(image_label "$ref" "$OCI_REVISION_LABEL") || return 1
 			if [[ "$rev" == "$sha" ]]; then

@@ -1,0 +1,58 @@
+name: Release recovery
+
+# Recovers a FAILED release publish without rebuilding or overwriting any
+# immutable artifact. When a publish run built, scanned, signed and attested
+# a candidate digest but failed before (or during) promotion, the candidate
+# is still in the registry under its immutable candidate tag. This workflow
+# re-verifies that EXACT digest (signature, SBOM, provenance — fail closed if
+# any artifact is missing) and re-runs the guarded promotion against it.
+#
+# It never builds, never pushes and never re-signs: the only registry writes
+# are the consumer tags, created by the same guarded promote.sh path used by
+# publish.yaml (immutable tags are never overwritten, floating tags are
+# monotonic).
+#
+# Usage: Actions -> Release recovery -> Run workflow, with the commit SHA of
+# the failed release and the candidate digest reported by that run (its
+# "Digest" summary line, sha256:...).
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: "Full 40-character commit SHA of the failed release publish"
+        required: true
+        type: string
+      candidate_digest:
+        description: "Candidate index digest (sha256:...) from the failed run"
+        required: true
+        type: string
+      version:
+        description: "Semantic version the failed release was publishing (e.g. 0.1.2)"
+        required: true
+        type: string
+
+permissions: {}
+
+# Same per-channel concurrency group as publish.yaml so a recovery promotion
+# can never interleave with a normal release publish.
+concurrency:
+  group: publish-image-release
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    name: Re-verify and promote the original candidate
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/publish.yaml
+    with:
+      channel: release
+      version: ${{ inputs.version }}
+      commit_sha: ${{ inputs.commit_sha }}
+      recovery: true
+      candidate_digest: ${{ inputs.candidate_digest }}
+    secrets: inherit

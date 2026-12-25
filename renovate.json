@@ -126,6 +126,17 @@
         "major"
       ],
       "prPriority": 5
+    },
+    {
+      "description": "Keep the golang builder image identical in the Dockerfile (GO_BUILDER) and workflows (GO_IMAGE): one PR, chore(deps) because it changes the published image's build.",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchDepNames": [
+        "golang"
+      ],
+      "groupName": "golang image",
+      "commitMessageTopic": "golang image"
     }
   ],
   "customManagers": [
@@ -149,6 +160,18 @@
       ],
       "matchStrings": [
         "(?:^|\\n)(?:RUNNER_IMAGE|DIND_IMAGE|CONTROLLER_IMAGE)=(?<depName>[^\\s:@]+):(?<currentValue>[^\\s@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "GO_IMAGE in workflows (golang:<tag>@sha256:<digest>) must equal the Dockerfile GO_BUILDER image; grouped with it below so both move in one PR.",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/.*\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "GO_IMAGE:\\s*(?<depName>[^\\s:@]+):(?<currentValue>[^\\s@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
       ],
       "datasourceTemplate": "docker",
       "versioningTemplate": "docker"

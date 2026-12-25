@@ -14,17 +14,27 @@ GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app.pem
 
 ### Minimum GitHub App permissions
 
-Verified against current GitHub documentation for scale set operations
+Per GitHub's [Actions Runner Controller authentication
+documentation](https://docs.github.com/en/actions/tutorials/use-actions-runner-controller/authenticate-to-the-api),
+which covers the same scale set API used by `github.com/actions/scaleset`
 (create/discover scale sets, runner groups, JIT runner configuration):
 
-- **Repository permissions**
+- **Repository-level scale sets** (repository permissions):
   - *Administration*: Read & write — required to create and manage the
-    scale set and validate runner group ownership.
-  - *Self-hosted scale sets*: Read & write — required for scale set
-    registration and JIT runner configuration.
-- **Organisation permissions** (for org-level scale sets):
-  - *Self-hosted scale sets*: Read & write.
+    scale set, its runners and JIT runner configuration.
+  - *Metadata*: Read-only — granted to every GitHub App automatically.
+- **Organisation-level scale sets** (organisation permissions):
+  - *Self-hosted runners*: Read & write. *Administration* is not required at
+    organisation scope.
 - **Subscription**: none required.
+
+There is no separate "scale set" permission. *Self-hosted runners* exists
+only as an organisation permission, so it does not appear for Apps owned by
+or installed on a personal account.
+
+Install the App only on the repositories (or organisation) it manages:
+*Administration: Read & write* on an "All repositories" installation grants
+administrative control over every repository of the account.
 
 Enterprise-level registration is **not** supported: it is not validated
 against the Scale Set Client and is therefore excluded (fail closed).

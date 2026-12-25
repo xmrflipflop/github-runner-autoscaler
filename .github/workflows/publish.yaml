@@ -6,7 +6,7 @@ name: Publish image
 # Flow (each arrow is a job dependency; any failure stops everything after it
 # and leaves every consumer tag untouched):
 #
-#   prepare ─┬─> test ────────┬─> build ─> scan (amd64, arm64) ─> sign ─> verify ─> promote
+#   prepare ─┬─> test ────────┬─> build ─> scan (amd64, arm64) ─> sign ─> verify ─> promote ─> published (amd64, arm64)
 #            └─> integration ─┘
 #
 #   prepare      resolve COMMIT_SHA once (inputs.commit_sha || github.sha),
@@ -32,6 +32,11 @@ name: Publish image
 #                them from the exact digest with `imagetools create` (no
 #                rebuild); finally log out and verify the tags, pulls and
 #                signatures anonymously.
+#   published    per architecture, on a native runner with NO registry
+#                credentials: anonymous pull of the promoted digest, cosign
+#                verify + verify-attestation, then run the image (--version,
+#                validate-config, preflight) through the shipped Compose
+#                controller service against the rootless DinD daemon.
 
 on:
   workflow_call:
@@ -57,10 +62,20 @@ on:
         type: boolean
         default: false
       channel:
-        description: "Publishing channel: release (versioned tags + latest) or edge (edge + sha only)."
+        description: "Publishing channel: release (versioned tags + latest) or edge (edge + namespaced sha only)."
         required: false
         type: string
         default: "release"
+      recovery:
+        description: "Release recovery: re-verify and promote an EXISTING signed candidate digest without rebuilding. Requires candidate_digest. Never re-pushes or re-signs."
+        required: false
+        type: boolean
+        default: false
+      candidate_digest:
+        description: "Immutable candidate index digest (sha256:...) produced by an earlier run of this workflow. Required when recovery is true."
+        required: false
+        type: string
+        default: ""
 
 # Least privilege: nothing at workflow level; each job requests only what it
 # needs (bounded by the calling job's permissions).
@@ -94,6 +109,7 @@ jobs:
       build_version: ${{ steps.ctx.outputs.build_version }}
       created: ${{ steps.ctx.outputs.created }}
       identity_regexp: ${{ steps.ctx.outputs.identity_regexp }}
+      recovery: ${{ steps.ctx.outputs.recovery }}
     steps:
       # The ONLY place the commit is resolved from the inputs; every later job
       # uses needs.prepare.outputs.commit_sha.
@@ -109,6 +125,8 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
           VERSION: ${{ inputs.version }}
           PRERELEASE: ${{ inputs.prerelease }}
+          RECOVERY: ${{ inputs.recovery }}
+          CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
         run: |
           set -euo pipefail
           prerelease=$(.github/scripts/promote.sh validate-inputs)
@@ -128,6 +146,25 @@ jobs:
             exit 1
           fi
 
+          # Release recovery re-verifies and promotes an EXISTING signed
+          # candidate digest; it never rebuilds or re-signs, so it only ever
+          # runs against the release channel with an explicit digest.
+          recovery=false
+          if [ "$RECOVERY" = "true" ]; then
+            if [ "$CHANNEL" != "release" ]; then
+              echo "::error::recovery is only supported on the release channel"
+              exit 1
+            fi
+            if [[ ! "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::recovery requires candidate_digest in sha256:<64 hex> form (got '$CANDIDATE_DIGEST')"
+              exit 1
+            fi
+            recovery=true
+          elif [ -n "$CANDIDATE_DIGEST" ]; then
+            echo "::error::candidate_digest is only valid together with recovery=true"
+            exit 1
+          fi
+
           image="${REGISTRY}/${GITHUB_REPOSITORY,,}"
           # Cosign/Fulcio identity of this reusable workflow on main (the
           # certificate SAN is the job_workflow_ref of publish.yaml).
@@ -140,6 +177,7 @@ jobs:
             echo "build_version=${VERSION:-dev}"
             echo "created=$(git log -1 --format=%cI "$COMMIT_SHA")"
             echo "identity_regexp=${identity_regexp}"
+            echo "recovery=${recovery}"
           } >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
@@ -149,6 +187,7 @@ jobs:
     name: Validation gate
     runs-on: ubuntu-latest
     needs: prepare
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       contents: read
     steps:
@@ -206,6 +245,7 @@ jobs:
   integration:
     name: Integration tests
     needs: prepare
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/integration.yaml
@@ -222,6 +262,7 @@ jobs:
     name: Build and push candidate
     runs-on: ubuntu-latest
     needs: [prepare, test, integration]
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       contents: read
       packages: write
@@ -282,6 +323,7 @@ jobs:
     name: Trivy image scan (${{ matrix.platform }})
     runs-on: ubuntu-latest
     needs: [prepare, build]
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       packages: read
     strategy:
@@ -315,6 +357,7 @@ jobs:
     name: Sign and attest candidate
     runs-on: ubuntu-latest
     needs: [prepare, build, scan]
+    if: needs.prepare.outputs.recovery != 'true'
     permissions:
       contents: read
       packages: write
@@ -431,18 +474,91 @@ jobs:
             --cert-oidc-issuer "$OIDC_ISSUER"
 
   # ---------------------------------------------------------------------------
+  # Recovery verification: re-verify the ORIGINAL signed candidate digest
+  # (signature, SBOM, provenance) before promoting it. Fail closed if any
+  # artifact is missing: recovery never re-signs or rebuilds.
+  # ---------------------------------------------------------------------------
+  verify_recovered:
+    name: Verify recovered candidate
+    runs-on: ubuntu-latest
+    needs: [prepare]
+    if: needs.prepare.outputs.recovery == 'true'
+    permissions:
+      packages: read
+      attestations: read
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      DIGEST: ${{ inputs.candidate_digest }}
+      COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify Cosign signature of the original candidate
+        run: |
+          set -euo pipefail
+          cosign verify \
+            --certificate-identity-regexp "$IDENTITY_REGEXP" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-sha "$COMMIT_SHA" \
+            "${IMAGE}@${DIGEST}" >/dev/null
+          echo "signature verified for recovered ${IMAGE}@${DIGEST}"
+
+      - name: Verify SPDX SBOM attestations of the original candidate
+        run: |
+          set -euo pipefail
+          cosign verify-attestation --type spdxjson \
+            --certificate-identity-regexp "$IDENTITY_REGEXP" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-sha "$COMMIT_SHA" \
+            "${IMAGE}@${DIGEST}" >/dev/null
+          echo "SBOM attestation verified for recovered ${IMAGE}@${DIGEST}"
+
+      - name: Verify build provenance of the original candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${IMAGE}@${DIGEST}" \
+            --bundle-from-oci \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/publish.yaml" \
+            --source-digest "$COMMIT_SHA" \
+            --cert-oidc-issuer "$OIDC_ISSUER"
+
+  # ---------------------------------------------------------------------------
   # Promote the verified digest: the ONLY job that writes consumer tags.
   # ---------------------------------------------------------------------------
   promote:
     name: Promote tags
     runs-on: ubuntu-latest
-    needs: [prepare, build, verify]
+    needs: [prepare, build, verify, verify_recovered]
+    # In recovery mode build/verify are skipped and the digest comes from
+    # the recovery input; verify_recovered then gates the promotion. In the
+    # normal path the promotion runs only after build and verify succeeded.
+    if: |
+      !cancelled() && (
+        (needs.prepare.outputs.recovery != 'true'
+          && needs.build.result == 'success'
+          && needs.verify.result == 'success')
+        || (needs.prepare.outputs.recovery == 'true'
+          && needs.verify_recovered.result == 'success')
+      )
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ${{ needs.prepare.outputs.image }}
-      DIGEST: ${{ needs.build.outputs.digest }}
+      DIGEST: ${{ needs.prepare.outputs.recovery == 'true' && inputs.candidate_digest || needs.build.outputs.digest }}
       CHANNEL: ${{ inputs.channel }}
       VERSION: ${{ inputs.version }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
@@ -518,3 +634,116 @@ jobs:
             echo "  ${IMAGE}@${DIGEST}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  published:
+    name: Run published image (${{ matrix.platform }})
+    needs: [prepare, build, promote]
+    if: ${{ !cancelled() && needs.promote.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # No packages permission and no docker login: every registry access in
+    # this job is anonymous, exactly like a consumer's.
+    permissions:
+      contents: read
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      DIGEST: ${{ needs.prepare.outputs.recovery == 'true' && inputs.candidate_digest || needs.build.outputs.digest }}
+      COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
+      PLATFORM: ${{ matrix.platform }}
+      COMPOSE_PROJECT_NAME: gra-published-${{ github.run_id }}-${{ strategy.job-index }}
+      COMPOSE_FILE: examples/rootless-dind/compose.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Assert no registry credentials
+        run: |
+          if [ -f "$HOME/.docker/config.json" ] && jq -e --arg r "$REGISTRY" '(.auths // {}) | has($r)' "$HOME/.docker/config.json" >/dev/null; then
+            echo "::error::credentials for $REGISTRY are present; this job must run anonymously"
+            exit 1
+          fi
+
+      - name: Anonymous pull and signature verification
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}@${DIGEST}"
+          docker pull --platform "$PLATFORM" "$ref"
+          got="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$ref")"
+          [ "$got" = "$PLATFORM" ] || { echo "::error::pulled $got, want $PLATFORM"; exit 1; }
+          cosign verify --certificate-identity-regexp "$IDENTITY_REGEXP" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" "$ref" >/dev/null
+          echo "anonymous cosign verify ok: $ref"
+          platform_digest="$(docker buildx imagetools inspect --raw "$ref" \
+            | jq -r --arg os "${PLATFORM%/*}" --arg arch "${PLATFORM#*/}" \
+              '.manifests[] | select(.platform.os == $os and .platform.architecture == $arch) | .digest')"
+          [ -n "$platform_digest" ] || { echo "::error::no $PLATFORM manifest in $ref"; exit 1; }
+          cosign verify-attestation --type spdxjson \
+            --certificate-identity-regexp "$IDENTITY_REGEXP" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" "${IMAGE}@${platform_digest}" >/dev/null
+          echo "anonymous SPDX attestation verify ok: ${IMAGE}@${platform_digest}"
+          echo "PLATFORM_DIGEST=$platform_digest" >> "$GITHUB_ENV"
+
+      - name: Run --version
+        run: |
+          set -euo pipefail
+          out="$(docker run --rm "${IMAGE}@${DIGEST}" --version)"
+          echo "$out"
+          grep -q "commit ${COMMIT_SHA}" <<<"$out" || { echo "::error::version output does not name commit ${COMMIT_SHA}"; exit 1; }
+
+      - name: Allow unprivileged user namespaces on the CI host
+        run: |
+          # See integration.yaml: rootlesskit must create a user namespace.
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Prepare the Compose deployment with the published image
+        run: |
+          set -euo pipefail
+          dir=examples/rootless-dind
+          # Placeholder App credentials: validate-config and preflight never
+          # contact GitHub. The key is a throwaway generated here.
+          sed -e 's/^GITHUB_APP_CLIENT_ID=$/GITHUB_APP_CLIENT_ID=ci-placeholder/' \
+              -e 's/^GITHUB_APP_INSTALLATION_ID=$/GITHUB_APP_INSTALLATION_ID=1/' \
+              -e "s|^CONTROLLER_IMAGE=.*|CONTROLLER_IMAGE=${IMAGE}@${DIGEST}|" \
+              "$dir/.env.example" > "$dir/.env"
+          mkdir -p "$dir/secrets"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/secrets/github-app.pem" 2>/dev/null
+          # Readable by the controller's uid 1000; disposable key.
+          chmod 0644 "$dir/secrets/github-app.pem"
+          docker compose config --quiet
+          docker compose up -d --wait docker
+
+      - name: validate-config (Compose controller service)
+        run: docker compose run --rm --no-deps controller validate-config
+
+      - name: preflight (Compose controller service, rootless DinD)
+        run: |
+          set -euo pipefail
+          out="$(docker compose run --rm --no-deps controller preflight)"
+          echo "$out"
+          grep -q '^preflight passed' <<<"$out"
+          echo "RESULT: ${IMAGE}@${PLATFORM_DIGEST} (${PLATFORM}) passed --version, validate-config and preflight"
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color init docker || true
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v --remove-orphans || true

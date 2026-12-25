@@ -53,8 +53,13 @@ func TestRunnerHostConfigAggregateMode(t *testing.T) {
 	if hc.NetworkMode != container.NetworkMode("bridge") {
 		t.Errorf("network mode = %q, want bridge", hc.NetworkMode)
 	}
-	if hc.IpcMode != container.IpcMode("private") || hc.PidMode != container.PidMode("private") {
-		t.Errorf("namespace isolation required, got ipc=%q pid=%q", hc.IpcMode, hc.PidMode)
+	// Use the SDK's own validity rules: the daemon rejects modes they reject
+	// (e.g. PidMode "private"), so a string comparison is not evidence.
+	if !hc.IpcMode.Valid() || !hc.IpcMode.IsPrivate() {
+		t.Errorf("private, daemon-valid IPC namespace required, got ipc=%q", hc.IpcMode)
+	}
+	if !hc.PidMode.Valid() || !hc.PidMode.IsPrivate() {
+		t.Errorf("private, daemon-valid PID namespace required, got pid=%q", hc.PidMode)
 	}
 	if hc.RestartPolicy.Name != "no" {
 		t.Errorf("restart policy = %q, want no", hc.RestartPolicy.Name)
@@ -88,6 +93,9 @@ func TestRunnerHostConfigStrictMode(t *testing.T) {
 	}
 	if hc.Memory != 2048*1024*1024 {
 		t.Errorf("memory = %d", hc.Memory)
+	}
+	if hc.MemorySwap != hc.Memory {
+		t.Errorf("memorySwap = %d, want %d (no swap beyond the memory limit)", hc.MemorySwap, hc.Memory)
 	}
 	if hc.NanoCPUs != 1000000000 {
 		t.Errorf("nanoCPUs = %d", hc.NanoCPUs)

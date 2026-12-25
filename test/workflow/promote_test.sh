@@ -150,7 +150,7 @@ test_validate_inputs_rejects_ambiguous_config() {
 }
 
 test_compute_tags_edge() {
-	assert_eq "$(compute_tags edge "" "$SHA" false)" "immutable sha-$SHA
+	assert_eq "$(compute_tags edge "" "$SHA" false)" "immutable sha-edge-$SHA
 mutable edge"
 }
 
@@ -237,8 +237,8 @@ test_cli_promote() {
 	local out
 	out=$(IMAGE="$IMAGE" DIGEST="$D_NEW" CHANNEL=edge VERSION="" PRERELEASE=false COMMIT_SHA="$SHA" \
 		"$ROOT/.github/scripts/promote.sh" promote 2>/dev/null)
-	assert_eq "$(tr '\n' ' ' <<<"$out")" "sha-$SHA edge "
-	"$ROOT/.github/scripts/promote.sh" verify-tags "$IMAGE" "$D_NEW" "sha-$SHA" edge 2>/dev/null
+	assert_eq "$(tr '\n' ' ' <<<"$out")" "sha-edge-$SHA edge "
+	"$ROOT/.github/scripts/promote.sh" verify-tags "$IMAGE" "$D_NEW" "sha-edge-$SHA" edge 2>/dev/null
 }
 
 # --- latest / floating monotonicity ---------------------------------------
@@ -346,9 +346,28 @@ test_promote_edge_moves_edge_and_adds_sha() {
 	set_tag latest "$D_OLD"
 	local out
 	out=$(promote "$IMAGE" "$D_NEW" edge "" "$SHA" false)
-	assert_eq "$(tr '\n' ' ' <<<"$out")" "sha-$SHA edge "
+	assert_eq "$(tr '\n' ' ' <<<"$out")" "sha-edge-$SHA edge "
 	assert_eq "$(get_tag edge)" "$D_NEW"
 	assert_eq "$(get_tag latest)" "$D_OLD" "edge never touches latest"
+	assert_eq "$(get_tag "sha-$SHA")" absent "edge never writes the release sha namespace"
+}
+
+# test_edge_and_release_sha_tags_do_not_collide proves the channel
+# namespacing: an edge publish of a commit and a release publish of the same
+# commit write different SHA tags, so neither can race on or overwrite the
+# other's immutable tag.
+test_edge_and_release_sha_tags_do_not_collide() {
+	local edge_out rel_out
+	edge_out=$(promote "$IMAGE" "$D_NEW" edge "" "$SHA" false)
+	assert_eq "$(tr '\n' ' ' <<<"$edge_out")" "sha-edge-$SHA edge "
+	rel_out=$(promote "$IMAGE" "$D_NEW" release 1.0.0 "$SHA" false)
+	assert_eq "$(tr '\n' ' ' <<<"$rel_out")" "1.0.0 sha-$SHA 1.0 1 latest "
+	assert_eq "$(get_tag "sha-edge-$SHA")" "$D_NEW"
+	assert_eq "$(get_tag "sha-$SHA")" "$D_NEW"
+	# A second edge publish (retry) must not touch the release tags.
+	promote "$IMAGE" "$D_NEW" edge "" "$SHA" false >/dev/null
+	assert_eq "$(get_tag latest)" "$D_NEW"
+	assert_eq "$(get_tag 1.0.0)" "$D_NEW"
 }
 
 test_promote_rerun_is_idempotent() {

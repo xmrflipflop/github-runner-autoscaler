@@ -73,11 +73,16 @@ Each tick, independent of GitHub messages:
 
 1. reconciles Docker state: exited and vanished runners, ambiguous creations
    (matched by runner-name label), untracked managed containers (adopted as
-   unknown);
-2. retries every pending cleanup on a bounded per-runner backoff, including
+   unknown); running runners whose container exited are given a bounded
+   grace window for the (possibly lost) GitHub completion event and are
+   cleaned up when it expires;
+2. confirms runner registration with GitHub for containers that started but
+   were never authoritatively confirmed (a started container is not proof of
+   registration); confirmed runners become idle and schedulable;
+3. retries every pending cleanup on a bounded per-runner backoff, including
    containers that are still running;
-3. applies idle, lifetime and retention timers;
-4. re-runs capacity reconciliation from the last authoritative statistics,
+4. applies idle, lifetime, registration and retention timers;
+5. re-runs capacity reconciliation from the last authoritative statistics,
    so failed provisioning is retried without a new GitHub message.
 
 On shutdown the loop is stopped and joined before drain and the final state
@@ -95,10 +100,20 @@ Requested -> Provisioning -> Registered/Idle -> Running -> Completed -> Cleaning
   transition and is rejected.
 - Completed runners are removed, never restarted for another job.
 - Failed and abandoned runners are reconciled on the next pass.
+- A Docker container start is **not** proof of GitHub registration. New
+  runners stay in *provisioning* (holding capacity) until GitHub
+  authoritatively confirms registration (a registration lookup or a job
+  event); runners that never confirm are removed at
+  `RUNNER_REGISTRATION_TIMEOUT`.
 - Runners whose state cannot be established (for example containers
-  recovered after a restart) are tracked as *unknown*. They are never
+  recovered after a restart, or persisted *idle* records that no
+  authoritative source confirms) are tracked as *unknown*. They are never
   classified from container age or start time and never removed by timers;
   only a GitHub job event or a confirmed container exit resolves them.
+- A runner tracked as *running* whose container exited is preserved while
+  its GitHub completion event may still arrive, but only within a bounded
+  grace window: the exit is timestamped once and the runner is cleaned up
+  when the window expires without the event.
 - Idle runners past `RUNNER_IDLE_TIMEOUT` and runners past
   `RUNNER_MAX_LIFETIME` are reaped (running jobs are deferred, not killed).
 
