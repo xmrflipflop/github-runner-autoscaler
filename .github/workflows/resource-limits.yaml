@@ -218,12 +218,32 @@ jobs:
           done
 
       - name: Install and start a rootless Docker daemon
+        env:
+          # Official static binaries, same Docker version as the DinD image
+          # in examples/rootless-dind/.env.example. The host has no Docker
+          # apt repository, so docker-ce-rootless-extras is unavailable.
+          DOCKER_VERSION: 29.10.2
+          DOCKER_SHA256: 6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9
+          ROOTLESS_EXTRAS_SHA256: 6d5c1ca19b94d47a7fe07af0156fb1a228728880d2a45baaa013afa39bf2d200
         run: |
           set -euo pipefail
-          if ! command -v dockerd-rootless-setuptool.sh >/dev/null; then
-            sudo apt-get update -q
-            sudo apt-get install -y -q uidmap docker-ce-rootless-extras
+          sudo apt-get install -y -q uidmap
+          # newuidmap needs a subordinate ID range for the user.
+          if ! grep -q "^$USER:" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
           fi
+          base="https://download.docker.com/linux/static/stable/x86_64"
+          bin="$HOME/.local/docker-bin"
+          mkdir -p "$bin" "$RUNNER_TEMP/dl"
+          cd "$RUNNER_TEMP/dl"
+          curl -fsSLO "$base/docker-${DOCKER_VERSION}.tgz"
+          curl -fsSLO "$base/docker-rootless-extras-${DOCKER_VERSION}.tgz"
+          printf '%s  %s\n' "$DOCKER_SHA256" "docker-${DOCKER_VERSION}.tgz" \
+            "$ROOTLESS_EXTRAS_SHA256" "docker-rootless-extras-${DOCKER_VERSION}.tgz" | sha256sum -c -
+          tar -xzf "docker-${DOCKER_VERSION}.tgz" -C "$bin" --strip-components=1
+          tar -xzf "docker-rootless-extras-${DOCKER_VERSION}.tgz" -C "$bin" --strip-components=1
+          export PATH="$bin:$PATH"
+          echo "$bin" >> "$GITHUB_PATH"
           uid="$(id -u)"
           export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
           # --force: the CI host also runs a rootful daemon, which this
