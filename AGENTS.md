@@ -19,6 +19,13 @@ with rootless DinD (default) or an external rootless daemon.
   `GenerateJitRunnerConfig`, and the `listener` package (`listener.New`,
   `Listener.Run(ctx, Scaler)`, `InitialMessageID = -1`).
   `DefaultRetryConfig` is a **function** (`DefaultRetryConfig()`), not a value.
+  `GetRunnerScaleSet` and `GetRunnerByName` report "absent" as `(nil, nil)`,
+  NOT `NotFoundError`; always nil-check the result
+  (`GetRunnerGroupByName` does return an error when absent).
+- GitHub App permissions for scale sets: repository-level needs repository
+  *Administration: Read & write* only; organisation-level needs the
+  organisation permission *Self-hosted runners: Read & write*. There is no
+  "Self-hosted scale sets" permission.
 - `github.com/docker/docker` **v28.5.2+incompatible** is the pinned SDK.
   - `container.HostConfig` embeds `Resources` (value, not pointer).
   - `container.Summary.State` is `container.ContainerState` (string type).

@@ -98,14 +98,15 @@ func (c *Client) EnsureScaleSet(ctx context.Context, cfg *config.Config) (*scale
 	}
 
 	existing, err := c.inner.GetRunnerScaleSet(ctx, groupID, cfg.ScaleSetName)
-	if err == nil {
+	found, err := scaleSetLookupResult(existing, err)
+	if err != nil {
+		return nil, fmt.Errorf("failed to look up scale set %q: %w", cfg.ScaleSetName, err)
+	}
+	if found {
 		if err := validateScaleSet(existing, groupID, cfg); err != nil {
 			return nil, err
 		}
 		return existing, nil
-	}
-	if !errors.Is(err, scaleset.NotFoundError) {
-		return nil, fmt.Errorf("failed to look up scale set %q: %w", cfg.ScaleSetName, err)
 	}
 
 	labels := make([]scaleset.Label, 0, len(cfg.ScaleSetLabels))
@@ -126,6 +127,19 @@ func (c *Client) EnsureScaleSet(ctx context.Context, cfg *config.Config) (*scale
 		return nil, fmt.Errorf("failed to create scale set %q: %w", cfg.ScaleSetName, err)
 	}
 	return created, nil
+}
+
+// scaleSetLookupResult interprets a GetRunnerScaleSet result. In scaleset
+// v0.5.0 an absent scale set is reported as (nil, nil), not as
+// NotFoundError; both forms mean "absent". Any other error is returned.
+func scaleSetLookupResult(ss *scaleset.RunnerScaleSet, err error) (bool, error) {
+	if err != nil {
+		if errors.Is(err, scaleset.NotFoundError) {
+			return false, nil
+		}
+		return false, err
+	}
+	return ss != nil, nil
 }
 
 // validateScaleSet checks a discovered scale set against the configured
