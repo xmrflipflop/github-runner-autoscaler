@@ -83,7 +83,8 @@ is never disabled and plaintext TCP is never accepted.
 
 ## Resource limits
 
-Aggregate limits (enforced by Compose on the DinD container):
+Aggregate limits (enforced by Compose on the DinD container; `DIND_MEMORY`
+sets both `mem_limit` and `memswap_limit`, so the budget includes no swap):
 
 | Variable | Default |
 | - | - |
@@ -113,16 +114,32 @@ Per-runner limits:
 **aggregate** — relies on the verified outer DinD resource budget. Individual
 runners do **not** have independently enforced limits; one runner may consume
 resources intended for others. This is the default and is documented as such.
+The budget is enforced by the kernel on the DinD container's cgroup; the
+`Resource limits` workflow (`.github/workflows/resource-limits.yaml`) shows
+an over-budget allocation in a nested container being OOM-killed, nested
+busy loops held to the CPU budget, and the nested daemon staying healthy.
 
 **strict** — requires per-runner cgroup enforcement through the Docker API
 and refuses to provision runners when enforcement is unavailable. It never
-silently omits requested limits. Nested rootless Docker may lack cgroup
-delegation depending on the host kernel and cgroup v2 configuration. At
+silently omits requested limits. The memory limit includes no swap
+(`MemorySwap` equals `Memory`).
+
+Strict mode is **not available with the default rootless DinD deployment**:
+the nested rootless daemon gets no delegated cgroup controllers and reports
+no memory/swap limit support, so the controller refuses to start (verified
+by `TestStrictModeResourceLimits` in the integration gate). It works with an
+external rootless daemon whose systemd user instance has the `memory`, `cpu`
+and `pids` controllers delegated
+(`Delegate=cpu cpuset io memory pids` in a `user@.service` drop-in; see
+<https://rootlesscontaine.rs/getting-started/common/cgroup2/>). The
+`Resource limits` workflow runs that setup and proves, under load, that an
+over-limit allocation is OOM-killed without swapping, forks are denied at
+the PID limit and busy loops are throttled to the CPU quota. At
 startup the controller checks daemon capability flags (`SwapLimit`,
 `CPUCfsPeriod`/`CPUCfsQuota`, `PidsLimit`) and then runs a disposable probe
 container from the runner image, with the exact runner security profile and
-limits, that reads the memory, CPU and PID limits the kernel actually applies
-from its own cgroup (v2 or v1). The limits recorded in the daemon's container
+limits, that reads the memory, swap, CPU and PID limits the kernel actually
+applies from its own cgroup (v2 or v1). The limits recorded in the daemon's container
 configuration are not accepted as evidence: a nested daemon without cgroup
 delegation records them without enforcing them. If any limit is missing or
 differs, the controller refuses to start and names the unenforced resource.

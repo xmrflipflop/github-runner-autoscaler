@@ -133,10 +133,21 @@ go mod verify
   `DOCKER_CERT_PATH`); plaintext TCP is rejected. Strict resource-limit mode
   verifies EFFECTIVE enforcement at startup: a disposable `managed=false`
   probe (runner image, runner HostConfig, private cgroupns) reads
-  memory/cpu/pids limits from cgroup v2 or v1 inside the container; the
+  memory/swap/cpu/pids limits from cgroup v2 or v1 inside the container; the
   HostConfig echoed by the daemon is not evidence. The Docker client is
   accessed through the `dockerAPI` interface so these paths are unit
   tested with a fake.
+- Memory limits never include swap: strict mode sets `MemorySwap = Memory`
+  and Compose sets `memswap_limit = mem_limit` (Docker's default allows swap
+  equal to the memory limit, doubling it).
+- Strict mode is impossible on the default rootless DinD deployment (nested
+  rootless dockerd has no delegated cgroup controllers -> SwapLimit=false ->
+  refuses to start, by design). It needs a host rootless daemon under a
+  systemd user instance with `Delegate=cpu cpuset io memory pids`.
+  `.github/workflows/resource-limits.yaml` proves both modes under load
+  (aggregate: DinD cgroup; strict: `-tags "integration limits"`
+  `TestStrictLimitsEnforcedUnderLoad` on such a host daemon, installed from
+  pinned static Docker binaries because the CI host has no Docker apt repo).
 
 ## Conventions
 
@@ -169,7 +180,11 @@ go mod verify
   provenance) -> `verify` (cosign verify / verify-attestation, gh
   attestation verify) -> `promote` (`.github/scripts/promote.sh`:
   `imagetools create` from the digest; then anonymous pull + verify).
-  No consumer tag exists before `promote`.
+  No consumer tag exists before `promote`. After promote, `published`
+  (matrix ubuntu-24.04 / ubuntu-24.04-arm, no registry credentials) pulls
+  the digest anonymously, cosign-verifies signature + SPDX attestation and
+  runs `--version`, `validate-config` and `preflight` via the Compose
+  controller service against rootless DinD.
 - Promotion guards (tested by `test/workflow/promote_test.sh`): immutable
   `sha-<sha>`/`<version>` tags never move to a different digest (except
   `sha-<sha>` already built from the same commit by the other channel);
