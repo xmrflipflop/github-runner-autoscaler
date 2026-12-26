@@ -1059,7 +1059,10 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 //     stays in provisioning, holding capacity, until reconciliation either
 //     finds the container through its ownership labels or confirms it absent;
 //   - a failure before any creation attempt (JIT configuration) holds no
-//     container and is marked failed immediately.
+//     container and is marked failed immediately. The failure is ambiguous
+//     for GitHub, though: the service may have created the identity before
+//     the request timed out or its response was lost, so the identity is
+//     released (a no-op when GitHub reports it absent).
 //
 // Consecutive failures drive the bounded exponential-backoff retry budget.
 func (c *Controller) failProvisioning(ctx context.Context, name, containerID string, createAttempted bool, err error) {
@@ -1090,6 +1093,7 @@ func (c *Controller) failProvisioning(ctx context.Context, name, containerID str
 				slog.String("error", mvErr.Error()))
 		}
 		c.persist(name)
+		c.releaseIdentity(ctx, name)
 	}
 }
 
