@@ -616,7 +616,9 @@ func TestNotConnectedRunnerRemovedAndDeregistered(t *testing.T) {
 
 // TestLookupFailureNeverRemoves verifies the conservative fallback: while
 // GitHub status lookups fail, nothing is inferred and nothing is removed,
-// however old the last not-ready observation is.
+// however old the last not-ready observation is. A failed lookup restarts
+// the not-ready window, so once lookups recover the runner is not removed
+// on the strength of the observation made before the outage.
 func TestLookupFailureNeverRemoves(t *testing.T) {
 	c, fake := testController(t)
 	reg := &fakeRegistry{def: offline}
@@ -637,16 +639,131 @@ func TestLookupFailureNeverRemoves(t *testing.T) {
 	if r.Phase != reconcile.PhaseProvisioning {
 		t.Fatalf("phase = %s, want provisioning (nothing inferred from a failed lookup)", r.Phase)
 	}
+	if !r.NotReadySince.IsZero() {
+		t.Fatal("a failed lookup must reset the not-ready window")
+	}
 
-	// Lookups recover and still report offline: the original window (not a
-	// new one) is already past the timeout.
+	// Lookups recover and report offline: a NEW window starts; the runner
+	// is kept until that window exceeds the timeout.
 	reg.mu.Lock()
 	reg.err = nil
 	reg.mu.Unlock()
 	observeNow(t, c, fake, map[string]string{name: id})
 	c.reapExpired(context.Background())
-	if len(fake.removed) != 1 {
-		t.Fatalf("removed = %v, want the runner once lookups succeed again", fake.removed)
+	if len(fake.removed) != 0 {
+		t.Fatalf("removed = %v: the pre-outage observation must not count after a failed lookup", fake.removed)
+	}
+}
+
+// TestAPIOutageLongerThanRegistrationTimeout is the regression test for
+// the not-ready window surviving a GitHub API outage: a runner observed
+// offline, followed by an outage longer than RUNNER_REGISTRATION_TIMEOUT,
+// must not be removed when lookups recover. Removal requires a fresh,
+// continuous authoritative offline window, re-confirmed immediately before
+// the removal.
+func TestAPIOutageLongerThanRegistrationTimeout(t *testing.T) {
+	c, fake := testController(t)
+	reg := &fakeRegistry{def: offline}
+	c.SetRunnerRegistry(reg)
+	ctx := context.Background()
+	name, id := provisionOne(t, c, fake) // first lookup: offline, window starts
+	timeout := c.cfg.RunnerRegistrationTimeout
+
+	// The API goes down; reconciliation keeps trying during the outage.
+	reg.mu.Lock()
+	reg.err = errors.New("503 service unavailable")
+	reg.mu.Unlock()
+	for range 3 {
+		observeNow(t, c, fake, map[string]string{name: id})
+		c.retireChecks = map[string]time.Time{}
+		c.reapExpired(ctx)
+	}
+	// The outage lasted longer than the registration timeout (the earliest
+	// observation is now far in the past).
+	c.tracker.AgeNotReady(name, 2*timeout)
+	c.tracker.AgeCreated(name, 2*timeout)
+	c.reapExpired(ctx)
+	if len(fake.removed) != 0 {
+		t.Fatalf("removed during the outage: %v", fake.removed)
+	}
+
+	// The API recovers: the first successful lookup starts a new window.
+	reg.mu.Lock()
+	reg.err = nil
+	reg.mu.Unlock()
+	observeNow(t, c, fake, map[string]string{name: id})
+	c.retireChecks = map[string]time.Time{}
+	c.reapExpired(ctx)
+	if len(fake.removed) != 0 || len(reg.deregs()) != 0 {
+		t.Fatalf("removed=%v deregistered=%v right after the outage; API unavailability is not proof of inactivity",
+			fake.removed, reg.deregs())
+	}
+	r, _ := c.tracker.Get(name)
+	if r.NotReadySince.IsZero() || time.Since(r.NotReadySince) > time.Minute {
+		t.Fatalf("a new not-ready window must start at the first post-outage observation, got %v", r.NotReadySince)
+	}
+
+	// Lookups fail again just as the new window would expire: the fresh
+	// pre-removal lookup fails, so the runner is preserved and the window
+	// restarts.
+	c.tracker.AgeNotReady(name, timeout+time.Minute)
+	reg.mu.Lock()
+	reg.err = errors.New("503 service unavailable")
+	reg.mu.Unlock()
+	c.retireChecks = map[string]time.Time{}
+	c.reapExpired(ctx)
+	if len(fake.removed) != 0 {
+		t.Fatalf("removed although the fresh pre-removal lookup failed: %v", fake.removed)
+	}
+	if r, _ := c.tracker.Get(name); !r.NotReadySince.IsZero() {
+		t.Fatal("the failed pre-removal lookup must restart the window")
+	}
+
+	// A full window of fresh offline observations: removed and deregistered.
+	reg.mu.Lock()
+	reg.err = nil
+	reg.mu.Unlock()
+	observeNow(t, c, fake, map[string]string{name: id})
+	c.tracker.AgeNotReady(name, timeout+time.Minute)
+	c.retireChecks = map[string]time.Time{}
+	c.reapExpired(ctx)
+	if len(fake.removed) != 1 || fake.removed[0] != id {
+		t.Fatalf("removed = %v, want [%s] after a fresh continuous offline window", fake.removed, id)
+	}
+	if got := reg.deregs(); len(got) != 1 || got[0] != name {
+		t.Fatalf("deregistered = %v, want [%s] exactly once", got, name)
+	}
+}
+
+// TestNotReadyRemovalRequiresFreshObservation verifies that the not-ready
+// reaper re-checks GitHub immediately before removal: a runner that came
+// online (or became busy) since the last throttled observation is resolved,
+// not removed.
+func TestNotReadyRemovalRequiresFreshObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		now   gh.RunnerStatus
+		phase reconcile.Phase
+	}{
+		{"now online and idle", onlineIdle, reconcile.PhaseIdle},
+		{"now busy", onlineBusy, reconcile.PhaseRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, fake := testController(t)
+			reg := &fakeRegistry{def: offline}
+			c.SetRunnerRegistry(reg)
+			name, _ := provisionOne(t, c, fake)
+			c.tracker.AgeNotReady(name, c.cfg.RunnerRegistrationTimeout+time.Minute)
+			reg.set(name, tc.now)
+			c.reapExpired(context.Background())
+			if len(fake.removed) != 0 || len(reg.deregs()) != 0 {
+				t.Fatalf("removed=%v deregistered=%v; the fresh observation shows the runner connected",
+					fake.removed, reg.deregs())
+			}
+			if r, _ := c.tracker.Get(name); r.Phase != tc.phase {
+				t.Fatalf("phase = %s, want %s", r.Phase, tc.phase)
+			}
+		})
 	}
 }
 
@@ -728,18 +845,23 @@ func TestUnexpectedTerminationDeregisters(t *testing.T) {
 }
 
 // TestDeregistrationRetriesAndOwnership verifies bounded retries of a
-// failed deregistration and that identities owned by another scale set are
-// never retried.
+// failed deregistration after a confirmed container removal and that
+// identities owned by another scale set are never retried.
 func TestDeregistrationRetriesAndOwnership(t *testing.T) {
 	c, fake := testController(t)
 	reg := &fakeRegistry{def: onlineIdle, deregErr: errors.New("github api unavailable")}
 	c.SetRunnerRegistry(reg)
-	name, _ := provisionOne(t, c, fake)
-	if err := c.scaleTo(context.Background(), 0); err != nil { // retire the surplus idle runner
+	name, id := provisionOne(t, c, fake)
+	// The container exits without a job event: removed, identity pending.
+	fake.listResult = []container.Summary{{ID: id, State: testStateExited, Labels: managedLabels(name)}}
+	if err := c.reconcileDocker(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, pending := c.pendingDeregister[name]; !pending {
 		t.Fatal("a failed deregistration must be retried")
+	}
+	if got := c.store.PendingDeregistrations(); len(got) != 1 || got[0] != name {
+		t.Fatalf("pending deregistration must be persisted, got %v", got)
 	}
 	reg.mu.Lock()
 	reg.deregErr = nil
@@ -751,12 +873,16 @@ func TestDeregistrationRetriesAndOwnership(t *testing.T) {
 	if _, pending := c.pendingDeregister[name]; pending || len(reg.deregs()) != 1 {
 		t.Fatalf("retry must deregister the identity (pending=%v, deregistered=%v)", pending, reg.deregs())
 	}
+	if got := c.store.PendingDeregistrations(); len(got) != 0 {
+		t.Fatalf("completed deregistration must leave the persisted list, got %v", got)
+	}
 
 	c2, fake2 := testController(t)
 	reg2 := &fakeRegistry{def: onlineIdle, notOwned: true}
 	c2.SetRunnerRegistry(reg2)
-	name2, _ := provisionOne(t, c2, fake2)
-	if err := c2.scaleTo(context.Background(), 0); err != nil {
+	name2, id2 := provisionOne(t, c2, fake2)
+	fake2.listResult = []container.Summary{{ID: id2, State: testStateExited, Labels: managedLabels(name2)}}
+	if err := c2.reconcileDocker(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, pending := c2.pendingDeregister[name2]; pending {

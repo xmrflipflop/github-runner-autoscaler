@@ -244,10 +244,20 @@ func (c *Client) RunnerStatus(ctx context.Context, runnerName string) (RunnerSta
 // expected scale set; it is never deregistered.
 var ErrRunnerNotOwned = errors.New("runner identity belongs to a different scale set")
 
+// ErrRunnerBusy reports that the Actions service refused to deregister a
+// runner because a job is assigned to it or running on it
+// (JobStillRunningException). The runner must be preserved.
+var ErrRunnerBusy = errors.New("runner has a job assigned or running")
+
 // DeregisterRunner removes the GitHub runner identity with this name, but
 // only when it belongs to scaleSetID (ownership is established from the
 // scale set API, not from the name alone). It reports whether an identity
 // was removed; an absent identity is not an error.
+//
+// Deregistration is also the upstream-supported way to withdraw a runner
+// from scheduling before its container is terminated: once the identity is
+// gone no job can be assigned to it, and the Actions service refuses the
+// removal (ErrRunnerBusy) while a job is assigned to or running on it.
 func (c *Client) DeregisterRunner(ctx context.Context, runnerName string, scaleSetID int) (bool, error) {
 	ref, err := c.inner.GetRunnerByName(ctx, runnerName)
 	if err != nil {
@@ -261,9 +271,23 @@ func (c *Client) DeregisterRunner(ctx context.Context, runnerName string, scaleS
 			ErrRunnerNotOwned, runnerName, ref.ID, ref.RunnerScaleSetID, scaleSetID)
 	}
 	if err := c.inner.RemoveRunner(ctx, int64(ref.ID)); err != nil {
-		return false, fmt.Errorf("failed to deregister runner %q (id %d): %w", runnerName, ref.ID, err)
+		return false, deregisterError(runnerName, int64(ref.ID), err)
 	}
 	return true, nil
+}
+
+// deregisterError classifies a RemoveRunner failure: a runner with an
+// assigned or running job is ErrRunnerBusy, an identity that vanished in the
+// meantime is not an error, anything else is returned as is.
+func deregisterError(runnerName string, id int64, err error) error {
+	switch {
+	case errors.Is(err, scaleset.JobStillRunningError):
+		return fmt.Errorf("%w: runner %q (id %d): %w", ErrRunnerBusy, runnerName, id, err)
+	case errors.Is(err, scaleset.RunnerNotFoundError):
+		return nil
+	default:
+		return fmt.Errorf("failed to deregister runner %q (id %d): %w", runnerName, id, err)
+	}
 }
 
 // GenerateJITConfig generates a just-in-time runner configuration for the

@@ -333,13 +333,63 @@ func TestMarkRunningIsAtomic(t *testing.T) {
 		t.Fatal("a job event must mark the runner registered")
 	}
 
-	// A rejected transition must not record the job: running->running is
-	// not a valid transition.
-	if err := tr.MarkRunning("r", "other"); err == nil {
-		t.Fatal("running->running must be rejected")
+	// A redelivered (or delayed) job started event for a running runner is
+	// idempotent and never replaces the recorded job.
+	if err := tr.MarkRunning("r", "other"); err != nil {
+		t.Fatalf("running->running must be idempotent: %v", err)
 	}
 	if got, _ := tr.Get("r"); got.JobID != "job" {
+		t.Fatalf("a repeated event must not replace the job, got %q", got.JobID)
+	}
+
+	// A runner marked running from GitHub's busy status (job ID unknown)
+	// records the job ID from the delayed job started event.
+	_ = tr.Add(&Runner{Name: "b", Phase: PhaseProvisioning, CreatedAt: time.Now()})
+	if err := tr.MarkRunning("b", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.MarkRunning("b", "late-job"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := tr.Get("b"); got.JobID != "late-job" {
+		t.Fatalf("delayed job started must record the job ID, got %q", got.JobID)
+	}
+
+	// A rejected transition must not record the job: cleaning->running is
+	// not a valid transition.
+	_ = tr.Add(&Runner{Name: "c", Phase: PhaseProvisioning, CreatedAt: time.Now()})
+	_ = tr.Move("c", PhaseCleaning)
+	if err := tr.MarkRunning("c", "x"); err == nil {
+		t.Fatal("cleaning->running must be rejected")
+	}
+	if got, _ := tr.Get("c"); got.JobID != "" {
 		t.Fatalf("rejected transition must not record the job, got %q", got.JobID)
+	}
+}
+
+// TestLookupFailureResetsNotReadyWindow verifies that the not-ready window
+// is continuous: a failed lookup restarts it, so an API outage is never
+// counted as time the runner was observed offline.
+func TestLookupFailureResetsNotReadyWindow(t *testing.T) {
+	tr := NewTracker(CapacityPolicy{MaxRunners: 2}, config.LimitModeAggregate)
+	_ = tr.Add(&Runner{Name: "r", Phase: PhaseProvisioning, CreatedAt: time.Now()})
+	_ = tr.SetContainer("r", "cid", time.Now())
+	t0 := time.Now().Add(-time.Hour)
+	tr.RecordLookup("r", true, false, t0)
+	if got := tr.NotReadyExpired(time.Minute, time.Now()); len(got) != 1 {
+		t.Fatalf("expired = %v, want [r] after a continuous offline window", got)
+	}
+	tr.RecordLookup("r", false, true, time.Now())
+	if got, _ := tr.Get("r"); !got.NotReadySince.IsZero() || !got.LookupFailing {
+		t.Fatalf("failed lookup must reset the window and mark failing: %+v", got)
+	}
+	now := time.Now()
+	tr.RecordLookup("r", true, false, now)
+	if got := tr.NotReadyExpired(time.Minute, now.Add(30*time.Second)); len(got) != 0 {
+		t.Fatalf("expired = %v: the window must restart after a failed lookup", got)
+	}
+	if got := tr.NotReadyExpired(time.Minute, now.Add(2*time.Minute)); len(got) != 1 {
+		t.Fatalf("expired = %v, want [r] once the new window exceeds the timeout", got)
 	}
 }
 

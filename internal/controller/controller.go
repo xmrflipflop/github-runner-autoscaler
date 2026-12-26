@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -63,7 +64,10 @@ type RunnerRegistry interface {
 	RunnerStatus(ctx context.Context, runnerName string) (gh.RunnerStatus, error)
 	// DeregisterRunner removes the runner identity if it belongs to
 	// scaleSetID, reporting whether one was removed (absent is not an
-	// error). Identities of other scale sets are never removed.
+	// error). Identities of other scale sets are never removed
+	// (gh.ErrRunnerNotOwned). It also withdraws a runner from scheduling:
+	// GitHub refuses the removal with gh.ErrRunnerBusy while a job is
+	// assigned to or running on the runner.
 	DeregisterRunner(ctx context.Context, runnerName string, scaleSetID int) (bool, error)
 }
 
@@ -111,10 +115,17 @@ type Controller struct {
 	// runner. Owned by the event loop.
 	statusChecks map[string]time.Time
 
+	// retireChecks throttles retirement attempts per runner (each attempt
+	// performs a fresh GitHub status lookup and a withdrawal). Owned by the
+	// event loop.
+	retireChecks map[string]time.Time
+
 	// pendingDeregister holds runner identities to deregister after their
-	// container was removed without a job completion (failed registration,
-	// unexpected termination, scale-down). Retried on a bounded schedule.
-	// Owned by the event loop.
+	// container was confirmed gone without a job completion (failed
+	// registration, unexpected termination, external deletion, stale
+	// containers found at startup). Retried on a bounded schedule and
+	// mirrored in the state store so a restart resumes them. Owned by the
+	// event loop.
 	pendingDeregister map[string]retryState
 
 	// Readiness signals (guarded by mu): the outcome of the latest Docker
@@ -199,6 +210,7 @@ func New(cfg *config.Config, ghClient *gh.Client, provisioner RunnerProvisioner,
 		reconcileInterval: defaultReconcileInterval,
 		cleanupRetry:      map[string]retryState{},
 		statusChecks:      map[string]time.Time{},
+		retireChecks:      map[string]time.Time{},
 		pendingDeregister: map[string]retryState{},
 	}
 }
@@ -530,10 +542,16 @@ func (c *Controller) reconcileDocker(ctx context.Context) error {
 
 		summary, found := byID[r.ContainerID]
 		if !found {
-			// Container is gone: removal is confirmed, release the record.
+			// Container is gone (deleted externally, or removed by a
+			// previous pass whose confirmation was lost): removal is
+			// confirmed, release the record and the identity it may have
+			// left registered.
 			c.logger.Info("reconciliation: tracked runner container vanished; releasing record",
 				slog.String("runner", name))
 			c.forget(name)
+			if !r.Completed && !r.Deregistered {
+				c.releaseIdentity(ctx, name)
+			}
 			continue
 		}
 
@@ -597,7 +615,9 @@ func (c *Controller) reconcileDocker(ctx context.Context) error {
 				_ = c.tracker.Recover(name, summary.ID, reconcile.PhaseCleaning, time.Time{})
 				c.scheduleCleanupRetry(name)
 				c.persist(name)
+				continue
 			}
+			c.releaseIdentity(ctx, summary.Labels[docker.LabelRunner])
 			continue
 		}
 		started, err := c.provision.StartedAt(ctx, summary.ID)
@@ -631,6 +651,9 @@ func (c *Controller) reconcileContainerless(ctx context.Context, r reconcile.Run
 			if err := c.tracker.Move(r.Name, reconcile.PhaseFailed); err == nil {
 				c.persist(r.Name)
 			}
+			// The JIT configuration created an (offline) identity before
+			// the creation attempt; no container runs it.
+			c.releaseIdentity(ctx, r.Name)
 		}
 		return
 	}
@@ -817,7 +840,9 @@ func (c *Controller) sessionAcquire(ctx context.Context, requestIDs []int64) ([]
 //   - identity absent or offline: not connected; the observation starts or
 //     continues the not-ready window that reapExpired bounds with
 //     RUNNER_REGISTRATION_TIMEOUT;
-//   - lookup failure: nothing is inferred and nothing is removed.
+//   - lookup failure: nothing is inferred and nothing is removed; the
+//     not-ready window restarts (API unavailability is not evidence that the
+//     runner stayed disconnected).
 //
 // Container age or start time is never used. Lookups are throttled per
 // runner.
@@ -945,14 +970,14 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 	)
 
 	// Active scale-down: retire surplus idle runners now instead of waiting
-	// for the idle timeout. Running runners are never retired here.
+	// for the idle timeout. Running runners are never retired here, and an
+	// idle runner is retired only after GitHub confirms it is not busy and it
+	// was withdrawn from scheduling (retireIdle).
 	for _, name := range c.tracker.SurplusIdle(desired) {
 		if c.ShutdownRequested() {
 			break
 		}
-		c.logger.Info("retiring surplus idle runner to converge to desired capacity",
-			slog.String("runner", name))
-		c.attemptRemoval(ctx, name)
+		c.retireIdle(ctx, name, "surplus capacity")
 	}
 
 	gap := c.tracker.ScaleUpGap(assignedJobs)
@@ -1087,12 +1112,12 @@ func (c *Controller) policyDesired(assignedJobs int) int {
 // reapExpired removes idle runners past the idle timeout and runners past
 // the maximum lifetime. Runners whose phase is unknown are never removed by
 // timers: their state must be confirmed first. Running runners are never
-// removed by timers either.
+// removed by timers either. Idle runners are retired only through
+// retireIdle, which revalidates GitHub's status first.
 func (c *Controller) reapExpired(ctx context.Context) {
 	now := time.Now()
 	for _, name := range c.tracker.ExpireIdle(c.cfg.RunnerIdleTimeout, now) {
-		c.logger.Info("removing idle runner past idle timeout", slog.String("runner", name))
-		c.attemptRemoval(ctx, name)
+		c.retireIdle(ctx, name, "idle timeout")
 	}
 	for _, name := range c.tracker.ExpireLifetime(c.cfg.RunnerMaxLifetime, now) {
 		r, ok := c.tracker.Get(name)
@@ -1106,24 +1131,19 @@ func (c *Controller) reapExpired(ctx context.Context) {
 				slog.String("runner", name))
 			continue
 		}
-		c.logger.Info("removing runner past maximum lifetime",
-			slog.String("runner", name),
-			slog.String("phase", r.Phase.String()))
-		c.attemptRemoval(ctx, name)
+		c.retireIdle(ctx, name, "maximum lifetime")
 	}
 	if c.registryLookup != nil {
 		// Authoritative path: GitHub reported the runner not connected (its
 		// identity absent or offline) and not busy, continuously for longer
-		// than the registration timeout, with no failed lookup since. Such
-		// a runner cannot be executing a job. This covers failed
-		// registration, expired JIT configurations, and unknown runners
-		// after a restart whose process never reconnected.
+		// than the registration timeout, with no failed lookup since (a
+		// failed lookup restarts the window). Such a runner cannot be
+		// executing a job. This covers failed registration, expired JIT
+		// configurations, and unknown runners after a restart whose process
+		// never reconnected. The removal additionally requires a FRESH
+		// authoritative offline/absent observation (retireNotReady).
 		for _, name := range c.tracker.NotReadyExpired(c.cfg.RunnerRegistrationTimeout, now) {
-			r, _ := c.tracker.Get(name)
-			c.logger.Warn("GitHub reports runner not connected beyond the registration timeout; removing",
-				slog.String("runner", name),
-				slog.String("phase", r.Phase.String()))
-			c.attemptRemoval(ctx, name)
+			c.retireNotReady(ctx, name)
 		}
 	} else {
 		// No authoritative status source: reap unconfirmed provisioning
@@ -1180,13 +1200,154 @@ func (c *Controller) attemptRemoval(ctx context.Context, name string) bool {
 	c.forget(name)
 	// The container is confirmed gone, so the runner process cannot be
 	// executing anything. Unless GitHub reported its job completed (the
-	// ephemeral runner then deregisters itself), its identity may remain
-	// registered (offline): deregister it, scoped to this scale set.
-	if !r.Completed && c.registryLookup != nil && c.scaleSetID != 0 {
-		c.pendingDeregister[name] = retryState{}
-		c.deregister(ctx, name)
+	// ephemeral runner then deregisters itself) or the identity was already
+	// withdrawn before removal, it may remain registered (offline).
+	if !r.Completed && !r.Deregistered {
+		c.releaseIdentity(ctx, name)
 	}
 	return true
+}
+
+// retireIdle removes an idle runner selected by the idle timeout, the
+// maximum lifetime or surplus-capacity scale-down. The local idle phase may
+// be stale: GitHub can assign a job at any moment and the job started event
+// may be delayed. The runner is therefore removed only when
+//
+//  1. a fresh GitHub status lookup succeeds and reports it NOT busy (a busy
+//     runner is tracked as running; a failed lookup preserves it), and
+//  2. it was withdrawn from scheduling by deregistering its identity, which
+//     GitHub refuses (ErrRunnerBusy) while a job is assigned to or running on
+//     it; once the identity is gone no job can be assigned to it.
+//
+// Uncertain runners are preserved and retried on a later pass. Without an
+// authoritative status source the runner is preserved. It reports whether
+// the runner was removed.
+func (c *Controller) retireIdle(ctx context.Context, name, reason string) bool {
+	r, ok := c.tracker.Get(name)
+	if !ok || r.Phase != reconcile.PhaseIdle {
+		return false
+	}
+	if c.registryLookup == nil || c.scaleSetID == 0 {
+		c.logger.Warn("cannot confirm idle runner is not busy without a GitHub status source; preserving",
+			slog.String("runner", name), slog.String("reason", reason))
+		return false
+	}
+	if !c.retireAttemptDue(name) {
+		return false
+	}
+	now := time.Now()
+	st, err := c.registryLookup.RunnerStatus(ctx, name)
+	if err != nil {
+		c.tracker.RecordLookup(name, false, true, now)
+		c.metrics.IncGitHubFailure()
+		c.logger.Warn("runner status unavailable; idle runner preserved, retrying later",
+			slog.String("runner", name), slog.String("reason", reason),
+			slog.String("error", c.registry.RedactError(err).Error()))
+		return false
+	}
+	c.tracker.RecordLookup(name, !st.Busy && !st.Online, false, now)
+	if st.Busy {
+		c.markBusy(name, r, "GitHub reports runner busy; retirement cancelled (job started event not delivered yet)")
+		return false
+	}
+	c.logger.Info("retiring idle runner",
+		slog.String("runner", name), slog.String("reason", reason),
+		slog.Bool("online", st.Online), slog.Bool("identity_exists", st.Exists))
+	return c.withdrawAndRemove(ctx, name)
+}
+
+// retireNotReady removes an unconfirmed provisioning or unknown runner whose
+// continuous not-ready window exceeded RUNNER_REGISTRATION_TIMEOUT, but only
+// after a FRESH authoritative lookup still reports it offline or absent and
+// not busy. A lookup failure restarts the window and preserves the runner;
+// a runner now online or busy is resolved by observeRunner instead. It
+// reports whether the runner was removed.
+func (c *Controller) retireNotReady(ctx context.Context, name string) bool {
+	if !c.retireAttemptDue(name) {
+		return false
+	}
+	delete(c.statusChecks, name) // force a fresh lookup
+	c.observeRunner(ctx, name)
+	now := time.Now()
+	if !slices.Contains(c.tracker.NotReadyExpired(c.cfg.RunnerRegistrationTimeout, now), name) {
+		return false
+	}
+	r, _ := c.tracker.Get(name)
+	c.logger.Warn("GitHub reports runner not connected beyond the registration timeout; removing",
+		slog.String("runner", name),
+		slog.String("phase", r.Phase.String()))
+	return c.withdrawAndRemove(ctx, name)
+}
+
+// retireAttemptDue throttles retirement attempts per runner: each attempt
+// performs fresh GitHub calls, and a preserved runner is retried on later
+// passes.
+func (c *Controller) retireAttemptDue(name string) bool {
+	now := time.Now()
+	if last, ok := c.retireChecks[name]; ok && now.Sub(last) < statusCheckInterval {
+		return false
+	}
+	c.retireChecks[name] = now
+	return true
+}
+
+// withdrawAndRemove withdraws a runner from GitHub scheduling by
+// deregistering its identity (scoped to this scale set) and removes its
+// container only once the withdrawal succeeded. GitHub refusing the removal
+// because a job is assigned or running preserves the runner as running;
+// any other failure preserves it for a later attempt.
+func (c *Controller) withdrawAndRemove(ctx context.Context, name string) bool {
+	r, ok := c.tracker.Get(name)
+	if !ok {
+		return false
+	}
+	_, err := c.registryLookup.DeregisterRunner(ctx, name, c.scaleSetID)
+	switch {
+	case err == nil:
+		c.tracker.MarkDeregistered(name)
+	case errors.Is(err, gh.ErrRunnerBusy):
+		c.markBusy(name, r, "GitHub refused to withdraw runner because a job is assigned or running; preserving")
+		return false
+	case errors.Is(err, gh.ErrRunnerNotOwned):
+		c.logger.Error("runner identity is not owned by this scale set; preserving runner",
+			slog.String("runner", name), slog.String("error", c.registry.RedactError(err).Error()))
+		return false
+	default:
+		c.metrics.IncGitHubFailure()
+		c.logger.Warn("failed to withdraw runner from scheduling; preserving, retrying later",
+			slog.String("runner", name), slog.String("error", c.registry.RedactError(err).Error()))
+		return false
+	}
+	return c.attemptRemoval(ctx, name)
+}
+
+// markBusy tracks a runner GitHub reports busy as running, so neither timers
+// nor scale-down remove it; its job completion event removes it.
+func (c *Controller) markBusy(name string, r reconcile.Runner, msg string) {
+	if err := c.tracker.MarkRunning(name, r.JobID); err != nil {
+		c.logger.Warn("lifecycle transition rejected", slog.String("runner", name), slog.String("error", err.Error()))
+		return
+	}
+	c.persist(name)
+	c.logger.Info(msg, slog.String("runner", name), slog.String("previous_phase", r.Phase.String()))
+}
+
+// releaseIdentity is the single path that deregisters the GitHub identity of
+// a runner whose container is confirmed gone (removed, deleted externally,
+// missing at startup) or never existed, when no job completion was reported.
+// Ownership is validated by DeregisterRunner (only identities of this scale
+// set are removed). The pending attempt is persisted so a restart resumes
+// it, and transient failures are retried on a bounded schedule. Empty names
+// (containers without a runner-name label) have no identity to release.
+func (c *Controller) releaseIdentity(ctx context.Context, name string) {
+	if name == "" || c.registryLookup == nil || c.scaleSetID == 0 {
+		return
+	}
+	if _, pending := c.pendingDeregister[name]; !pending {
+		c.pendingDeregister[name] = retryState{}
+	}
+	c.store.AddPendingDeregistration(name)
+	c.deregister(ctx, name)
 }
 
 // deregister removes the GitHub identity of a runner whose container is
@@ -1196,19 +1357,19 @@ func (c *Controller) deregister(ctx context.Context, name string) {
 	removed, err := c.registryLookup.DeregisterRunner(ctx, name, c.scaleSetID)
 	switch {
 	case err == nil:
-		delete(c.pendingDeregister, name)
+		c.endDeregistration(name)
 		if removed {
 			c.logger.Info("deregistered runner identity from GitHub", slog.String("runner", name))
 		}
 	case errors.Is(err, gh.ErrRunnerNotOwned):
-		delete(c.pendingDeregister, name)
+		c.endDeregistration(name)
 		c.logger.Error("runner identity is not owned by this scale set; not deregistering",
 			slog.String("runner", name), slog.String("error", c.registry.RedactError(err).Error()))
 	default:
 		st := c.pendingDeregister[name]
 		st.attempts++
 		if st.attempts >= maxDeregisterAttempts {
-			delete(c.pendingDeregister, name)
+			c.endDeregistration(name)
 			c.logger.Warn("giving up deregistering runner identity; GitHub expires offline ephemeral runners on its own",
 				slog.String("runner", name), slog.String("error", c.registry.RedactError(err).Error()))
 			return
@@ -1219,6 +1380,13 @@ func (c *Controller) deregister(ctx context.Context, name string) {
 		c.logger.Warn("runner identity deregistration failed; will retry",
 			slog.String("runner", name), slog.String("error", c.registry.RedactError(err).Error()))
 	}
+}
+
+// endDeregistration drops a pending deregistration from memory and from the
+// state store.
+func (c *Controller) endDeregistration(name string) {
+	delete(c.pendingDeregister, name)
+	c.store.RemovePendingDeregistration(name)
 }
 
 // retryDeregistrations retries pending identity deregistrations whose retry
@@ -1248,6 +1416,7 @@ func (c *Controller) scheduleCleanupRetry(name string) time.Duration {
 func (c *Controller) forget(name string) {
 	delete(c.cleanupRetry, name)
 	delete(c.statusChecks, name)
+	delete(c.retireChecks, name)
 	c.tracker.Remove(name)
 	c.store.Delete(name)
 }
@@ -1299,6 +1468,12 @@ func (c *Controller) recover(ctx context.Context) error {
 	}
 	c.setDockerOK(true)
 
+	// Resume identity deregistrations left pending by the previous
+	// incarnation; the first reconciliation tick retries them.
+	for _, name := range c.store.PendingDeregistrations() {
+		c.pendingDeregister[name] = retryState{}
+	}
+
 	// Index discovered containers by name and container ID.
 	byName := make(map[string]container.Summary, len(managed))
 	byID := make(map[string]container.Summary, len(managed))
@@ -1309,6 +1484,10 @@ func (c *Controller) recover(ctx context.Context) error {
 		}
 		byID[summary.ID] = summary
 	}
+
+	// Containers acted on for a persisted record; the adoption loop below
+	// must not act on them again.
+	handled := make(map[string]bool, len(managed))
 
 	// Reconcile persisted records against discovered containers.
 	for _, rec := range c.store.Runners() {
@@ -1323,12 +1502,16 @@ func (c *Controller) recover(ctx context.Context) error {
 			}
 		}
 		if !found {
-			// The container is gone: drop the stale record.
+			// The container is gone: drop the stale record and release the
+			// identity it may have left registered.
 			c.logger.Info("dropping stale state record; container no longer exists",
 				slog.String("runner", rec.Name))
 			c.forget(rec.Name)
+			c.releaseIdentity(ctx, rec.Name)
 			continue
 		}
+
+		handled[rec.ContainerID] = true
 
 		// Validate the persisted phase against the actual container state.
 		// A persisted idle record whose container has exited is stale; a
@@ -1349,6 +1532,7 @@ func (c *Controller) recover(ctx context.Context) error {
 				continue
 			}
 			c.forget(rec.Name)
+			c.releaseIdentity(ctx, rec.Name)
 			continue
 		}
 
@@ -1387,7 +1571,7 @@ func (c *Controller) recover(ctx context.Context) error {
 		if name == "" {
 			name = fmt.Sprintf("recovered-%s", shortID(containerID))
 		}
-		if _, tracked := c.tracker.Get(name); tracked {
+		if _, tracked := c.tracker.Get(name); tracked || handled[containerID] {
 			continue // already reconciled from persisted state above
 		}
 
@@ -1409,6 +1593,7 @@ func (c *Controller) recover(ctx context.Context) error {
 				continue
 			}
 			c.forget(name)
+			c.releaseIdentity(ctx, summary.Labels[docker.LabelRunner])
 			continue
 		}
 

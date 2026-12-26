@@ -42,6 +42,11 @@ type RunnerRecord struct {
 type Snapshot struct {
 	InstanceID string         `json:"instance_id"`
 	Runners    []RunnerRecord `json:"runners"`
+	// PendingDeregistrations lists runner names whose GitHub identity must
+	// still be deregistered after their container was confirmed gone. They
+	// survive restarts so a pending cleanup resumes on the next start.
+	// Runner names are not secret.
+	PendingDeregistrations []string `json:"pending_deregistrations,omitempty"`
 }
 
 // Store persists snapshots atomically to a directory. A zero Store (or one
@@ -130,6 +135,45 @@ func (s *Store) Delete(name string) {
 		s.dirty = true
 	}
 	s.snap.Runners = kept
+}
+
+// PendingDeregistrations returns a copy of the runner names whose GitHub
+// identity deregistration is still pending.
+func (s *Store) PendingDeregistrations() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.snap.PendingDeregistrations...)
+}
+
+// AddPendingDeregistration records a pending identity deregistration. It is
+// idempotent.
+func (s *Store) AddPendingDeregistration(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range s.snap.PendingDeregistrations {
+		if n == name {
+			return
+		}
+	}
+	s.snap.PendingDeregistrations = append(s.snap.PendingDeregistrations, name)
+	s.dirty = true
+}
+
+// RemovePendingDeregistration drops a pending identity deregistration once it
+// has ended (deregistered, absent, not owned, or given up).
+func (s *Store) RemovePendingDeregistration(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.snap.PendingDeregistrations[:0]
+	for _, n := range s.snap.PendingDeregistrations {
+		if n != name {
+			kept = append(kept, n)
+		}
+	}
+	if len(kept) != len(s.snap.PendingDeregistrations) {
+		s.dirty = true
+	}
+	s.snap.PendingDeregistrations = kept
 }
 
 // Flush writes the state atomically if it changed. Writes use a temporary
