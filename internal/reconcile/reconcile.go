@@ -109,8 +109,10 @@ type Runner struct {
 	ExitObservedAt time.Time
 	// NotReadySince records when an authoritative GitHub lookup first
 	// reported the runner neither connected nor busy (identity absent, or
-	// present but offline). Any lookup reporting it online or busy clears
-	// it. Zero means no such observation (or readiness was seen since).
+	// present but offline). The window is CONTINUOUS: any lookup reporting
+	// the runner online or busy clears it, and so does a failed lookup (an
+	// unavailable API is not evidence that the runner stayed offline). Zero
+	// means no such observation since the last reset.
 	NotReadySince time.Time
 	// LookupFailing reports that the most recent GitHub status lookup
 	// failed. A runner is never removed on the strength of a stale
@@ -120,6 +122,10 @@ type Runner struct {
 	// The ephemeral runner deregisters itself then, so the controller does
 	// not deregister its identity.
 	Completed bool
+	// Deregistered records that the controller withdrew the runner's GitHub
+	// identity from scheduling before removing its container, so removal
+	// does not deregister it again.
+	Deregistered bool
 }
 
 // CapacityPolicy computes desired runner capacity from authoritative GitHub
@@ -260,6 +266,16 @@ func (t *Tracker) MarkRunning(name, jobID string) error {
 	if !ok {
 		return fmt.Errorf("runner %q not tracked", name)
 	}
+	if r.Phase == PhaseRunning {
+		// Idempotent: GitHub reported the runner busy before its (delayed)
+		// job started event arrived, or the event was redelivered. Record the
+		// job ID if it was not known yet.
+		if r.JobID == "" {
+			r.JobID = jobID
+		}
+		r.Registered = true
+		return nil
+	}
 	if r.Phase == PhaseProvisioning && !r.Registered {
 		if err := Transition(r.Phase, PhaseUnknown); err != nil {
 			return err
@@ -289,9 +305,11 @@ func (t *Tracker) MarkRegistered(name string) error {
 }
 
 // RecordLookup records the outcome of an authoritative GitHub status lookup
-// for a runner: failed lookups mark LookupFailing (keeping any earlier
-// observation), successful ones clear it and either start (notReady) or
-// clear the NotReadySince window.
+// for a runner. A failed lookup marks LookupFailing AND resets the
+// NotReadySince window: API unavailability is not proof that the runner
+// stayed disconnected, so the not-ready window must restart from the next
+// successful authoritative observation. Successful lookups clear
+// LookupFailing and either start/continue (notReady) or clear the window.
 func (t *Tracker) RecordLookup(name string, notReady, failed bool, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -301,6 +319,7 @@ func (t *Tracker) RecordLookup(name string, notReady, failed bool, now time.Time
 	}
 	if failed {
 		r.LookupFailing = true
+		r.NotReadySince = time.Time{}
 		return
 	}
 	r.LookupFailing = false
@@ -312,12 +331,14 @@ func (t *Tracker) RecordLookup(name string, notReady, failed bool, now time.Time
 	}
 }
 
-// NotReadyExpired returns runners that GitHub has authoritatively reported
-// as not connected and not busy for longer than timeout: unconfirmed
-// provisioning runners and unknown runners that hold a container. Runners
-// whose latest lookup failed are excluded, so uncertainty alone never
-// removes a runner. Idle and running runners are excluded: their state was
-// confirmed by GitHub.
+// NotReadyExpired returns runners that GitHub has authoritatively and
+// continuously reported as not connected and not busy for longer than
+// timeout: unconfirmed provisioning runners and unknown runners that hold a
+// container. Runners whose latest lookup failed are excluded (a failed lookup
+// also restarts the window), so uncertainty alone never removes a runner.
+// Idle and running runners are excluded: their state was confirmed by
+// GitHub. Callers must still obtain a fresh authoritative observation
+// before acting on the result.
 func (t *Tracker) NotReadyExpired(timeout time.Duration, now time.Time) []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -345,6 +366,16 @@ func (t *Tracker) AgeNotReady(name string, d time.Duration) {
 	defer t.mu.Unlock()
 	if r, ok := t.runners[name]; ok && !r.NotReadySince.IsZero() {
 		r.NotReadySince = r.NotReadySince.Add(-d)
+	}
+}
+
+// MarkDeregistered records that the runner's GitHub identity was withdrawn
+// (deregistered) before its container is removed.
+func (t *Tracker) MarkDeregistered(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.runners[name]; ok {
+		r.Deregistered = true
 	}
 }
 

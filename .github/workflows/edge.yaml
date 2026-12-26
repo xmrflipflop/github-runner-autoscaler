@@ -9,7 +9,9 @@ name: Publish edge image
 # those are reserved for Release Please releases (see release-please.yaml).
 # The candidate is built, scanned, signed, attested and verified by
 # publish.yaml before `edge` moves; see .github/scripts/promote.sh for the
-# promotion guards.
+# promotion guards. `edge` never moves back to an older commit: re-running
+# an earlier edge publish keeps the newer `edge` and only (re)verifies that
+# commit's immutable `sha-edge-<sha>` tag.
 
 on:
   push:

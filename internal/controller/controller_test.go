@@ -226,6 +226,9 @@ type fakeRegistry struct {
 	calls        int
 	deregErr     error
 	notOwned     bool
+	deregBusy    bool         // GitHub refuses: job assigned or running (JobStillRunningException)
+	onDereg      func(string) // called before each deregistration attempt
+	deregCalls   int
 	deregistered []string
 }
 
@@ -253,12 +256,22 @@ func (f *fakeRegistry) set(name string, st gh.RunnerStatus) {
 
 func (f *fakeRegistry) DeregisterRunner(_ context.Context, name string, _ int) (bool, error) {
 	f.mu.Lock()
+	hook := f.onDereg
+	f.mu.Unlock()
+	if hook != nil {
+		hook(name)
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deregCalls++
 	if f.deregErr != nil {
 		return false, f.deregErr
 	}
 	if f.notOwned {
 		return false, gh.ErrRunnerNotOwned
+	}
+	if f.deregBusy {
+		return false, gh.ErrRunnerBusy
 	}
 	f.deregistered = append(f.deregistered, name)
 	return true, nil

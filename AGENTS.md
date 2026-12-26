@@ -16,7 +16,9 @@ with rootless DinD (default) or an external rootless daemon.
   message is redelivered only after a restart). Its API:
   `NewClientWithGitHubApp`, `EnsureScaleSet` pattern via
   `GetRunnerScaleSet`/`CreateRunnerScaleSet`, `MessageSessionClient`,
-  `GenerateJitRunnerConfig`, and the `listener` package (`listener.New`,
+  `GenerateJitRunnerConfig`, `RemoveRunner` (maps the service's
+  `JobStillRunningException` to `scaleset.JobStillRunningError`; wrapped as
+  `gh.ErrRunnerBusy`), and the `listener` package (`listener.New`,
   `Listener.Run(ctx, Scaler)`, `InitialMessageID = -1`).
   `DefaultRetryConfig` is a **function** (`DefaultRetryConfig()`), not a value.
   `GetRunnerScaleSet` and `GetRunnerByName` report "absent" as `(nil, nil)`,
@@ -109,16 +111,31 @@ go mod verify
   the process connects; the SDK's RunnerReference has only id/name/scale
   set). `observeRunner` (unconfirmed provisioning + unknown, throttled 15s):
   online&&!busy -> idle, busy -> running, absent/offline -> not-ready window
-  (`Runner.NotReadySince`), lookup error -> `LookupFailing`, nothing
-  inferred. `reapExpired` removes runners not-ready beyond
-  RUNNER_REGISTRATION_TIMEOUT only when the latest lookup succeeded
-  (`Tracker.NotReadyExpired`); with no status source the old
-  provisioning-only timeout applies and unknown runners are retained.
-- After a confirmed container removal without a job completion
-  (`Runner.Completed` set by handleJobCompleted), the identity is
-  deregistered via `DeregisterRunner` only if GetRunnerByName shows it in
-  this scale set (`gh.ErrRunnerNotOwned` otherwise); bounded retries in
-  `pendingDeregister`. E2E GitHub-side checks must run BEFORE harness
+  (`Runner.NotReadySince`), lookup error -> `LookupFailing` AND the window
+  is RESET (an API outage is never proof of inactivity), nothing inferred.
+  `reapExpired` -> `retireNotReady` removes runners not-ready beyond
+  RUNNER_REGISTRATION_TIMEOUT only after a FRESH unthrottled lookup still
+  reports offline/absent (`Tracker.NotReadyExpired`); with no status
+  source the old provisioning-only timeout applies and unknown runners are
+  retained.
+- Idle retirement (idle timeout, max lifetime, surplus in `scaleTo`) goes
+  ONLY through `retireIdle`: fresh `RunnerStatus` (error -> preserve, busy
+  -> `markBusy`/running), then `withdrawAndRemove`: `DeregisterRunner`
+  BEFORE the container is removed (`gh.ErrRunnerBusy` -> preserved as
+  running; other errors -> preserved), `Runner.Deregistered` stops a second
+  deregistration. Attempts are throttled per runner (`retireChecks`, 15s).
+  No registry -> idle runners are never retired. `MarkRunning` is
+  idempotent for running runners (delayed JobStarted fills the job ID).
+  Residual: the assignment-vs-deregistration race is decided by the Actions
+  service (documented in docs/architecture.md); there is no drain API.
+- Identity cleanup has ONE path, `releaseIdentity` (after attemptRemoval,
+  vanished containers, recovery of missing/exited containers, untracked
+  exited containers, ambiguous creations confirmed absent), skipped when
+  `Runner.Completed`/`Deregistered` or the name has no runner label.
+  `DeregisterRunner` only removes identities GetRunnerByName shows in this
+  scale set (`gh.ErrRunnerNotOwned` otherwise); bounded retries in
+  `pendingDeregister`, mirrored in `state.Snapshot.PendingDeregistrations`
+  and reloaded by `recover`. E2E GitHub-side checks must run BEFORE harness
   cleanup, which deregisters leftovers itself.
 - Readiness signals (`Controller.ReadinessDetails`): `docker` (latest Docker
   op), `github_session` (polls via the `observedSession` listener-client
@@ -231,6 +248,13 @@ go mod verify
   to the manifest version) + publish.yaml prerelease; promote.sh gives
   `0.0.0-drill.<n>` ONLY its version tag. Procedure: docs/operations.md
   "Release recovery and drills".
+- `edge` is an `ordered` tag in promote.sh: it moves only forward along the
+  history (current tag's OCI revision label vs candidate via
+  `gh api repos/$GITHUB_REPOSITORY/compare/<cur>...<sha>` with `GH_TOKEN`
+  in the promote job): behind -> skip with warning, same commit -> move,
+  diverged/unreadable/API error -> fail closed. Tests use
+  `test/workflow/fake-gh.sh`. Re-runs of runs from older commits execute
+  THAT commit's script.
 - Promotion guards (tested by `test/workflow/promote_test.sh`): immutable
   `sha-<sha>`/`<version>` tags never move to a different digest (except
   `sha-<sha>` already built from the same commit by the other channel);

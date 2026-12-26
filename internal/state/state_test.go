@@ -55,6 +55,37 @@ func TestStoreDelete(t *testing.T) {
 	}
 }
 
+// TestPendingDeregistrationsPersist verifies that pending identity
+// deregistrations survive a restart and are idempotent.
+func TestPendingDeregistrationsPersist(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir, "i")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.AddPendingDeregistration("a")
+	store.AddPendingDeregistration("a")
+	store.AddPendingDeregistration("b")
+	if err := store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Open(dir, "i")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.PendingDeregistrations(); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("pending = %v, want [a b]", got)
+	}
+	reloaded.RemovePendingDeregistration("a")
+	if err := reloaded.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := Open(dir, "i")
+	if got := again.PendingDeregistrations(); len(got) != 1 || got[0] != "b" {
+		t.Fatalf("pending after removal = %v, want [b]", got)
+	}
+}
+
 func TestStoreWrongInstanceIgnored(t *testing.T) {
 	dir := t.TempDir()
 	store, _ := Open(dir, "instance-1")

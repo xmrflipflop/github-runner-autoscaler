@@ -12,14 +12,16 @@ execution without Kubernetes.
 
 ## Project status
 
-The controller and its deployment examples are under active hardening. Unit,
-race and script tests run on every change; the Docker integration gate and
-the end-to-end suite against real GitHub jobs are implemented but **have not
-yet completed a run**, and the rewritten image publishing pipeline has not
-yet published a release. Production readiness is not claimed until a fresh
-Compose deployment and a real workflow on the hardened runner have been
-validated. See the [claims classification](docs/security-validation.md#claims-classification)
-for what is configured, tested, unsupported and unverified.
+Unit, race and script tests run on every change. The Docker integration gate
+(a fresh rootless DinD Compose deployment from empty volumes), the resource
+limit checks and the live end-to-end suite against real GitHub jobs on the
+hardened runner container have completed successful runs, and the image
+pipeline publishes only signed, attested, natively tested multi-platform
+digests. The [validation matrix](docs/security-validation.md#automated-test-suites)
+lists the latest successful run of each suite, and the
+[claims classification](docs/security-validation.md#claims-classification)
+records what is tested, unsupported or still unverified, including the
+remaining limitations.
 
 ## Why?
 

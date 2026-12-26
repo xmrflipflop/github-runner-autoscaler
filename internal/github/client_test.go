@@ -38,3 +38,22 @@ func TestScaleSetLookupResult(t *testing.T) {
 		})
 	}
 }
+
+// TestDeregisterErrorClassification verifies that the Actions service's
+// refusal to remove a runner with an assigned or running job
+// (JobStillRunningException) is reported as ErrRunnerBusy, so the
+// controller preserves the runner, and that a vanished identity is not an
+// error.
+func TestDeregisterErrorClassification(t *testing.T) {
+	busy := deregisterError("r", 1, fmt.Errorf("remove: %w: still running", scaleset.JobStillRunningError))
+	if !errors.Is(busy, ErrRunnerBusy) {
+		t.Fatalf("JobStillRunningError must map to ErrRunnerBusy, got %v", busy)
+	}
+	if err := deregisterError("r", 1, fmt.Errorf("remove: %w", scaleset.RunnerNotFoundError)); err != nil {
+		t.Fatalf("a vanished identity is not an error, got %v", err)
+	}
+	other := errors.New("boom")
+	if err := deregisterError("r", 1, other); !errors.Is(err, other) || errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("other errors must be returned unclassified, got %v", err)
+	}
+}

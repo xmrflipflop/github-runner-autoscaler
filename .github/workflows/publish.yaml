@@ -38,7 +38,8 @@ name: Publish image
 #                (test/workflow/publish_graph_test.py).
 #   promote      .github/scripts/promote.sh: plan all tags first (immutable
 #                sha-/version tags never overwritten, latest/major/minor
-#                monotonic, prereleases never get stable tags), then create
+#                monotonic, edge only moves forward along the commit
+#                history, prereleases never get stable tags), then create
 #                them from the exact digest with `imagetools create` (no
 #                rebuild); finally log out and verify the tags, pulls and
 #                signatures anonymously.
@@ -771,6 +772,10 @@ jobs:
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
       COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
       IDENTITY_REGEXP: ${{ needs.prepare.outputs.identity_regexp }}
+      # Read-only (contents: read) token for the edge ordering guard: the
+      # GitHub compare API decides whether the candidate commit is newer
+      # than the commit behind the current `edge` tag.
+      GH_TOKEN: ${{ github.token }}
     steps:
       # Promotion guards from the triggering commit (== commit_sha on the
       # normal path; current main in recovery, never the historical copy).
