@@ -274,6 +274,10 @@ All images are multi-platform (`linux/amd64`, `linux/arm64`) and published to
   tags never overwritten. It is exercised with a disposable
   `0.0.0-drill.<n>` prerelease (`release-drill.yaml`, see
   [docs/operations.md](docs/operations.md#release-recovery-and-drills)).
+- `edge` only moves forward along the history. Publish runs created for
+  commits before that guard (before `78c0fd9`) must not be re-run: a re-run
+  uses that commit's unguarded script (see
+  [docs/operations.md](docs/operations.md#do-not-re-run-publish-runs-that-predate-the-edge-ordering-guard)).
 - All GitHub Actions are pinned to full commit SHAs; workflow permissions are
   least-privilege per job.
 - The final publish step verifies the promoted tags can be pulled and their
