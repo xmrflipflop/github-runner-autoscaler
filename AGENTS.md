@@ -130,7 +130,9 @@ go mod verify
   service (documented in docs/architecture.md); there is no drain API.
 - Identity cleanup has ONE path, `releaseIdentity` (after attemptRemoval,
   vanished containers, recovery of missing/exited containers, untracked
-  exited containers, ambiguous creations confirmed absent), skipped when
+  exited containers, ambiguous creations confirmed absent, failed JIT
+  config requests: the service may have created the identity before the
+  response was lost), skipped when
   `Runner.Completed`/`Deregistered` or the name has no runner label.
   `DeregisterRunner` only removes identities GetRunnerByName shows in this
   scale set (`gh.ErrRunnerNotOwned` otherwise); bounded retries in
@@ -164,7 +166,13 @@ go mod verify
   log attributes. JIT configs are registered as transient and never logged
   or mounted as files.
 - State: `internal/state` persists only non-secret runner records, atomic
-  writes, corrupt/foreign state ignored. Recovery reconciles three sources
+  fsynced writes, corrupt/foreign state ignored. Intents are flushed BEFORE
+  side effects: `scaleTo` flushes the provisioning record before
+  `GenerateJITConfig` (flush failure -> record dropped, error returned,
+  nothing created); `attemptRemoval` (cleaning) and `releaseIdentity`
+  (pending deregistration) flush via `flushIntent`, which only warns
+  (cleanup proceeds; the older on-disk record still drives recovery).
+  Recovery reconciles three sources
   (GitHub events, Docker containers, persisted state); local state is a
   recovery aid, not the sole authority.
 - Remote Docker endpoints require mutual TLS (`DOCKER_TLS_VERIFY=1` +
@@ -175,6 +183,11 @@ go mod verify
   HostConfig echoed by the daemon is not evidence. The Docker client is
   accessed through the `dockerAPI` interface so these paths are unit
   tested with a fake.
+- Canonical Compose (`examples/rootless-dind/compose.yaml`): `x-logging`
+  anchor (json-file, 10m x 3) on every service; controller
+  `ulimits: core: 0`; private key as a long-form bind with
+  `create_host_path: false` (missing key fails `up`; CI jobs that start
+  only init+docker need no key). The key must be readable by uid 1000.
 - Memory limits never include swap: strict mode sets `MemorySwap = Memory`
   and Compose sets `memswap_limit = mem_limit` (Docker's default allows swap
   equal to the memory limit, doubling it).
@@ -254,7 +267,8 @@ go mod verify
   in the promote job): behind -> skip with warning, same commit -> move,
   diverged/unreadable/API error -> fail closed. Tests use
   `test/workflow/fake-gh.sh`. Re-runs of runs from older commits execute
-  THAT commit's script.
+  THAT commit's script; the guard is first in main at 78c0fd9, so publish
+  runs created for earlier commits must NOT be re-run (docs/operations.md).
 - Promotion guards (tested by `test/workflow/promote_test.sh`): immutable
   `sha-<sha>`/`<version>` tags never move to a different digest (except
   `sha-<sha>` already built from the same commit by the other channel);

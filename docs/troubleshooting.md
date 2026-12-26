@@ -38,6 +38,20 @@ Set `DOCKER_TLS_VERIFY=1` and `DOCKER_CERT_PATH` to a directory containing
 `ca.pem`, `cert.pem` and `key.pem`. Plaintext TCP is never accepted and TLS
 verification is never disabled; use a Unix socket for local deployments.
 
+## Controller refuses to start: "GITHUB_APP_PRIVATE_KEY_FILE: ... permission denied"
+
+The key is bind-mounted with its host owner and mode, and the controller
+runs as uid 1000. Make the host file readable by uid 1000 and nobody else:
+
+```bash
+sudo chown 1000:1000 secrets/github-app.pem
+sudo chmod 0400 secrets/github-app.pem
+```
+
+Do not make it group- or world-readable instead. If `docker compose up`
+reports that the bind source path does not exist, the key is missing:
+the mount sets `create_host_path: false`, so Docker does not create it.
+
 ## Runner image digest enforcement fails
 
 `REQUIRE_RUNNER_IMAGE_DIGEST=true` requires `RUNNER_IMAGE` to be a

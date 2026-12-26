@@ -79,7 +79,10 @@ controller's container user.
 cd examples/rootless-dind
 cp .env.example .env       # edit values
 mkdir -p secrets
+# The key must be readable by the controller's uid 1000. As uid 1000:
 install -m 600 /path/to/github-app.pem secrets/github-app.pem
+# As any other user:
+#   sudo install -m 400 -o 1000 -g 1000 /path/to/github-app.pem secrets/github-app.pem
 
 docker compose config --quiet
 docker compose pull
@@ -90,13 +93,20 @@ docker compose logs -f controller
 
 ## File-backed Compose secrets
 
-The GitHub App key is mounted as a restrictive read-only file
-(`./secrets/github-app.pem:...:ro`). Compose file-backed secrets are bound
-read-only inside the container; the host file must be owned by a user
-readable by the container's uid (or world-readable with mode 0400/0444 as
-appropriate). Docker *secret* objects (Swarm-style) are not used because
-this deployment is standalone Compose; the file mount with mode 0600 on the
-host is the documented mechanism.
+The GitHub App key is mounted as a read-only file through a long-form bind
+mount with `create_host_path: false`, so a missing key fails
+`docker compose up` instead of Docker creating an empty directory in its
+place. A bind mount keeps the host file's owner and mode, and the controller
+runs as uid 1000: the host file must be **readable by uid 1000**, i.e. owned
+by uid 1000 with mode `0600` or `0400`. A key owned by another user fails
+controller startup with `permission denied`; fix the owner rather than
+making the key group- or world-readable. Docker *secret* objects
+(Swarm-style) are not used because this deployment is standalone Compose.
+
+The example also bounds container logs (`json-file`, `max-size: 10m`,
+`max-file: 3`) and disables controller core dumps (`ulimits: core: 0`) so
+that key material and tokens held in memory are never written to a host
+crash dump.
 
 ## Verification
 

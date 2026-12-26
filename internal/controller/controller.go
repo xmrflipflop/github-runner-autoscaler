@@ -1017,6 +1017,14 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 			return err
 		}
 		c.persist(name)
+		// The provisioning intent must be on disk before GitHub creates an
+		// identity or Docker a container for it: after a crash in between,
+		// recover() finds the record and releases what it left behind.
+		// Without a durable intent provisioning stops (fail closed).
+		if err := c.store.Flush(); err != nil {
+			c.forget(name)
+			return fmt.Errorf("failed to persist provisioning intent: %w", err)
+		}
 
 		provisionStart := time.Now()
 		jit, err := c.jit.GenerateJITConfig(ctx, c.scaleSetID, name)
@@ -1059,7 +1067,10 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 //     stays in provisioning, holding capacity, until reconciliation either
 //     finds the container through its ownership labels or confirms it absent;
 //   - a failure before any creation attempt (JIT configuration) holds no
-//     container and is marked failed immediately.
+//     container and is marked failed immediately. The failure is ambiguous
+//     for GitHub, though: the service may have created the identity before
+//     the request timed out or its response was lost, so the identity is
+//     released (a no-op when GitHub reports it absent).
 //
 // Consecutive failures drive the bounded exponential-backoff retry budget.
 func (c *Controller) failProvisioning(ctx context.Context, name, containerID string, createAttempted bool, err error) {
@@ -1090,6 +1101,7 @@ func (c *Controller) failProvisioning(ctx context.Context, name, containerID str
 				slog.String("error", mvErr.Error()))
 		}
 		c.persist(name)
+		c.releaseIdentity(ctx, name)
 	}
 }
 
@@ -1185,6 +1197,7 @@ func (c *Controller) attemptRemoval(ctx context.Context, name string) bool {
 			return false
 		}
 		c.persist(name)
+		c.flushIntent(name, "cleanup")
 	}
 	if r.ContainerID != "" {
 		if err := c.provision.Remove(ctx, r.ContainerID); err != nil {
@@ -1347,6 +1360,7 @@ func (c *Controller) releaseIdentity(ctx context.Context, name string) {
 		c.pendingDeregister[name] = retryState{}
 	}
 	c.store.AddPendingDeregistration(name)
+	c.flushIntent(name, "identity deregistration")
 	c.deregister(ctx, name)
 }
 
@@ -1419,6 +1433,19 @@ func (c *Controller) forget(name string) {
 	delete(c.retireChecks, name)
 	c.tracker.Remove(name)
 	c.store.Delete(name)
+}
+
+// flushIntent writes a cleanup intent to disk before the side effect it
+// announces. Cleanup proceeds when the write fails: it only removes
+// resources, and the record last written to disk still references the
+// runner, so recover() resumes the cleanup after a crash.
+func (c *Controller) flushIntent(name, intent string) {
+	if err := c.store.Flush(); err != nil {
+		c.logger.Warn("failed to persist intent before acting; proceeding",
+			slog.String("runner", name),
+			slog.String("intent", intent),
+			slog.String("error", c.registry.RedactError(err).Error()))
+	}
 }
 
 // persist writes the tracker's current view of a runner to the state store.

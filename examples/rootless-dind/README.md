@@ -33,7 +33,8 @@ When idle, only the `docker` and `controller` containers remain.
   - **Organisation-level scale sets:** organisation permission *Self-hosted
     runners: Read & write*.
   - Installed on the target repository or organisation.
-- The App private key saved to `secrets/github-app.pem` (mode `0600`).
+- The App private key saved to `secrets/github-app.pem`, readable by uid
+  1000 (see [Private key ownership](#private-key-ownership)).
 - An approved, digest-pinned runner image reference (`RUNNER_IMAGE`).
 
 ## Deploy
@@ -45,8 +46,11 @@ cp .env.example .env
 # CONTROLLER_IMAGE (digest), RUNNER_IMAGE (digest).
 
 mkdir -p secrets
-# Save your GitHub App private key (PEM) here:
+# Save your GitHub App private key (PEM) here, readable by uid 1000.
+# As uid 1000 (`id -u` prints 1000):
 install -m 600 /path/to/github-app.pem secrets/github-app.pem
+# As any other user:
+#   sudo install -m 400 -o 1000 -g 1000 /path/to/github-app.pem secrets/github-app.pem
 
 docker compose config --quiet
 docker compose pull
@@ -54,6 +58,28 @@ docker compose up -d
 docker compose ps
 docker compose logs -f controller
 ```
+
+### Private key ownership
+
+The controller runs as uid 1000 (`user: "1000:1000"`) and reads the key
+through a read-only bind mount, which keeps the host file's owner and mode.
+The key must therefore be readable by uid 1000 on the host, and by nobody
+else: owned by uid 1000 with mode `0600` or `0400`. A key owned by another
+user with mode `0600` makes the controller fail at startup with
+`permission denied`. Do not make the key group- or world-readable to work
+around this; change its owner instead.
+
+The mount sets `create_host_path: false`: if `secrets/github-app.pem` is
+missing, `docker compose up` fails instead of Docker creating an empty
+root-owned directory at that path.
+
+### Logs and core dumps
+
+Every service logs through the `json-file` driver, rotated at 10 MiB with
+three files kept (at most 30 MiB per container). The controller runs with
+`ulimits: core: 0`: its memory holds the private key, installation tokens
+and JIT configurations, and a host `core_pattern` handler such as
+systemd-coredump would otherwise store a dump on the host.
 
 ## Verify
 

@@ -177,7 +177,9 @@ func (s *Store) RemovePendingDeregistration(name string) {
 }
 
 // Flush writes the state atomically if it changed. Writes use a temporary
-// file plus rename so a crash never leaves a partially written state file.
+// file plus rename so a crash never leaves a partially written state file;
+// the file and the directory entry are synced so a flushed intent survives
+// a host crash, not only a process crash.
 func (s *Store) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -189,15 +191,49 @@ func (s *Store) Flush() error {
 		return err
 	}
 	tmp := filepath.Join(s.dir, "state.json.tmp")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := writeSynced(tmp, data); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, filepath.Join(s.dir, "state.json")); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
+	if err := syncDir(s.dir); err != nil {
+		return err
+	}
 	s.dirty = false
 	return nil
+}
+
+// writeSynced writes data to path and syncs it to stable storage.
+func writeSynced(path string, data []byte) error {
+	// #nosec G304 -- path is the fixed temporary file inside the
+	// operator-provided STATE_DIR.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// syncDir syncs a directory so a rename inside it is durable.
+func syncDir(dir string) error {
+	// #nosec G304 -- dir is operator-provided configuration (STATE_DIR).
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }
 
 // lockFileName is the instance lock inside the state directory.

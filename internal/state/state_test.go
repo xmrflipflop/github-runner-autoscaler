@@ -172,3 +172,38 @@ func TestAcquireInstanceLockEphemeralIsNoop(t *testing.T) {
 	}
 	release2()
 }
+
+// TestFlushFailureKeepsChangesPending verifies that a failed write reports
+// the error, leaves no temporary file behind and keeps the change pending
+// so the next flush writes it.
+func TestFlushFailureKeepsChangesPending(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	store, err := Open(dir, "instance-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	store.Upsert(RunnerRecord{Name: testRunner, Phase: PhaseProvisioning})
+	if err := store.Flush(); err == nil {
+		t.Fatal("expected flush to fail without a state directory")
+	}
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state.json.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("temporary file left behind: %v", err)
+	}
+	reloaded, err := Open(dir, "instance-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Runners(); len(got) != 1 || got[0].Name != testRunner {
+		t.Fatalf("runners after retry = %v, want [%s]", got, testRunner)
+	}
+}

@@ -129,8 +129,9 @@ Requested -> Provisioning -> Registered/Idle -> Running -> Completed -> Cleaning
   confirmed gone without a reported job completion (failed registration,
   unexpected termination, external deletion, a persisted record whose
   container is missing at startup, exited containers removed at startup or
-  by reconciliation, an ambiguous creation confirmed absent), its GitHub
-  identity is deregistered, only if it belongs to this scale set (checked
+  by reconciliation, an ambiguous creation confirmed absent, a failed JIT
+  configuration request, which GitHub may have served before the response
+  was lost), its GitHub identity is deregistered, only if it belongs to this scale set (checked
   through the Scale Set API), with bounded retries. Pending deregistrations
   are persisted in the state file and resumed after a restart. Completed
   ephemeral runners deregister themselves.
@@ -185,7 +186,13 @@ restarts.
 
 Only minimal non-secret state is persisted (`STATE_DIR`): runner names,
 container IDs, phases and timestamps. Writes are atomic (temp file +
-rename). Corrupt or foreign state is ignored rather than trusted. Without
+rename) and synced (file and directory). Intents are flushed before the
+side effect they announce: a provisioning record before the JIT
+configuration request and container creation (provisioning stops if it
+cannot be written), a cleaning record before container removal, and a
+pending deregistration before the GitHub call. A crash in between leaves a
+record the next start reconciles. Corrupt or foreign state is ignored
+rather than trusted. Without
 `STATE_DIR` the controller runs ephemeral and relies solely on Docker
 ownership labels plus GitHub state for recovery.
 

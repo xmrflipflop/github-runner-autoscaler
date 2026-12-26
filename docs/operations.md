@@ -180,6 +180,26 @@ normal release publish never run concurrently: both call `publish.yaml` with
 5. Clean up: `gh api -X DELETE repos/<repo>/git/refs/tags/v0.0.0-drill.N`.
    The `0.0.0-drill.N` image tag can be deleted from the GHCR package page.
 
+### Do not re-run publish runs that predate the edge ordering guard
+
+**Re-run jobs** / **Re-run failed jobs** replays a run with the workflow
+files and `.github/scripts/promote.sh` of the commit it was created for,
+not those of the current `main`. The guard that only moves `edge` forward
+along the history first ships in `main` at commit `78c0fd9` (PR #10). A
+re-run of a **Publish edge image**, **Release Please** or **Release drill**
+run created for an earlier commit executes the old `promote.sh`, which
+moves `edge` unconditionally: it would point `edge` back at an older build.
+
+Do not re-run those runs. Instead:
+
+- `edge`: wait for, or trigger with a new commit, the next push to `main`;
+  its publish runs the guarded script.
+- A release: use **Release recovery** (above). It runs from `main` and
+  promotes with the current `main`'s scripts and guards.
+
+Re-running a run created for `78c0fd9` or later is safe: a re-run of an
+older edge publish leaves `edge` unchanged with a warning.
+
 ## Backups
 
 If `STATE_DIR` is used, back up the state directory (it contains only
@@ -196,7 +216,10 @@ restore degrades to label-based reconciliation rather than failing.
 
 ## Log rotation
 
-Container log rotation is a deployment concern. Configure the daemon's
-logging driver (e.g. `local` with `max-size`/`max-file`) in your Docker
-daemon configuration to bound log growth. The controller itself writes
-structured logs to stdout only.
+The rootless DinD Compose example bounds the logs of every service
+(`json-file`, `max-size: 10m`, `max-file: 3`, at most 30 MiB per container).
+For other deployments configure the same per service or set the daemon's
+default logging driver (e.g. `local` with `max-size`/`max-file`). The
+controller itself writes structured logs to stdout only. Runner containers
+are created with the same rotation (`json-file`, 10m x 3) on the runner
+daemon.
