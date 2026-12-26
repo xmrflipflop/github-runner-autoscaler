@@ -33,6 +33,14 @@
 #     replaced (the tag is skipped with a warning, e.g. for a backport
 #     release); an equal version with a different digest, or an unreadable
 #     version, fails closed.
+#   - The `edge` tag only moves FORWARD along the repository history: the
+#     commit behind the current tag (org.opencontainers.image.revision label)
+#     is compared with the candidate commit through the GitHub compare API
+#     (GITHUB_REPOSITORY, GH_TOKEN). A candidate built from an OLDER commit
+#     (e.g. a re-run of an earlier edge publish) leaves `edge` unchanged with
+#     a warning; another build of the same commit may replace it; diverged
+#     history, an unreadable revision label or a failed comparison fails
+#     closed.
 #   - Prereleases (explicit flag or a SemVer prerelease suffix) only ever get
 #     `<version>` and `sha-<sha>`; never `latest`, `<major>` or
 #     `<major.minor>`.
@@ -209,7 +217,7 @@ is_drill_version() {
 }
 
 # compute_tags CHANNEL VERSION COMMIT_SHA PRERELEASE_FLAG
-# Prints "<kind> <tag>" lines. Kinds: immutable, floating, mutable.
+# Prints "<kind> <tag>" lines. Kinds: immutable, floating, ordered.
 # Immutable tags are listed first so the plan checks them before anything
 # else.
 compute_tags() {
@@ -223,7 +231,7 @@ compute_tags() {
 		# shared sha-<sha> tag, so a concurrent edge and release publish of
 		# the same commit cannot race on it.
 		echo "immutable sha-edge-${sha}"
-		echo "mutable edge"
+		echo "ordered edge"
 		;;
 	release)
 		echo "immutable ${version}"
@@ -360,6 +368,29 @@ verify_candidate() {
 	done
 }
 
+# commit_relation BASE HEAD -> prints GitHub's comparison status of HEAD
+# relative to BASE: ahead (BASE is an ancestor of HEAD), behind (HEAD is an
+# ancestor of BASE), identical or diverged. Any API failure returns 1; it is
+# never interpreted as an ordering.
+commit_relation() {
+	local base="$1" head="$2" out
+	if [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
+		err "GITHUB_REPOSITORY is required to compare commits"
+		return 1
+	fi
+	if ! out=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${base}...${head}" --jq .status 2>&1 </dev/null); then
+		err "comparing ${base}...${head} failed: $out"
+		return 1
+	fi
+	case "$out" in
+	ahead | behind | identical | diverged) printf '%s\n' "$out" ;;
+	*)
+		err "unexpected comparison status for ${base}...${head}: '$out'"
+		return 1
+		;;
+	esac
+}
+
 # ---------------------------------------------------------------------------
 # Promotion plan
 # ---------------------------------------------------------------------------
@@ -417,8 +448,33 @@ plan_tag() {
 			;;
 		esac
 		;;
-	mutable)
-		echo create
+	ordered)
+		# Moves only forward along the history: never back to an older
+		# commit (re-run of an earlier publication).
+		local cur_rev rel
+		cur_rev=$(image_label "$ref" "$OCI_REVISION_LABEL") || return 1
+		if [[ ! "$cur_rev" =~ ^[0-9a-f]{40}$ ]]; then
+			err "cannot determine the commit behind $ref (label $OCI_REVISION_LABEL='$cur_rev'); refusing to move it"
+			return 1
+		fi
+		if [[ "$cur_rev" == "$sha" ]]; then
+			echo create # another build of the same commit
+			return 0
+		fi
+		rel=$(commit_relation "$cur_rev" "$sha") || return 1
+		case "$rel" in
+		ahead | identical)
+			echo create
+			;;
+		behind)
+			warn "$ref points to newer commit $cur_rev; not moving it back to older commit $sha"
+			echo skip
+			;;
+		*)
+			err "$ref points to commit $cur_rev, which is not an ancestor of $sha ($rel); refusing to move it"
+			return 1
+			;;
+		esac
 		;;
 	*)
 		err "unknown tag kind '$kind'"

@@ -4,7 +4,8 @@
 # Run: bash test/workflow/promote_test.sh
 # Requires: bash >= 4, jq. No Docker daemon or registry: `docker` is a
 # PATH-shimmed fake (test/workflow/fake-docker.sh) backed by a temporary
-# directory that models registry tags, image labels and raw indexes.
+# directory that models registry tags, image labels and raw indexes; `gh`
+# (test/workflow/fake-gh.sh) answers commit comparisons from fixtures.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +15,7 @@ source "$ROOT/.github/scripts/promote.sh"
 
 IMAGE="ghcr.io/example/app"
 SHA="0123456789abcdef0123456789abcdef01234567"
+NEWER_SHA="fedcba9876543210fedcba9876543210fedcba98"
 D_NEW="sha256:$(printf 'a%.0s' {1..64})"
 D_OLD="sha256:$(printf 'b%.0s' {1..64})"
 D_OTHER="sha256:$(printf 'c%.0s' {1..64})"
@@ -32,10 +34,12 @@ setup() {
 	export FAKE_REGISTRY="$TMP/registry"
 	export FAKE_DOCKER_LOG="$TMP/docker.log"
 	unset FAKE_DOCKER_FAIL FAKE_DOCKER_WARN
-	mkdir -p "$FAKE_REGISTRY/tags" "$FAKE_REGISTRY/images" "$FAKE_REGISTRY/raw" "$TMP/bin"
+	mkdir -p "$FAKE_REGISTRY/tags" "$FAKE_REGISTRY/images" "$FAKE_REGISTRY/raw" "$FAKE_REGISTRY/compare" "$TMP/bin"
 	: >"$FAKE_DOCKER_LOG"
 	cp "$HERE/fake-docker.sh" "$TMP/bin/docker"
-	chmod +x "$TMP/bin/docker"
+	cp "$HERE/fake-gh.sh" "$TMP/bin/gh"
+	chmod +x "$TMP/bin/docker" "$TMP/bin/gh"
+	export GITHUB_REPOSITORY="example/app"
 	PATH="$TMP/bin:$ORIG_PATH"
 	# The candidate digest exists in the registry.
 	add_image "$D_NEW" "9.9.9" "$SHA"
@@ -59,6 +63,12 @@ set_tag() { printf '%s\n' "$2" >"$FAKE_REGISTRY/tags/$1"; }
 get_tag() { cat "$FAKE_REGISTRY/tags/$1" 2>/dev/null || echo absent; }
 
 create_calls() { grep -c 'imagetools create' "$FAKE_DOCKER_LOG" || true; }
+
+compare_calls() { grep -c '^gh api' "$FAKE_DOCKER_LOG" || true; }
+
+# set_relation BASE HEAD STATUS: GitHub compare fixture (ahead, behind,
+# identical, diverged) for BASE...HEAD.
+set_relation() { printf '%s\n' "$3" >"$FAKE_REGISTRY/compare/$1...$2"; }
 
 # --- assertions -----------------------------------------------------------
 
@@ -151,7 +161,7 @@ test_validate_inputs_rejects_ambiguous_config() {
 
 test_compute_tags_edge() {
 	assert_eq "$(compute_tags edge "" "$SHA" false)" "immutable sha-edge-$SHA
-mutable edge"
+ordered edge"
 }
 
 test_compute_tags_release_stable() {
@@ -341,9 +351,11 @@ test_promote_backport_does_not_move_newer_floating_tags() {
 }
 
 test_promote_edge_moves_edge_and_adds_sha() {
-	add_image "$D_OLD" dev "fedcba9876543210fedcba9876543210fedcba98"
+	local older="00000000000000000000000000000000000000aa"
+	add_image "$D_OLD" dev "$older"
 	set_tag edge "$D_OLD"
 	set_tag latest "$D_OLD"
+	set_relation "$older" "$SHA" ahead
 	local out
 	out=$(promote "$IMAGE" "$D_NEW" edge "" "$SHA" false)
 	assert_eq "$(tr '\n' ' ' <<<"$out")" "sha-edge-$SHA edge "
@@ -368,6 +380,83 @@ test_edge_and_release_sha_tags_do_not_collide() {
 	promote "$IMAGE" "$D_NEW" edge "" "$SHA" false >/dev/null
 	assert_eq "$(get_tag latest)" "$D_NEW"
 	assert_eq "$(get_tag 1.0.0)" "$D_NEW"
+}
+
+# --- edge ordering ----------------------------------------------------------
+
+# test_promote_edge_rerun_of_older_publication_keeps_newer_edge is the
+# regression test for edge rollback: commit A is published, then the newer
+# commit B; re-running A's publication afterwards must not move `edge` back
+# to A. Its immutable sha-edge-<A> tag is still verified/kept.
+test_promote_edge_rerun_of_older_publication_keeps_newer_edge() {
+	add_image "$D_OTHER" dev "$NEWER_SHA"
+	promote "$IMAGE" "$D_NEW" edge "" "$SHA" false >/dev/null
+	assert_eq "$(get_tag edge)" "$D_NEW"
+
+	set_relation "$SHA" "$NEWER_SHA" ahead
+	promote "$IMAGE" "$D_OTHER" edge "" "$NEWER_SHA" false >/dev/null
+	assert_eq "$(get_tag edge)" "$D_OTHER" "newer commit moves edge forward"
+
+	# Re-run of the older publication.
+	set_relation "$NEWER_SHA" "$SHA" behind
+	local out
+	out=$(promote "$IMAGE" "$D_NEW" edge "" "$SHA" false 2>"$TMP/err")
+	assert_eq "$(get_tag edge)" "$D_OTHER" "edge must not roll back to the older commit"
+	assert_eq "$(tr '\n' ' ' <<<"$out")" "sha-edge-$SHA " "edge is not reported as promoted"
+	assert_eq "$(get_tag "sha-edge-$SHA")" "$D_NEW"
+	assert_contains "$(cat "$TMP/err")" "not moving it back to older commit $SHA"
+}
+
+# A rebuild of an older commit (new digest) is rejected the same way.
+test_promote_edge_rebuild_of_older_commit_keeps_newer_edge() {
+	add_image "$D_OTHER" dev "$NEWER_SHA"
+	add_image "$D_OLD" dev "$SHA"
+	set_tag edge "$D_OTHER"
+	set_relation "$NEWER_SHA" "$SHA" behind
+	promote "$IMAGE" "$D_OLD" edge "" "$SHA" false >/dev/null 2>&1
+	assert_eq "$(get_tag edge)" "$D_OTHER"
+}
+
+# Another build of the commit already behind edge may replace it (no
+# comparison needed).
+test_promote_edge_same_commit_rebuild_moves() {
+	add_image "$D_OLD" dev "$SHA"
+	set_tag edge "$D_OLD"
+	promote "$IMAGE" "$D_NEW" edge "" "$SHA" false >/dev/null
+	assert_eq "$(get_tag edge)" "$D_NEW"
+	assert_eq "$(compare_calls)" 0
+}
+
+# Diverged history, an unreadable revision label or a failed comparison
+# fails closed and writes nothing.
+test_promote_edge_fails_closed_when_order_unknown() {
+	add_image "$D_OTHER" dev "$NEWER_SHA"
+	set_tag edge "$D_OTHER"
+
+	set_relation "$NEWER_SHA" "$SHA" diverged
+	! promote "$IMAGE" "$D_NEW" edge "" "$SHA" false >/dev/null 2>&1 || fail "diverged history accepted"
+	assert_eq "$(get_tag edge)" "$D_OTHER"
+	assert_eq "$(get_tag "sha-edge-$SHA")" absent "nothing written when a guard fails"
+
+	rm -f "$FAKE_REGISTRY/compare/$NEWER_SHA...$SHA" # comparison API fails
+	! promote "$IMAGE" "$D_NEW" edge "" "$SHA" false >/dev/null 2>&1 || fail "failed comparison accepted"
+	assert_eq "$(get_tag edge)" "$D_OTHER"
+
+	add_image "$D_OTHER" dev "" # revision label missing
+	! promote "$IMAGE" "$D_NEW" edge "" "$SHA" false >/dev/null 2>&1 || fail "unreadable revision accepted"
+	assert_eq "$(get_tag edge)" "$D_OTHER"
+	assert_eq "$(create_calls)" 0
+
+	unset GITHUB_REPOSITORY
+	add_image "$D_OTHER" dev "$NEWER_SHA"
+	set_relation "$NEWER_SHA" "$SHA" ahead
+	! promote "$IMAGE" "$D_NEW" edge "" "$SHA" false >/dev/null 2>&1 || fail "comparison without repository accepted"
+}
+
+# The ordering guard never affects the release channel's tags.
+test_release_channel_does_not_compare_commits() {
+	promote "$IMAGE" "$D_NEW" release 1.0.0 "$SHA" false >/dev/null
+	assert_eq "$(compare_calls)" 0
 }
 
 test_promote_rerun_is_idempotent() {
