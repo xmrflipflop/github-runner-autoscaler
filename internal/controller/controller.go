@@ -1017,6 +1017,14 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 			return err
 		}
 		c.persist(name)
+		// The provisioning intent must be on disk before GitHub creates an
+		// identity or Docker a container for it: after a crash in between,
+		// recover() finds the record and releases what it left behind.
+		// Without a durable intent provisioning stops (fail closed).
+		if err := c.store.Flush(); err != nil {
+			c.forget(name)
+			return fmt.Errorf("failed to persist provisioning intent: %w", err)
+		}
 
 		provisionStart := time.Now()
 		jit, err := c.jit.GenerateJITConfig(ctx, c.scaleSetID, name)
@@ -1189,6 +1197,7 @@ func (c *Controller) attemptRemoval(ctx context.Context, name string) bool {
 			return false
 		}
 		c.persist(name)
+		c.flushIntent(name, "cleanup")
 	}
 	if r.ContainerID != "" {
 		if err := c.provision.Remove(ctx, r.ContainerID); err != nil {
@@ -1351,6 +1360,7 @@ func (c *Controller) releaseIdentity(ctx context.Context, name string) {
 		c.pendingDeregister[name] = retryState{}
 	}
 	c.store.AddPendingDeregistration(name)
+	c.flushIntent(name, "identity deregistration")
 	c.deregister(ctx, name)
 }
 
@@ -1423,6 +1433,19 @@ func (c *Controller) forget(name string) {
 	delete(c.retireChecks, name)
 	c.tracker.Remove(name)
 	c.store.Delete(name)
+}
+
+// flushIntent writes a cleanup intent to disk before the side effect it
+// announces. Cleanup proceeds when the write fails: it only removes
+// resources, and the record last written to disk still references the
+// runner, so recover() resumes the cleanup after a crash.
+func (c *Controller) flushIntent(name, intent string) {
+	if err := c.store.Flush(); err != nil {
+		c.logger.Warn("failed to persist intent before acting; proceeding",
+			slog.String("runner", name),
+			slog.String("intent", intent),
+			slog.String("error", c.registry.RedactError(err).Error()))
+	}
 }
 
 // persist writes the tracker's current view of a runner to the state store.
