@@ -9,6 +9,34 @@ released sections by hand; instead, write Conventional Commit messages
 (`feat:`, `fix:`, `feat!:` …) and Release Please will assemble the next
 release. The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0](https://github.com/xmrflipflop/github-runner-autoscaler/compare/v0.1.1...v1.0.0) (2026-12-26)
+
+
+### Bug Fixes
+
+* address second-round review (capacity, event loop, publishing, validation) ([5d73940](https://github.com/xmrflipflop/github-runner-autoscaler/commit/5d7394045c45f0695b42703a916794c672dc51ec))
+* address third remediation round (P1 correctness + P2 safeguards) ([d4a81ec](https://github.com/xmrflipflop/github-runner-autoscaler/commit/d4a81ec6fce346d2e45699d5e6b3a1c22c5d7bf4))
+* **compose:** bound logs, disable controller core dumps, require the key file ([2f35a8c](https://github.com/xmrflipflop/github-runner-autoscaler/commit/2f35a8c61249abe50d8ca3add108da347598d32e))
+* **controller:** confirm runner readiness from GitHub status, resolve unknown runners ([25ae3ae](https://github.com/xmrflipflop/github-runner-autoscaler/commit/25ae3aec37844c72c703fa4b2e79db2f86fea850))
+* **controller:** enforce physical capacity and serialise lifecycle decisions ([57e2ea4](https://github.com/xmrflipflop/github-runner-autoscaler/commit/57e2ea477696637e1710edd74f9e0ecb5e2f96b7))
+* **controller:** release identities after failed JIT configuration requests ([e3f999e](https://github.com/xmrflipflop/github-runner-autoscaler/commit/e3f999e63f540f44d081108387afff89251d46c2))
+* **controller:** revalidate GitHub status before retiring runners ([7013bd1](https://github.com/xmrflipflop/github-runner-autoscaler/commit/7013bd13121368d55553360ec889bc62a6a8f987))
+* **deploy:** run compose init as root with minimal capabilities ([94828b8](https://github.com/xmrflipflop/github-runner-autoscaler/commit/94828b8cd7e72be061bd640343d069b8f5ceba1b))
+* **docker:** use an empty PID mode for runner containers ([a8f227f](https://github.com/xmrflipflop/github-runner-autoscaler/commit/a8f227fada92c98495d3d4ba0051b68a97e7c141))
+* **docker:** validate the negotiated API version, not the daemon maximum ([55b4fa8](https://github.com/xmrflipflop/github-runner-autoscaler/commit/55b4fa88eb10a91bb5ddc3af339bc630e38247f7))
+* **docker:** verify effective strict resource limits inside a probe ([245a0dd](https://github.com/xmrflipflop/github-runner-autoscaler/commit/245a0dd563f7b07da2e7749adbcf8d42ea91d90b))
+* **examples:** make rootless-dind verify.sh actually verify ([214408e](https://github.com/xmrflipflop/github-runner-autoscaler/commit/214408e9ee71bd62e4cd2fb2a0e6ec302076ff9a))
+* **github:** treat a nil scale set lookup result as absent ([2e1d93a](https://github.com/xmrflipflop/github-runner-autoscaler/commit/2e1d93a316312ea904eccb60ee4f0de586b25abb))
+* **limits:** disable swap under memory limits and prove enforcement ([91eb270](https://github.com/xmrflipflop/github-runner-autoscaler/commit/91eb27070bc04ccf34b39a22688043d964986d8a))
+* **release:** bind recovery candidates to the release in promote.sh ([7717c70](https://github.com/xmrflipflop/github-runner-autoscaler/commit/7717c70c70507c4f3944f5e2246fdb621fb68fc9))
+* **release:** verify candidates natively before promotion; operational recovery ([8eecffc](https://github.com/xmrflipflop/github-runner-autoscaler/commit/8eecffc667caf729d37f3b671acb9bc194304049))
+* **state:** flush provisioning and cleanup intents before side effects ([8c3e392](https://github.com/xmrflipflop/github-runner-autoscaler/commit/8c3e3927f23faea7c287f273df0ae0de23376c99))
+
+
+### Miscellaneous Chores
+
+* release 1.0.0 ([d81aff0](https://github.com/xmrflipflop/github-runner-autoscaler/commit/d81aff0ef97ea4794f1e0b2aff973d0685b916a6))
+
 ## [0.1.1](https://github.com/xmrflipflop/github-runner-autoscaler/compare/v0.1.0...v0.1.1) (2026-12-24)
 
 
