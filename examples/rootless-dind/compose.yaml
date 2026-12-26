@@ -5,7 +5,8 @@
 # Prerequisites:
 #   - Docker Engine with Compose v2 on the host.
 #   - A GitHub App installed on the target repository/organisation.
-#   - The App private key saved at ./secrets/github-app.pem (mode 0600).
+#   - The App private key saved at ./secrets/github-app.pem, readable by
+#     the controller's uid 1000 and by nobody else (see README.md).
 #
 # Usage:
 #   cp .env.example .env   # then edit .env
@@ -16,6 +17,15 @@
 #   docker compose logs -f controller
 
 name: github-runner-autoscaler
+
+# Bounded logs for every service: json-file rotated at 10 MiB, three files
+# kept (at most 30 MiB per container). The driver is explicit because the
+# options are driver-specific and the host's default driver may differ.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 services:
   # One-time volume initialisation. Named volumes are created empty and
@@ -77,6 +87,7 @@ services:
       - docker-socket:/run/ci-docker
       - controller-state:/var/lib/github-runner-autoscaler
     restart: "no"
+    logging: *logging
     network_mode: none
     read_only: true
     cap_drop:
@@ -95,6 +106,7 @@ services:
   docker:
     image: ${DIND_IMAGE:?Set DIND_IMAGE in .env}
     restart: unless-stopped
+    logging: *logging
     privileged: true
 
     # Run the official rootless entrypoint, which performs the essential
@@ -146,6 +158,7 @@ services:
   controller:
     image: ${CONTROLLER_IMAGE:?Set CONTROLLER_IMAGE in .env}
     restart: unless-stopped
+    logging: *logging
 
     # Hardening: non-root, unprivileged, read-only filesystem, no
     # capabilities, no privilege escalation.
@@ -157,14 +170,26 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # No core dumps: the controller's memory holds the App private key,
+    # installation tokens and JIT configurations, and a host core_pattern
+    # handler (systemd-coredump, apport) would write a dump on the host.
+    ulimits:
+      core: 0
 
     # No host network/pid/ipc namespaces, no published ports.
     volumes:
       - docker-socket:/run/ci-docker:ro
-      # GitHub App private key: read-only file mount. File-backed secrets are
-      # bound read-only inside the container; ownership requirements are
-      # documented in docs/authentication.md.
-      - ./secrets/github-app.pem:/run/secrets/github-app.pem:ro
+      # GitHub App private key: read-only file mount. The host file must be
+      # readable by uid 1000, the controller's user (see README.md). With
+      # create_host_path false a missing key fails `docker compose up`
+      # instead of Docker creating an empty, root-owned directory in its
+      # place.
+      - type: bind
+        source: ./secrets/github-app.pem
+        target: /run/secrets/github-app.pem
+        read_only: true
+        bind:
+          create_host_path: false
       # Minimal reconciliation state (optional; remove for ephemeral mode).
       - controller-state:/var/lib/github-runner-autoscaler
 
