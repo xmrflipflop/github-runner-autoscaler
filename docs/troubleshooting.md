@@ -67,8 +67,9 @@ installed on the target repository or organisation. Check `GITHUB_APP_INSTALLATI
 
 ## Jobs stay queued
 
-- Capacity may be exhausted (`MAX_RUNNERS`); check
-  `docker ps --filter label=io.github-runner-autoscaler.managed=true`.
+- Capacity may be exhausted (`MAX_RUNNERS`); check the nested daemon (a
+  host-level `docker ps` does not show runners):
+  `docker compose exec -T docker docker -H unix:///run/ci-docker/docker.sock ps --filter label=io.github-runner-autoscaler.managed=true`.
 - The scale set label may not match `runs-on` in the workflow
   (`SCALESET_LABELS`).
 - The runner group may not match (`RUNNER_GROUP`).

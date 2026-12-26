@@ -70,7 +70,9 @@ and vice versa.
 
    ```bash
    docker compose logs -f controller
-   docker ps --filter label=io.github-runner-autoscaler.managed=true
+   # Runners live on the nested daemon, not the host daemon:
+   docker compose exec -T docker docker -H unix:///run/ci-docker/docker.sock \
+     ps --filter label=io.github-runner-autoscaler.managed=true
    ```
 
 8. **Resume provisioning.** (Automatic once the controller is running.)

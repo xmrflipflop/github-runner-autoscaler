@@ -56,20 +56,41 @@ ShellCheck-clean and covered by `examples/rootless-dind/verify_test.sh`
 ### 3. External Docker inspection (trusted operator)
 
 Checks that require trusted Docker inspection (not possible from inside an
-unprivileged runner):
+unprivileged runner).
+
+Runner containers do **not** run on the host Docker daemon. In the default
+deployment (`examples/rootless-dind`) they run on the nested rootless daemon
+inside the `docker` Compose service; with `examples/external-rootless-docker`
+they run on the external rootless daemon. A host-level `docker ps` shows only
+the controller and DinD containers, so an empty result there proves nothing.
+Point every inspection at the daemon the controller uses:
+
+```bash
+# Default deployment: run from examples/rootless-dind (the Compose project).
+nested() { docker compose exec -T docker docker -H unix:///run/ci-docker/docker.sock "$@"; }
+
+# External rootless daemon: use its socket instead, for example
+#   nested() { DOCKER_HOST=unix:///run/user/<uid>/docker.sock docker "$@"; }
+```
+
+The CI workflows (`integration.yaml`, `e2e.yaml`) reach the nested daemon
+the same way, through a disposable client container that mounts the socket
+volume read-only (`docker run --rm --user 1000:1000 -v
+<project>_docker-socket:/run/ci-docker:ro --entrypoint sh <dind-image> -c
+'docker -H unix:///run/ci-docker/docker.sock ...'`).
 
 ```bash
 # Runner containers carry ownership labels and nothing else is touched.
-docker ps -a --filter label=io.github-runner-autoscaler.managed=true
+nested ps -a --filter label=io.github-runner-autoscaler.managed=true
 
-# No host socket inside any runner.
-docker exec <runner> test ! -S /var/run/docker.sock
+# No Docker socket inside any runner.
+nested exec <runner> test ! -S /var/run/docker.sock
 
-# Runners run as the mapped unprivileged user.
-docker inspect <runner> --format '{{.Config.User}}'
+# Runners run as the unprivileged runner user (1001:123).
+nested inspect <runner> --format '{{.Config.User}}'
 
 # No ports published for runners.
-docker inspect <runner> --format '{{.HostConfig.PortBindings}}'
+nested inspect <runner> --format '{{.HostConfig.PortBindings}}'
 ```
 
 ### 4. Image provenance (consumers)
@@ -96,59 +117,85 @@ gh attestation verify --owner xmrflipflop \
 
 ## Automated test suites
 
-| Suite | Command | What it exercises | Where it runs |
-| - | - | - | - |
-| Unit + race | `go test ./...`, `go test -race ./...` | Capacity accounting, lifecycle graph, event-loop serialisation (real `serve`/event loop goroutines with fakes), ambiguous provisioning, cleanup retries, shutdown ordering, strict-limit probe parsing, API version negotiation, probe ordering, test summary tool | CI on every PR |
-| Integration | `INTEGRATION_REQUIRED=true go test -tags integration ./test/integration/...` | Real container create/label/remove, refusal to remove unmanaged containers, failed-startup cleanup, strict mode (enforced, or refused naming the resource) | `integration.yaml` against the rootless DinD Compose stack started from empty volumes; release gate in `publish.yaml`. Required mode fails on any skip or when nothing executed. |
-| E2E | `go test -tags e2e ./test/e2e/...` | Real GitHub jobs on the official runner image: dispatch and completion, scale to zero, `MAX_RUNNERS` under load, cancellation, controller restart mid-job, stale runner recovery, effective in-runner security controls | `e2e.yaml` (manual `workflow_dispatch`) against a dedicated test installation; see the workflow header for required secrets |
-| Scripts | `bash examples/rootless-dind/verify_test.sh`, `bash test/workflow/promote_test.sh`, `shellcheck` | `verify.sh` decisions; tag promotion guards (immutable tags, `latest` monotonicity, prereleases) | Security and CI workflows; publish gate |
+| Suite | Command | What it exercises | Where it runs | Latest successful run |
+| - | - | - | - | - |
+| Unit + race | `go test ./...`, `go test -race ./...` | Capacity accounting, lifecycle graph, event-loop serialisation (real `serve`/event loop goroutines with fakes), ambiguous provisioning, cleanup retries, retirement revalidation and withdrawal, continuous not-ready window, identity cleanup and its persistence, shutdown ordering, strict-limit probe parsing, API version negotiation | CI on every PR | CI on every PR and push to `main` |
+| Integration | `INTEGRATION_REQUIRED=true go test -tags integration ./test/integration/...` | Real container create/label/remove, refusal to remove unmanaged containers, failed-startup cleanup, strict mode (enforced, or refused naming the resource) | `integration.yaml` against the rootless DinD Compose stack started from empty volumes; release gate in `publish.yaml`. Required mode fails on any skip or when nothing executed. | 51932933378 (`7013bd1`, this remediation): 18 executed, 18 passed, 0 skipped. Gate inside edge publish 51900425348 (`1a3e42d`) |
+| Resource limits | `resource-limits.yaml` (aggregate DinD budget; strict `-tags "integration limits"` on a host rootless daemon with delegated cgroups) | Limits enforced under load in both modes | push/PR touching limits | 51706263559 (`cc331a0`): both jobs passed |
+| E2E | `go test -tags e2e ./test/e2e/...` | Real GitHub jobs on the official runner image: dispatch and completion, scale to zero, `MAX_RUNNERS` under load, cancellation, controller restart mid-job, stale runner recovery, effective in-runner security controls, unconnectable runner never ready, restart with a warm idle runner (scale-down through withdrawal), restart during registration | `e2e.yaml` (manual `workflow_dispatch`) against a dedicated test installation; see the workflow header for required secrets | E2E_BRANCH_RUN; previous: 51709657101 (`b81ae2b`), 10/10 live tests passed, 0 skipped |
+| Publish pipeline | `publish.yaml` via `edge.yaml`, `release-please.yaml`, `release-drill.yaml`, `release-recovery.yaml` | Build once, both platforms, Trivy per platform, Cosign signature + SPDX + provenance, verify, native amd64/arm64 run of the signed candidate, guarded promotion, anonymous pull + verify | GitHub Actions | Edge 51900425348 (`1a3e42d`): every job passed incl. `native` amd64+arm64 and `promote`. Drill 51781986106 (`78a34ce`). Recovery after `main` advanced 51784657575 (`3f9d5d4`) |
+| Scripts | `bash examples/rootless-dind/verify_test.sh`, `bash test/workflow/promote_test.sh`, `python3 test/workflow/publish_graph_test.py`, `shellcheck` | `verify.sh` decisions; tag promotion guards (immutable tags, `latest` monotonicity, prereleases, `edge` commit ordering); promote job graph | Security and CI workflows; publish gate | CI on every PR |
 
 ## Claims classification
 
 Each property is classified as:
 
 - **configured**: present in the code or example configuration;
-- **tested**: exercised by an executed automated test (the column names it);
+- **tested**: exercised by an executed automated test (the column names it
+  and, for live suites, the run);
 - **unsupported**: deliberately rejected;
 - **unverified**: implemented, but not yet exercised end to end against
   real infrastructure.
 
+The table reflects the current state. The appendix below is a historical
+log: its "not executed" and "unverified" notes describe the state at the
+time of each review round and have since been superseded where this table
+says so.
+
 | Property | Status | Evidence / gap |
 | - | - | - |
-| `MAX_RUNNERS` bounds physical runners, including recovered unknown containers and ambiguous creations | tested (unit, race) | `TestRecoveredUnknownContainersHoldCapacity`, `TestAmbiguousCreateRecoveredThroughLabels`, `TestServeSerialisesConcurrentWork`; E2E `TestMaxConcurrency` unverified |
+| `MAX_RUNNERS` bounds physical runners, including recovered unknown containers and ambiguous creations | tested (unit, race, E2E) | `TestRecoveredUnknownContainersHoldCapacity`, `TestAmbiguousCreateRecoveredThroughLabels`, `TestServeSerialisesConcurrentWork`; E2E `TestMaxConcurrency` |
 | Capacity released only after confirmed container removal | tested (unit) | `TestStartFailureRetainsContainerID`, `TestCleanupRetryOnRedeliveredCompletion`, `TestDrainRetainsUnconfirmedCleanup` |
+| Idle runners are retired (idle timeout, max lifetime, surplus scale-down) only after a fresh GitHub status shows them not busy and they were withdrawn from scheduling; busy or uncertain runners are preserved | tested (unit, E2E withdrawal path) | `TestRetirementPreservesBusyRunnerWithDelayedJobStarted`, `TestRetirementWithdrawalRefusedWhileJobAssigned`, `TestRetirementPreservesRunnerWhenStateUncertain`, `TestRetirementWithdrawsBeforeRemoval`, `TestRetirementWithoutStatusSourcePreserves` (each fails against the previous implementation); live withdrawal-then-removal by E2E `TestRestartWithWarmIdleRunnerScalesToZero` and `TestScaleToZero`. Residual: the assignment/deregistration race is decided by the Actions service (`docs/architecture.md`) |
+| The not-ready window is continuous: a failed lookup resets it and removal needs a fresh offline/absent observation | tested (unit) | `TestAPIOutageLongerThanRegistrationTimeout`, `TestLookupFailureNeverRemoves`, `TestNotReadyRemovalRequiresFreshObservation`, `TestLookupFailureResetsNotReadyWindow` (each fails against the previous implementation); live not-ready removal by E2E `TestUnconnectableRunnerIsNeverReady` |
 | Unknown runners never resolved from container age | tested (unit) | `TestReconcileNeverResolvesUnknownFromStartTime` |
 | Serialised lifecycle decisions, no shared mutable tracker state | tested (unit, race) | `TestServeSerialisesConcurrentWork`, `TestGetReturnsSnapshot` |
 | Continuous reconciliation of capacity and pending cleanup | tested (unit) | `TestTickRetriesProvisioningWithoutNewMessages`, `TestTickRetriesCleanupOfRunningContainer` |
 | Reconcile loop stopped before shutdown state is written | tested (unit) | `TestServeJoinsEventLoopBeforeDrain` |
-| Controller accepts current Docker daemons (API negotiated down) | tested (unit + real Docker 29.9.1 API) | `TestVerifyDaemonAcceptsNewerDaemon`; manual check against a real daemon |
-| Fresh Compose deployment from empty volumes (init, rootless DinD) | tested (integration gate) | `integration.yaml` run 51592140430 (`5d73940`): empty volumes, init exited 0, volume roots 1000:1000 0700, DinD healthy and rootless |
-| Container create/remove and ownership labels on a rootless daemon | tested (integration gate) | First gate run (51592140430) executed 18 tests, 0 skipped; 3 failed because the daemon rejected `PidMode: "private"` (fixed: empty PID mode). Re-run 51598003030: 18/18 passed, 0 skipped |
-| Strict mode verifies effective cgroup enforcement | tested (unit); unverified on real daemons | `TestStrictProbe*`; integration `TestStrictModeResourceLimits` logs which outcome the daemon produced |
+| Controller accepts current Docker daemons (API negotiated down) | tested (unit, live) | `TestVerifyDaemonAcceptsNewerDaemon`; the integration gate and E2E run against `docker:29.10.2-dind-rootless` |
+| Fresh Compose deployment from empty volumes (init, rootless DinD) | tested (integration gate) | Every `integration.yaml` run starts from fresh volumes (per-run Compose project): 51932933378, 51709660111; init exits 0, volume roots 1000:1000 0700, DinD healthy and rootless |
+| Container create/remove and ownership labels on a rootless daemon | tested (integration gate) | 51932933378: 18/18 passed, 0 skipped |
+| Strict mode verifies effective cgroup enforcement | tested (unit, live) | `TestStrictProbe*`; `resource-limits.yaml` 51706263559 strict job (`TestStrictLimitsEnforcedUnderLoad` on a host rootless daemon with delegated cgroups) |
 | Strict mode on nested rootless DinD without cgroup delegation | unsupported (refused at startup) | Probe names the unenforced resource |
-| Per-runner limits in `aggregate` mode | unsupported (documented) | Only the outer DinD budget applies |
-| Runner hardening (no capabilities, `no-new-privileges`, uid 1001, unprivileged) | configured, tested (unit HostConfig); in-runner effect unverified | `TestRunnerHostConfig*`; E2E `TestRunnerSecurity` and `security-validation.yaml` not yet executed |
-| A real GitHub Actions job runs on the hardened runner container | unverified | E2E `TestDispatchAndJobCompletion` not yet executed |
+| Per-runner limits in `aggregate` mode | unsupported (documented) | Only the outer DinD budget applies (enforced under load: 51706263559 aggregate job) |
+| Runner hardening (no capabilities, `no-new-privileges`, uid 1001, unprivileged) | tested (unit, E2E) | `TestRunnerHostConfig*`; E2E `TestRunnerSecurity` (in-runner `/proc` status and security checks on the official runner image) |
+| A real GitHub Actions job runs on the hardened runner container | tested (E2E) | E2E `TestDispatchAndJobCompletion`, `TestRestartDuringJob`, `TestCancellationCleanup` |
 | Plaintext TCP Docker endpoints | unsupported (rejected) | `TestNewDockerClientRejectsPlaintextTCP` |
-| `verify.sh` detects misconfiguration | tested (stubbed docker); unverified on a real stack | `verify_test.sh` (46 cases) |
-| Image built once, scanned per platform, signed, attested and verified before promotion | configured, unverified | `publish.yaml` has not run since the rewrite |
-| The exact signed candidate runs on native amd64 and arm64 before any consumer tag is written; a failed architecture leaves `latest` unchanged | configured, tested (job graph) | `publish.yaml` `native` job; `test/workflow/publish_graph_test.py` evaluates `promote`'s `if:` for every upstream result combination (fails against the previous post-promote layout) |
-| Promotion guards (immutable tags, `latest` monotonicity, prereleases) | tested (script) | `test/workflow/promote_test.sh` (42 cases, incl. channel-namespaced `sha-edge-<sha>`, drill versions, candidate binding) |
+| `verify.sh` detects misconfiguration | tested (stubbed docker); unverified on a real stack | `verify_test.sh` (46 cases). Not run by any workflow against a live stack |
+| Image built once, scanned per platform, signed, attested and verified before promotion | tested (live) | Edge publish 51900425348; drill 51781986106 |
+| The exact signed candidate runs on native amd64 and arm64 before any consumer tag is written; a failed architecture leaves `latest` unchanged | tested (job graph, live) | `test/workflow/publish_graph_test.py`; `native` legs ran before `promote` in 51900425348 and 51781986106 |
+| Promotion guards (immutable tags, `latest` monotonicity, prereleases) | tested (script) | `test/workflow/promote_test.sh` (47 cases) |
+| `edge` never moves back to an older commit (re-run of an older publication) | tested (script) | `test_promote_edge_rerun_of_older_publication_keeps_newer_edge`, `test_promote_edge_rebuild_of_older_commit_keeps_newer_edge`, `test_promote_edge_fails_closed_when_order_unknown` (fail against the previous unconditional `edge` move). Applies to publications from commits containing the guard; re-running a run from an older commit uses that commit's script |
 | Edge and release publishes cannot race on one SHA tag | tested (script) | Separate namespaces `sha-<sha>` (release) and `sha-edge-<sha>` (edge); `test_edge_and_release_sha_tags_do_not_collide` |
-| Failed release publish recoverable without rebuild/re-sign | tested (script, live drill) | `release-recovery.yaml` binds the original candidate to the release (tag -> commit, ancestry, per-platform OCI version/revision labels via `promote.sh verify-candidate`, signature/SBOM/provenance bound to the commit), runs `native`, re-promotes through the same guards; works after `main` advanced; drill procedure in `docs/operations.md`. Drill 1 (2026-12-25, commit `78a34ce`): prerelease `0.0.0-drill.1` published as candidate `sha256:5dd6d9c9…` with only its own tag; recovery with the edge digest of the same commit rejected on the OCI version label (`dev`) and recovery of an untagged version rejected in prepare, both before any write (all consumer tags unchanged). Recovery after `main` advanced: recorded in PR #7 |
-| Second controller sharing state directory and identity refused | tested (unit, runtime) | `TestAcquireInstanceLockIsExclusive` (flock on `controller.lock`, fail closed); the real binary refused to start while another process held the lock. Scope: same host and state directory only; not distributed ownership or leader election |
+| Failed release publish recoverable without rebuild/re-sign | tested (script, live drill) | `release-recovery.yaml` binds the original candidate to the release (tag -> commit, ancestry, per-platform OCI version/revision labels via `promote.sh verify-candidate`, signature/SBOM/provenance bound to the commit), runs `native`, re-promotes through the same guards. Drill 1 (2026-12-25, `78a34ce`, run 51781986106): prerelease `0.0.0-drill.1` with only its own tag; recovery with the edge digest rejected on the OCI version label (51783012353) and recovery of an untagged version rejected in prepare (51783133256), both before any write; successful recovery after `main` advanced 51784657575 |
+| Second controller sharing state directory and identity refused | tested (unit, runtime) | `TestAcquireInstanceLockIsExclusive`. Scope: same host and state directory only; not distributed ownership or leader election |
 | Readiness drops independently for Docker, the GitHub session and a stale event loop | tested (unit) | `TestReadinessDetails`, `TestObservedSessionRecordsPolls`, `TestReadinessIsComputed`, `TestReadyzEndpointStatus` |
-| A runner is schedulable only when GitHub reports it online (identity existence is not readiness) | tested (unit, E2E) | `TestOfflineIdentityIsNotReadiness`, `TestOnlineRunnerBecomesIdle`, `TestBusyRunnerTrackedAsRunning`, `TestLookupFailureNeverRemoves`; E2E `TestUnconnectableRunnerIsNeverReady` |
+| A runner is schedulable only when GitHub reports it online (identity existence is not readiness) | tested (unit, E2E) | `TestOfflineIdentityIsNotReadiness`, `TestOnlineRunnerBecomesIdle`, `TestBusyRunnerTrackedAsRunning`; E2E `TestUnconnectableRunnerIsNeverReady` |
 | Unknown runners are resolved from GitHub status, never from container age, never removed while busy or while lookups fail | tested (unit, E2E) | `TestRestartWithWarmIdleRunnerScalesToZero`, `TestRestartDuringRegistration`, `TestUnknownBusyRunnerIsPreserved`, `TestUnknownWithoutStatusSourceIsRetained`; E2E `TestRestartWithWarmIdleRunnerScalesToZero`, `TestRestartDuringRegistration` |
-| Abandoned runner identities are deregistered (ownership-scoped) | tested (unit, E2E) | `TestNotConnectedRunnerRemovedAndDeregistered`, `TestUnexpectedTerminationDeregisters`, `TestJobCompletionDoesNotDeregister`, `TestDeregistrationRetriesAndOwnership`; E2E GitHub-side checks in `TestUnconnectableRunnerIsNeverReady`, `TestStaleRunnerRecovery`, `TestRestartWithWarmIdleRunnerScalesToZero` |
-| Anonymous GHCR pull of promoted tags | configured, unverified | Final step of `publish.yaml`; depends on the package staying public |
+| Abandoned runner identities are deregistered (ownership-scoped) on every confirmed container loss: failed registration, unexpected termination, external deletion, missing at startup, exited containers removed at startup or by reconciliation; pending attempts survive restarts | tested (unit, E2E) | `TestExternallyDeletedContainerDeregisters`, `TestRecoveryReleasesIdentitiesOfMissingAndExitedContainers`, `TestReconcileReleasesIdentityOfUntrackedExitedContainer`, `TestRestartResumesPendingDeregistration`, `TestDeregistrationRetriesAndOwnership`, `TestUnexpectedTerminationDeregisters`, `TestJobCompletionDoesNotDeregister`, `TestExternallyDeletedCompletedRunnerIsNotDeregistered`; E2E GitHub-side checks in `TestUnconnectableRunnerIsNeverReady`, `TestStaleRunnerRecovery`, `TestRestartWithWarmIdleRunnerScalesToZero` |
+| Anonymous GHCR pull of promoted tags | tested (live, edge) | `promote` job of 51900425348 pulled both platforms and verified signatures after `docker logout`; repeated for the stable release (see `CHANGELOG.md`/release run) |
 | Renovate tracks example image tags and digests | configured, validated | `renovate-config-validator --strict` and a local extract dry run; requires the Mend Renovate App to be installed |
 
-**Production readiness is not claimed** until (a) the release gate has
-validated a fresh Compose deployment with empty volumes and (b) a real GitHub
-Actions workflow has executed successfully on the hardened runner container
-(E2E or the example workflows). Until then, treat the rows marked
-*unverified* as open.
+### Remaining limitations
+
+The two preconditions this document previously set before production use
+are met: the release gate validates a fresh Compose deployment from empty
+volumes (`integration.yaml`, required mode), and real GitHub Actions jobs
+have run on the hardened runner container (E2E). What remains:
+
+- The assignment-versus-deregistration race during idle retirement is
+  decided server-side by the Actions service; the controller cannot verify
+  its atomicity (see `docs/architecture.md`, "Residual remote assignment
+  race").
+- `verify.sh` has only been exercised against a stubbed `docker`.
+- The edge ordering guard protects publications from commits that contain
+  it; re-running a workflow run created from an older commit executes that
+  commit's `promote.sh`.
+- Strict per-runner limits require a host rootless daemon with delegated
+  cgroup controllers; the default nested DinD deployment supports only the
+  aggregate budget.
+- `controller.lock` is not distributed ownership: run exactly one
+  controller per scale set.
 
 ## Ephemeral state validation
 
@@ -156,10 +203,11 @@ Actions workflow has executed successfully on the hardened runner container
 job 1 writes uniquely-named markers; job 2 (a different runner, because each
 runner handles exactly one job) confirms the markers are absent. Complement
 with external verification that container IDs differ and previous runner
-containers were removed:
+containers were removed (`nested` as defined in "External Docker
+inspection"):
 
 ```bash
-docker ps -a --filter label=io.github-runner-autoscaler.managed=true
+nested ps -a --filter label=io.github-runner-autoscaler.managed=true
 # expect no containers after both jobs complete
 ```
 
@@ -169,11 +217,11 @@ docker ps -a --filter label=io.github-runner-autoscaler.managed=true
 `MAX_RUNNERS`. Externally verify during the run:
 
 ```bash
-# Never exceeds MAX_RUNNERS:
-docker ps --filter label=io.github-runner-autoscaler.managed=true | wc -l
+# Never exceeds MAX_RUNNERS (-q: no header line in the count):
+nested ps -q --filter label=io.github-runner-autoscaler.managed=true | wc -l
 
 # Returns to zero afterwards (MIN_IDLE_RUNNERS=0):
-docker ps -a --filter label=io.github-runner-autoscaler.managed=true
+nested ps -a --filter label=io.github-runner-autoscaler.managed=true
 ```
 
 ## Cancellation validation
@@ -199,12 +247,18 @@ long-running job. Cancel it, then verify:
 Use validation as evidence of the controls described in the threat model,
 not as a substitute for isolation boundaries where stronger guarantees are
 required.
-## Appendix: second-round review evidence log
+## Appendix: historical review evidence log (second and third rounds)
+
+**Historical record.** This log is kept as it was written during the
+second and third review rounds (December 2026). Entries such as "not
+executed", "not yet run" or "unverified" describe the state at that time;
+many were later executed and are now reported in the current claims table
+above, which takes precedence.
 
 For each review item: the fix, the regression test and why it fails against
-the previous implementation, the execution result, and what remains
-unverified. "Old" results were obtained by running equivalent tests against
-the previous commit (`820b042`).
+the previous implementation, the execution result, and what remained
+unverified at the time. "Old" results were obtained by running equivalent
+tests against the previous commit (`820b042`).
 
 | # | Fix | Regression test (old result) | Execution result | Remaining limitations |
 | - | - | - | - | - |

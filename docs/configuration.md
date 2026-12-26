@@ -76,9 +76,9 @@ is never disabled and plaintext TCP is never accepted.
 
 | Variable | Default | Description |
 | - | - | - |
-| `RUNNER_REGISTRATION_TIMEOUT` | `5m` | How long GitHub may report a provisioning or unknown runner as not connected (identity offline or absent) and not busy before it is removed and its identity deregistered. |
-| `RUNNER_IDLE_TIMEOUT` | `10m` | Idle runners beyond this are removed (scale-to-zero). |
-| `RUNNER_MAX_LIFETIME` | `6h` | Maximum runner lifetime. Running jobs are deferred, not killed. |
+| `RUNNER_REGISTRATION_TIMEOUT` | `5m` | How long GitHub may continuously report a provisioning or unknown runner as not connected (identity offline or absent) and not busy before it is removed and its identity deregistered. A failed status lookup restarts the window; removal needs a fresh offline/absent report. |
+| `RUNNER_IDLE_TIMEOUT` | `10m` | Idle runners beyond this are retired (scale-to-zero) after GitHub confirms they are not busy and they were withdrawn from scheduling; busy or uncertain runners are kept. |
+| `RUNNER_MAX_LIFETIME` | `6h` | Maximum runner lifetime. Running jobs are deferred, not killed; idle runners are retired as for `RUNNER_IDLE_TIMEOUT`. |
 | `SHUTDOWN_TIMEOUT` | `45s` | Graceful shutdown deadline for draining. |
 
 ## Resource limits

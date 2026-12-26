@@ -118,22 +118,51 @@ Requested -> Provisioning -> Registered/Idle -> Running -> Completed -> Cleaning
   never classified from container age or start time.
 - A runner GitHub reports **not connected** (identity absent, or present
   but offline) and not busy, continuously for longer than
-  `RUNNER_REGISTRATION_TIMEOUT` with no failed lookup since, is removed:
-  it cannot be executing a job. This covers failed registration, expired
-  JIT configurations and unknown runners that never reconnect. A failed
-  status lookup changes nothing, so uncertainty alone never removes a
-  runner. Without a status source, unknown runners are retained.
-- After a confirmed container removal without a job completion (failed
-  registration, unexpected termination, scale-down, timers), the runner's
-  GitHub identity is deregistered, only if it belongs to this scale set
-  (checked through the Scale Set API), with bounded retries. Completed
+  `RUNNER_REGISTRATION_TIMEOUT`, is removed: it cannot be executing a job.
+  This covers failed registration, expired JIT configurations and unknown
+  runners that never reconnect. The window is continuous: a failed status
+  lookup **resets** it (an unavailable API is not evidence of inactivity),
+  and a fresh lookup immediately before removal must still report the
+  runner offline or absent. Without a status source, unknown runners are
+  retained.
+- Identity cleanup has a single path. Whenever a runner's container is
+  confirmed gone without a reported job completion (failed registration,
+  unexpected termination, external deletion, a persisted record whose
+  container is missing at startup, exited containers removed at startup or
+  by reconciliation, an ambiguous creation confirmed absent), its GitHub
+  identity is deregistered, only if it belongs to this scale set (checked
+  through the Scale Set API), with bounded retries. Pending deregistrations
+  are persisted in the state file and resumed after a restart. Completed
   ephemeral runners deregister themselves.
 - A runner tracked as *running* whose container exited is preserved while
   its GitHub completion event may still arrive, but only within a bounded
   grace window: the exit is timestamped once and the runner is cleaned up
   when the window expires without the event.
-- Idle runners past `RUNNER_IDLE_TIMEOUT` and runners past
-  `RUNNER_MAX_LIFETIME` are reaped (running jobs are deferred, not killed).
+- Idle runners past `RUNNER_IDLE_TIMEOUT` or `RUNNER_MAX_LIFETIME`, and
+  surplus idle runners during scale-down, are retired (running jobs are
+  deferred, not killed). The local *idle* phase can be stale (GitHub may
+  have assigned a job whose `JobStarted` message is still in flight), so
+  retirement is revalidated:
+  1. a fresh GitHub status lookup must succeed and report the runner not
+     busy; a busy runner is tracked as *running* and a failed lookup
+     preserves the runner for a later attempt;
+  2. the runner is withdrawn from scheduling by deregistering its identity
+     before its container is touched. This is the upstream-supported
+     mechanism (the same one ARC uses): once the identity is gone no job
+     can be assigned to it, and the Actions service refuses the removal
+     with `JobStillRunningException` while a job is assigned or running, in
+     which case the runner is preserved as *running*;
+  3. only then is the container removed.
+
+  **Residual remote assignment race.** The controller relies on the
+  Actions service to decide the assignment-versus-deregistration race
+  atomically (refusing the removal once a job is assigned). That
+  server-side guarantee cannot be verified from the client. Should the
+  service ever accept the deregistration while an assignment is in flight,
+  the runner would leave the pool before running the job, and GitHub would
+  have to requeue it or fail it as "runner lost". No client-side ordering
+  can remove this window: there is no separate drain or cordon API for
+  scale set runners.
 
 ## Restart reconciliation
 

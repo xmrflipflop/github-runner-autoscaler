@@ -64,10 +64,13 @@ names or job IDs as labels. The endpoint is not published by default.
 
 ## Runner diagnostics
 
-Runner container logs are available until the container is removed:
+Runner container logs are available until the container is removed. The
+runner containers live on the nested rootless daemon (default deployment),
+not on the host daemon:
 
 ```bash
-docker logs <container-id>
+# From examples/rootless-dind:
+docker compose exec -T docker docker -H unix:///run/ci-docker/docker.sock logs <container-id>
 ```
 
 Because runners are removed after each job, capture diagnostics **before**
@@ -82,9 +85,15 @@ With `MIN_IDLE_RUNNERS=0` (default) the scale set converges to zero runner
 containers when idle. Verify:
 
 ```bash
-docker ps --filter label=io.github-runner-autoscaler.managed=true
+# From examples/rootless-dind (runners live on the nested daemon):
+docker compose exec -T docker docker -H unix:///run/ci-docker/docker.sock \
+  ps -q --filter label=io.github-runner-autoscaler.managed=true
 # expect: no output when idle
 ```
+
+A host-level `docker ps` never shows runner containers in this deployment.
+With an external rootless daemon, run the same `ps` against that daemon's
+socket.
 
 ## Drain
 
@@ -111,9 +120,11 @@ observing that log line.
 | Container start failure | Container ID retained; runner moved to cleaning and removed; capacity held until removal is confirmed; provisioning retried with backoff |
 | Container creation failure / lost API response | Capacity held; next reconcile finds the container by its runner-name label (tracked as unknown) or confirms it absent (capacity released) |
 | JIT configuration failure | No container exists; runner marked failed; capacity reconciliation retries from the last statistics on every tick (30s) with backoff |
-| Runner never connects (failed registration, expired JIT configuration) | GitHub reports the identity offline or absent; the runner is never idle; after `RUNNER_REGISTRATION_TIMEOUT` of authoritative not-connected reports the container is removed and the identity deregistered. Lookup failures defer, never remove. |
+| Runner never connects (failed registration, expired JIT configuration) | GitHub reports the identity offline or absent; the runner is never idle; after `RUNNER_REGISTRATION_TIMEOUT` of continuous authoritative not-connected reports, re-confirmed by a fresh lookup, the identity is deregistered and the container removed. Lookup failures restart the window and never remove. |
 | Unknown runner after a restart | Resolved from GitHub's runner status: online+idle -> idle (then normal scale-down/timers), busy -> running (preserved), not connected beyond the timeout -> removed and deregistered |
 | Unexpected runner exit | Detected on reconcile; container removed; capacity reclaimed after confirmed removal; runner identity deregistered from GitHub |
+| Idle runner reaches idle timeout / max lifetime / is surplus while a job is being assigned (JobStarted delayed) | Fresh GitHub status first: busy -> tracked as running and preserved; lookup failure -> preserved and retried. Otherwise the identity is deregistered before the container is touched; GitHub refusing (job assigned or running) -> preserved as running |
+| Runner container deleted outside the controller, or missing/exited at startup | Record released; identity deregistered (ownership-scoped); pending deregistrations are persisted and resumed after a restart |
 | Removal failure | Runner stays in cleaning (holding capacity); retried every tick with bounded per-runner backoff, also when the container is still running |
 | Daemon restart | Healthy running containers preserved; stale containers removed; autoscaling resumes |
 | Controller restart | State recovered from Docker ownership labels + persisted state; active jobs preserved |
