@@ -16,7 +16,7 @@ func testConfig(t *testing.T) *config.Config {
 	t.Helper()
 	return &config.Config{
 		RunnerImage:              "ghcr.io/actions/actions-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000",
-		ControllerInst:           "test-instance",
+		ControllerInst:           testInstanceID,
 		RunnerResourceLimitMode:  config.LimitModeAggregate,
 		RequireRootlessDocker:    true,
 		RequireRunnerImageDigest: true,

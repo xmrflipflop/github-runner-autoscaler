@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -74,8 +75,11 @@ Usage:
   github-runner-autoscaler preflight           verify Docker connectivity, rootless mode and runner image
   github-runner-autoscaler --version           print version information
 
-Configuration is read from environment variables; see docs/configuration.md
-and examples/rootless-dind/.env.example.
+Scale sets, authentication and capacity are read from the versioned YAML
+file named by CONFIG_FILE (see examples/multi-scale-set/config.example.yaml),
+or, when CONFIG_FILE is unset, from the single-scale-set environment variables
+(see examples/rootless-dind/.env.example). Shared infrastructure settings
+always come from the environment; see docs/configuration.md.
 `)
 }
 
@@ -91,20 +95,16 @@ func cmdRun(args []string) int {
 
 	registry := security.NewSecretRegistry()
 	// Register secret-bearing configuration values for redaction.
-	registry.Add(cfg.GitHubAppPrivateKey, cfg.PersonalAccessToken)
+	registry.Add(cfg.SecretFiles()...)
 
 	logger := security.NewLogger(os.Stdout, registry, cfg.LogFormat, security.Level(cfg.LogLevel))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	store, err := state.Open(cfg.StateDir, cfg.ControllerInst)
-	if err != nil {
-		logger.Error("failed to open state store", "error", registry.RedactError(err).Error())
-		return 1
-	}
 	// A second controller sharing the state directory and the ownership
-	// identity would race on the same containers. Fail closed on contention.
+	// identity would race on the same containers. Fail closed on contention,
+	// before the state file is read.
 	release, err := state.AcquireInstanceLock(cfg.StateDir)
 	if err != nil {
 		logger.Error("state directory is already locked by another controller instance", "error", registry.RedactError(err).Error())
@@ -112,10 +112,13 @@ func cmdRun(args []string) int {
 	}
 	defer release()
 
-	ghClient, err := gh.New(ctx, cfg, registry)
+	store, err := state.Open(cfg.StateDir, cfg.ControllerInst)
 	if err != nil {
-		logger.Error("GitHub client initialisation failed", "error", registry.RedactError(err).Error())
+		logger.Error("failed to open state store", "error", registry.RedactError(err).Error())
 		return 1
+	}
+	if store.Migrated() {
+		logger.Info("loaded single-scale-set (version 1) state; it is migrated to the scale set that adopts legacy runners")
 	}
 
 	provisioner, err := docker.NewProvisioner(ctx, cfg, registry, logger)
@@ -125,6 +128,39 @@ func cmdRun(args []string) int {
 	}
 	defer provisioner.Close()
 
+	// One scoped GitHub client per scale set. Clients are created offline;
+	// GitHub is first contacted by each scale set's session supervisor, so
+	// an unavailable repository never prevents the others from starting.
+	factory := gh.NewFactory(cfg.ControllerInst, registry)
+	deps := controller.Deps{
+		Config:   cfg,
+		Daemon:   provisioner,
+		Store:    store,
+		Registry: registry,
+		Logger:   logger,
+		Metrics:  telemetry.New(),
+	}
+	ids := make([]string, 0, len(cfg.ScaleSets))
+	for _, ss := range cfg.ScaleSets {
+		client, err := factory.Client(cfg, ss)
+		if err != nil {
+			logger.Error("GitHub client initialisation failed", "scale_set", ss.ID, "error", registry.RedactError(err).Error())
+			return 1
+		}
+		view := provisioner.ForScaleSet(docker.Owner{
+			LocalID:     ss.ID,
+			GitHubURL:   ss.Scope.Key(),
+			AdoptLegacy: ss.AdoptLegacyRunners,
+		})
+		deps.ScaleSets = append(deps.ScaleSets, controller.ScaleSetDeps{Config: ss, GitHub: client, Provisioner: view})
+		ids = append(ids, ss.ID)
+	}
+	mgr, err := controller.NewManager(deps)
+	if err != nil {
+		logger.Error("controller initialisation failed", "error", registry.RedactError(err).Error())
+		return 1
+	}
+
 	healthChecker, err := health.NewChecker(cfg.HealthAddr)
 	if err != nil {
 		logger.Error("health endpoint failed to start", "error", err.Error())
@@ -132,11 +168,10 @@ func cmdRun(args []string) int {
 	}
 	healthChecker.SetDetail("configuration", true)
 
-	metrics := telemetry.New()
 	var metricsServer *http.Server
 	if cfg.MetricsAddr != "" {
 		mux := http.NewServeMux()
-		mux.Handle("/metrics", metrics.Handler())
+		mux.Handle("/metrics", deps.Metrics.Handler())
 		metricsServer = &http.Server{
 			Addr:              cfg.MetricsAddr,
 			Handler:           mux,
@@ -157,8 +192,6 @@ func cmdRun(args []string) int {
 		logger.Info("metrics endpoint disabled", "hint", "set METRICS_ADDR to enable")
 	}
 
-	ctrl := controller.New(cfg, ghClient, provisioner, store, registry, logger, metrics)
-
 	go func() {
 		if err := healthChecker.Run(ctx); err != nil {
 			logger.Error("health server exited", "error", err.Error())
@@ -166,11 +199,12 @@ func cmdRun(args []string) int {
 	}()
 
 	// Dynamic readiness is re-evaluated on every health tick: /readyz is 503
-	// until the startup sequence completed AND every independent signal
-	// holds: the latest Docker operation succeeded, the GitHub message
-	// session polled successfully recently, and the event loop is not
-	// stale (see Controller.ReadinessDetails). Each signal recovers
-	// automatically.
+	// until the startup sequence completed AND every global signal holds:
+	// the latest Docker operation succeeded, the event loop is not stale,
+	// state writes succeed, capacity accounting is complete, and at least
+	// one scale set is healthy. An unhealthy scale set while others are
+	// healthy is reported as degraded (per-scale-set details), not as
+	// unready. Each signal recovers automatically.
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -180,10 +214,15 @@ func cmdRun(args []string) int {
 				healthChecker.SetReady(false)
 				return
 			case <-ticker.C:
-				healthChecker.SetReady(ctrl.Ready())
-				for name, ok := range ctrl.ReadinessDetails() {
+				healthChecker.SetReady(mgr.Ready())
+				for name, ok := range mgr.ReadinessDetails() {
 					healthChecker.SetDetail(name, ok)
 				}
+				scaleSets := map[string]any{}
+				for id, h := range mgr.ScaleSetHealth() {
+					scaleSets[id] = h
+				}
+				healthChecker.SetScaleSets(scaleSets, mgr.Degraded())
 			}
 		}
 	}()
@@ -192,10 +231,12 @@ func cmdRun(args []string) int {
 		"version", version,
 		"commit", commit,
 		"instance", cfg.ControllerInst,
-		"scaleset", cfg.ScaleSetName,
+		"config_source", string(cfg.Source),
+		"scale_sets", strings.Join(ids, ","),
+		"global_max_runners", cfg.Global.MaxRunners,
 	)
 
-	if err := ctrl.Run(ctx); err != nil {
+	if err := mgr.Run(ctx); err != nil {
 		logger.Error("controller exited with error", "error", registry.RedactError(err).Error())
 		return 1
 	}
@@ -222,6 +263,10 @@ func cmdValidateConfig(args []string) int {
 	return 0
 }
 
+// preflightTimeout bounds the preflight command (daemon checks and a
+// possible runner image pull).
+const preflightTimeout = 5 * time.Minute
+
 func cmdPreflight(args []string) int {
 	fs := flag.NewFlagSet("preflight", flag.ExitOnError)
 	_ = fs.Parse(args)
@@ -235,7 +280,7 @@ func cmdPreflight(args []string) int {
 	registry := security.NewSecretRegistry()
 	logger := security.NewLogger(os.Stdout, registry, cfg.LogFormat, security.Level(cfg.LogLevel))
 
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.RunnerRegistrationTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), preflightTimeout)
 	defer cancel()
 
 	provisioner, err := docker.NewProvisioner(ctx, cfg, registry, logger)

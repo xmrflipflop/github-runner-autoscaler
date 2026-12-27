@@ -1,7 +1,13 @@
-// Package controller orchestrates the autoscaling loop: it consumes scale
-// set messages through the official listener, provisions and reaps hardened
-// runner containers through the Docker provisioner, tracks lifecycle state
-// and reconciles after restarts.
+// Package controller orchestrates autoscaling for one or more runner scale
+// sets sharing one Docker daemon and one global runner budget.
+//
+// A Manager (manager.go) owns the single event loop that makes every
+// lifecycle decision, the global scheduler, recovery and readiness. Each
+// configured scale set is driven by a Controller (this file): its own GitHub
+// client, remote scale set, message session (session.go), lifecycle tracker,
+// retry state and persisted state section. Listener messages of all scale
+// sets and reconciliation ticks are processed strictly one at a time by the
+// Manager's event loop.
 package controller
 
 import (
@@ -31,6 +37,9 @@ import (
 // interface keeps the controller unit-testable with fakes while the real
 // implementation enforces the hardened container profile.
 type RunnerProvisioner interface {
+	// Owns reports whether a container with these labels belongs to the
+	// scale set (see docker.ScaleSetProvisioner.Owns).
+	Owns(labels map[string]string) bool
 	EnsureImage(ctx context.Context) error
 	CreateRunner(ctx context.Context, runnerName, jitConfig, jobID string) (string, error)
 	Remove(ctx context.Context, containerID string) error
@@ -74,38 +83,56 @@ type RunnerRegistry interface {
 // stateRunning is the Docker container state reported for running runners.
 const stateRunning = "running"
 
-// Controller drives one scale set.
+// scaleSetResolver discovers or creates the remote scale set
+// (*gh.Client.EnsureScaleSet).
+type scaleSetResolver interface {
+	EnsureScaleSet(ctx context.Context) (*scaleset.RunnerScaleSet, error)
+}
+
+// sessionOpener opens a message session for the remote scale set
+// (*gh.Client.MessageSession).
+type sessionOpener interface {
+	MessageSession(ctx context.Context, scaleSetID int, owner string) (*scaleset.MessageSessionClient, error)
+}
+
+// Controller drives the lifecycle of ONE scale set. Its methods that make
+// lifecycle decisions run inside the Manager's event loop; fields guarded by
+// mu are also read by the session supervisor and health reporting.
 type Controller struct {
 	cfg *config.Config
-	gh  *gh.Client
+	ss  config.ScaleSet
+	mgr *Manager
+
 	jit JITConfigProvider
 	// registryLookup confirms runner registration with GitHub. It is set in
-	// New when the concrete client supports it (see RunnerRegistry); tests
-	// may override it. Nil disables registration confirmation.
+	// newController when the concrete client supports it (see
+	// RunnerRegistry); tests may override it. Nil disables registration
+	// confirmation.
 	registryLookup RunnerRegistry
+	resolver       scaleSetResolver
+	sessions       sessionOpener
+	setSystemID    func(int)
 	provision      RunnerProvisioner
 	tracker        *reconcile.Tracker
-	store          *state.Store
+	store          *state.ScaleSetStore
 	registry       *security.SecretRegistry
 	logger         *slog.Logger
-	metrics        *telemetry.Metrics
-	scaleSetID     int
-	session        listener.Client
+	metrics        *telemetry.ScaleSetMetrics
+
+	// scaleSetID is the resolved remote scale set ID (0 until resolved). It
+	// is written under mu inside the event loop, which also reads it
+	// directly; other goroutines use ScaleSetID().
+	scaleSetID   int
+	scaleSetName string
 
 	mu           sync.Mutex
 	lastStats    *scaleset.RunnerScaleSetStatistic
 	lastReconcil time.Time
-	shutdownCh   chan struct{}
-	readyCh      chan struct{} // closed once the controller is fully ready
-	readyOnce    sync.Once
-
-	// The event loop is the only goroutine that makes lifecycle decisions
-	// or mutates tracker and store state while the controller runs. Scale
-	// messages are handed to it through requests; reconciliation ticks run
-	// inside it. loopStopped is closed when the loop exits.
-	requests          chan loopRequest
-	loopStopped       chan struct{}
-	reconcileInterval time.Duration
+	session      listener.Client
+	// advertiser is the running listener whose advertised capacity the
+	// scheduler adjusts; advertised is the latest value.
+	advertiser interface{ SetMaxRunners(int) }
+	advertised int
 
 	// cleanupRetry holds the per-runner bounded retry schedule for pending
 	// removals. Owned by the event loop.
@@ -128,28 +155,161 @@ type Controller struct {
 	// event loop.
 	pendingDeregister map[string]retryState
 
-	// Readiness signals (guarded by mu): the outcome of the latest Docker
-	// operation, the GitHub message session's latest poll, and the event
-	// loop's latest iteration.
-	dockerOK      bool
+	// githubDegradedUntil suspends this scale set's GitHub calls after one
+	// timed out, so one slow GitHub scope cannot stall the shared event loop
+	// for every scale set. Owned by the event loop.
+	githubDegradedUntil time.Time
+
+	// Session health (guarded by mu): the latest message-session poll, and
+	// whether the session supervisor currently has no usable session.
 	sessionOK     bool
 	sessionLastOK time.Time
-	loopHeartbeat time.Time
+	sessionDown   bool
+	sessionError  string
+	resolveError  string
 
 	// provisionFailures and lastProvisionFailure track consecutive
-	// provisioning failures for bounded exponential-backoff retries. UUID
-	// runner names make per-runner attempt counting impossible, so the
-	// budget is instance-wide. The counter resets on the first success.
+	// provisioning failures of this scale set for bounded
+	// exponential-backoff retries (guarded by mu). UUID runner names make
+	// per-runner attempt counting impossible, so the budget is per scale
+	// set. The counter resets on the first success. A scale set in backoff
+	// never blocks provisioning for other scale sets.
 	provisionFailures    int
 	lastProvisionFailure time.Time
 }
 
-// loopRequest carries one listener message into the event loop.
-type loopRequest struct {
-	ctx  context.Context
-	msg  *scaleset.RunnerScaleSetMessage
-	done chan error
+// newController builds the controller of one scale set.
+func newController(m *Manager, ss config.ScaleSet, client *gh.Client, provisioner RunnerProvisioner) *Controller {
+	policy := reconcile.CapacityPolicy{
+		MaxRunners:     ss.MaxRunners,
+		MinIdleRunners: ss.MinIdleRunners,
+	}
+	c := &Controller{
+		cfg:            m.cfg,
+		ss:             ss,
+		mgr:            m,
+		registryLookup: registryLookup(client),
+		provision:      provisioner,
+		tracker:        reconcile.NewTracker(policy, m.cfg.RunnerResourceLimitMode),
+		store:          m.store.ScaleSet(ss.ID),
+		registry:       m.registry,
+		logger:         m.logger.With("component", "controller", "scale_set", ss.ID),
+		metrics:        m.metrics.ScaleSet(ss.ID),
+
+		cleanupRetry:      map[string]retryState{},
+		statusChecks:      map[string]time.Time{},
+		retireChecks:      map[string]time.Time{},
+		pendingDeregister: map[string]retryState{},
+	}
+	if client != nil {
+		c.jit = client
+		c.resolver = client
+		c.sessions = client
+		c.setSystemID = client.SetScaleSetID
+	}
+	return c
 }
+
+// registryLookup returns the authoritative registration lookup for the
+// concrete GitHub client, or nil when it does not provide one. A nil client
+// (test wiring) has no lookup.
+func registryLookup(client *gh.Client) RunnerRegistry {
+	if client == nil {
+		return nil
+	}
+	if r, ok := any(client).(RunnerRegistry); ok {
+		return r
+	}
+	return nil
+}
+
+// SetRunnerRegistry overrides the authoritative runner-registration lookup.
+// It is used by tests; production wiring happens in newController.
+func (c *Controller) SetRunnerRegistry(r RunnerRegistry) { c.registryLookup = r }
+
+// SetJITProvider overrides the JIT config provider (used by tests).
+func (c *Controller) SetJITProvider(p JITConfigProvider) { c.jit = p }
+
+// ID returns the stable local scale set ID.
+func (c *Controller) ID() string { return c.ss.ID }
+
+// ScaleSetID returns the resolved remote scale set ID (0 until resolved).
+func (c *Controller) ScaleSetID() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.scaleSetID
+}
+
+// Tracked returns copies of the scale set's tracked runner records.
+func (c *Controller) Tracked() map[string]reconcile.Runner { return c.tracker.All() }
+
+// LastReconciliation returns the time of the last successful reconcile pass.
+func (c *Controller) LastReconciliation() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastReconcil
+}
+
+// ScaleSetHealth reports the GitHub-side health of one scale set: whether
+// its remote scale set is resolved and whether its message session polled
+// successfully within sessionStaleAfter.
+type ScaleSetHealth struct {
+	Resolved bool   `json:"scale_set_resolved"`
+	Session  bool   `json:"github_session"`
+	Error    string `json:"error,omitempty"`
+}
+
+// Healthy reports whether the scale set can receive and serve jobs.
+func (h ScaleSetHealth) Healthy() bool { return h.Resolved && h.Session }
+
+// Health returns the scale set's GitHub-side health.
+func (c *Controller) Health() ScaleSetHealth {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h := ScaleSetHealth{
+		Resolved: c.scaleSetID != 0,
+		Session:  c.sessionOK && !c.sessionDown && !c.sessionLastOK.IsZero() && time.Since(c.sessionLastOK) <= sessionStaleAfter,
+	}
+	switch {
+	case c.resolveError != "":
+		h.Error = c.resolveError
+	case c.sessionError != "" && !h.Session:
+		h.Error = c.sessionError
+	}
+	return h
+}
+
+func (c *Controller) recordSessionPoll(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sessionOK = err == nil
+	if err == nil {
+		c.sessionLastOK = time.Now()
+	}
+}
+
+// observedSession records the outcome of every message-session poll for the
+// github_session readiness signal. Cancellation during shutdown is not a
+// session failure.
+type observedSession struct {
+	listener.Client
+	ctrl *Controller
+}
+
+func (s *observedSession) GetMessage(ctx context.Context, lastMessageID, maxCapacity int) (*scaleset.RunnerScaleSetMessage, error) {
+	msg, err := s.Client.GetMessage(ctx, lastMessageID, maxCapacity)
+	if err == nil || !errors.Is(err, context.Canceled) {
+		s.ctrl.recordSessionPoll(err)
+	}
+	return msg, err
+}
+
+// ShutdownRequested reports whether graceful shutdown has begun.
+func (c *Controller) ShutdownRequested() bool { return c.mgr.ShutdownRequested() }
+
+// setDockerOK records the outcome of a Docker operation (a global signal:
+// the daemon is shared).
+func (c *Controller) setDockerOK(ok bool) { c.mgr.setDockerOK(ok) }
 
 // retryState is the bounded retry schedule of one pending removal.
 type retryState struct {
@@ -185,289 +345,48 @@ const maxDeregisterAttempts = 8
 // within about a minute even without messages).
 const sessionStaleAfter = 3 * time.Minute
 
-// New builds a controller from validated components.
-func New(cfg *config.Config, ghClient *gh.Client, provisioner RunnerProvisioner, store *state.Store, registry *security.SecretRegistry, logger *slog.Logger, metrics *telemetry.Metrics) *Controller {
-	policy := reconcile.CapacityPolicy{
-		MaxRunners:     cfg.MaxRunners,
-		MinIdleRunners: cfg.MinIdleRunners,
-	}
-	return &Controller{
-		cfg:            cfg,
-		gh:             ghClient,
-		jit:            ghClient,
-		registryLookup: registryLookup(ghClient),
-		provision:      provisioner,
-		tracker:        reconcile.NewTracker(policy, cfg.RunnerResourceLimitMode),
-		store:          store,
-		registry:       registry,
-		logger:         logger.With("component", "controller"),
-		metrics:        metrics,
-		shutdownCh:     make(chan struct{}),
-		readyCh:        make(chan struct{}),
+// githubCallTimeout bounds one GitHub API call made from the event loop
+// (JIT configuration, deregistration, job acquisition) so a slow GitHub
+// scope delays the shared loop by a bounded amount.
+const githubCallTimeout = 30 * time.Second
 
-		requests:          make(chan loopRequest),
-		loopStopped:       make(chan struct{}),
-		reconcileInterval: defaultReconcileInterval,
-		cleanupRetry:      map[string]retryState{},
-		statusChecks:      map[string]time.Time{},
-		retireChecks:      map[string]time.Time{},
-		pendingDeregister: map[string]retryState{},
-	}
-}
+// githubDegradedFor is how long a scale set's GitHub calls are suspended
+// after one timed out. Suspended status lookups count as failed lookups
+// (nothing is inferred, no runner is removed).
+const githubDegradedFor = 30 * time.Second
 
-// registryLookup returns the authoritative registration lookup for the
-// concrete GitHub client, or nil when it does not provide one. A nil client
-// (test wiring) has no lookup.
-func registryLookup(client *gh.Client) RunnerRegistry {
-	if client == nil {
-		return nil
-	}
-	if r, ok := any(client).(RunnerRegistry); ok {
-		return r
-	}
-	return nil
-}
-
-// SetRunnerRegistry overrides the authoritative runner-registration lookup.
-// It is used by tests; production wiring happens in New.
-func (c *Controller) SetRunnerRegistry(r RunnerRegistry) { c.registryLookup = r }
-
-// SetJITProvider overrides the JIT config provider (used by tests).
-func (c *Controller) SetJITProvider(p JITConfigProvider) { c.jit = p }
-
-// ScaleSetID returns the active scale set ID.
-func (c *Controller) ScaleSetID() int { return c.scaleSetID }
-
-// LastReconciliation returns the time of the last successful reconcile pass.
-func (c *Controller) LastReconciliation() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.lastReconcil
-}
-
-// ReconcileInterval returns the reconciliation tick interval of the event
-// loop.
-func (c *Controller) ReconcileInterval() time.Duration { return c.reconcileInterval }
-
-// Readiness detail names reported by ReadinessDetails.
+// Docker call bounds for event-loop operations.
 const (
-	ReadyDocker        = "docker"
-	ReadyGitHubSession = "github_session"
-	ReadyEventLoop     = "event_loop"
+	dockerListTimeout   = 30 * time.Second
+	dockerCreateTimeout = 2 * time.Minute
+	dockerRemoveTimeout = time.Minute
 )
 
-// ReadinessDetails reports the independent readiness signals. Callers
-// combine them with the startup latch (Ready):
-//   - docker: the latest Docker operation (reconciliation ListManaged,
-//     runner creation or removal) succeeded. It drops on a failed Docker
-//     reconciliation and recovers on the next successful Docker operation,
-//     independent of GitHub message handling.
-//   - github_session: the latest GitHub message-session poll succeeded and
-//     one succeeded within sessionStaleAfter.
-//   - event_loop: the single decision loop completed an iteration within
-//     three reconcile intervals (it ticks every interval), so it is not
-//     wedged.
-func (c *Controller) ReadinessDetails() map[string]bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := time.Now()
-	return map[string]bool{
-		ReadyDocker:        c.dockerOK,
-		ReadyGitHubSession: c.sessionOK && !c.sessionLastOK.IsZero() && now.Sub(c.sessionLastOK) <= sessionStaleAfter,
-		ReadyEventLoop:     !c.loopHeartbeat.IsZero() && now.Sub(c.loopHeartbeat) <= 3*c.reconcileInterval,
+// githubDegraded reports whether this scale set's GitHub calls are
+// suspended after a recent timeout.
+func (c *Controller) githubDegraded() bool { return time.Now().Before(c.githubDegradedUntil) }
+
+// noteGitHubError suspends further GitHub calls of this scale set for
+// githubDegradedFor when err is a timeout.
+func (c *Controller) noteGitHubError(err error) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		c.githubDegradedUntil = time.Now().Add(githubDegradedFor)
+		c.logger.Warn("GitHub call timed out; suspending this scale set's GitHub calls briefly so other scale sets are not delayed",
+			slog.String("for", githubDegradedFor.String()))
 	}
 }
 
-func (c *Controller) setDockerOK(ok bool) {
-	c.mu.Lock()
-	c.dockerOK = ok
-	c.mu.Unlock()
-}
-
-func (c *Controller) beat() {
-	c.mu.Lock()
-	c.loopHeartbeat = time.Now()
-	c.mu.Unlock()
-}
-
-func (c *Controller) recordSessionPoll(err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.sessionOK = err == nil
-	if err == nil {
-		c.sessionLastOK = time.Now()
-	}
-}
-
-// observedSession records the outcome of every message-session poll for the
-// github_session readiness signal. Cancellation during shutdown is not a
-// session failure.
-type observedSession struct {
-	listener.Client
-	ctrl *Controller
-}
-
-func (s *observedSession) GetMessage(ctx context.Context, lastMessageID, maxCapacity int) (*scaleset.RunnerScaleSetMessage, error) {
-	msg, err := s.Client.GetMessage(ctx, lastMessageID, maxCapacity)
-	if err == nil || !errors.Is(err, context.Canceled) {
-		s.ctrl.recordSessionPoll(err)
-	}
-	return msg, err
-}
-
-// ShutdownRequested reports whether graceful shutdown has begun.
-func (c *Controller) ShutdownRequested() bool {
-	select {
-	case <-c.shutdownCh:
-		return true
-	default:
-		return false
-	}
-}
-
-// MarkReady marks the controller ready. It is idempotent and safe to call
-// from any goroutine; readiness is only reported after scale set
-// registration, image verification and restart recovery all succeed.
-func (c *Controller) MarkReady() {
-	c.readyOnce.Do(func() { close(c.readyCh) })
-}
-
-// Ready reports whether the controller has completed its startup sequence.
-func (c *Controller) Ready() bool {
-	select {
-	case <-c.readyCh:
-		return true
-	default:
-		return false
-	}
-}
-
-// Run executes the startup sequence: ensure scale set, recover state, then
-// serve listener messages until ctx is canceled. It returns after draining
-// within the configured shutdown timeout.
-func (c *Controller) Run(ctx context.Context) error {
-	scaleSet, err := c.gh.EnsureScaleSet(ctx, c.cfg)
-	if err != nil {
-		return fmt.Errorf("scale set registration failed: %w", err)
-	}
-	c.scaleSetID = scaleSet.ID
-	c.gh.SetScaleSetID(scaleSet.ID)
-	c.logger.Info("scale set ready",
-		slog.Int("scale_set_id", scaleSet.ID),
-		slog.String("name", scaleSet.Name),
-	)
-
-	// Record the full ownership identity so runner containers carry the
-	// scale set and deletion validates it (see provisioner.ownsContainer).
-	if sp, ok := c.provision.(interface {
-		SetScaleSetIdentity(id int, name string)
-	}); ok {
-		sp.SetScaleSetIdentity(scaleSet.ID, scaleSet.Name)
-	}
-
-	if err := c.provision.EnsureImage(ctx); err != nil {
-		return err
-	}
-
-	if err := c.recover(ctx); err != nil {
-		return fmt.Errorf("restart reconciliation failed: %w", err)
-	}
-
-	owner := c.cfg.ControllerInst
-	session, err := c.gh.MessageSession(ctx, scaleSet.ID, owner)
-	if err != nil {
-		return err
-	}
-	c.session = session
-	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if err := session.Close(closeCtx); err != nil && !errors.Is(err, context.Canceled) {
-			c.logger.Warn("failed to close message session", slog.String("error", c.registry.RedactError(err).Error()))
-		}
-	}()
-
-	c.recordSessionPoll(nil) // a newly established session is healthy
-	l, err := listener.New(&observedSession{Client: session, ctrl: c}, listener.Config{
-		ScaleSetID: scaleSet.ID,
-		MaxRunners: c.cfg.MaxRunners,
-		Logger:     c.logger.With("component", "listener"),
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create listener: %w", err)
-	}
-
-	// The controller is fully ready only after scale set registration, image
-	// verification, restart recovery and message session establishment.
-	c.MarkReady()
-
-	return c.serve(ctx, l)
-}
-
-// messageListener is the part of listener.Listener the controller drives.
-type messageListener interface {
-	Run(ctx context.Context, scaler listener.Scaler) error
-}
-
-// serve runs the event loop and the listener until the listener returns,
-// then shuts down. The event loop is joined BEFORE shutdown begins, so no
-// reconciliation pass can mutate state concurrently with drain or the final
-// state write.
-func (c *Controller) serve(ctx context.Context, l messageListener) error {
-	loopCtx, stopLoop := context.WithCancel(ctx)
-	defer stopLoop()
-	go c.eventLoop(loopCtx)
-
-	runErr := l.Run(ctx, &scaler{ctrl: c})
-	if errors.Is(runErr, context.Canceled) {
-		runErr = nil
-	}
-
-	stopLoop()
-	<-c.loopStopped
-
-	// Graceful shutdown: stop provisioning, preserve running jobs, retry
-	// pending cleanup, persist state. Never delete the scale set.
-	c.beginShutdown()
-	c.drain(ctx)
-	if err := c.store.Flush(); err != nil {
-		c.logger.Error("failed to persist final state", "error", c.registry.RedactError(err).Error())
-	}
-
-	return runErr
-}
-
-// eventLoop is the controller's single decision-making goroutine. Listener
-// messages and periodic reconciliation are processed strictly one at a time,
-// which orders provisioning, adoption, cleanup and capacity decisions and
-// leaves no window for two passes to act on the same runner.
-func (c *Controller) eventLoop(ctx context.Context) {
-	defer close(c.loopStopped)
-	ticker := time.NewTicker(c.reconcileInterval)
-	defer ticker.Stop()
-	c.beat()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case req := <-c.requests:
-			req.done <- c.handleMessage(req.ctx, req.msg)
-		case <-ticker.C:
-			c.tick(ctx)
-		}
-		c.beat()
-	}
-}
-
-// tick performs one continuous reconciliation pass, independent of GitHub
-// job messages:
+// tick performs one continuous reconciliation pass for this scale set,
+// independent of GitHub job messages:
 //   - Docker state: exited/crashed/vanished runners, ambiguous creations and
 //     untracked managed containers (reconcileDocker);
 //   - pending cleanup: every cleaning record is retried on a bounded
 //     per-runner schedule, including containers that are still running;
 //   - timers: idle timeout, maximum lifetime, failed-record retention;
-//   - desired capacity from the last authoritative statistics, so failed
-//     provisioning is retried without waiting for a new GitHub message.
+//   - surplus idle runners from the last authoritative statistics.
+//
+// Scale-up is decided afterwards by the Manager's global scheduler, so
+// failed provisioning is retried without waiting for a new GitHub message.
 func (c *Controller) tick(ctx context.Context) {
 	if c.ShutdownRequested() {
 		return
@@ -482,18 +401,8 @@ func (c *Controller) tick(ctx context.Context) {
 	c.retryCleanup(ctx)
 	c.reapExpired(ctx)
 	c.retryDeregistrations(ctx)
-
-	stats := c.statistics()
-	if stats != nil {
-		if err := c.scaleTo(ctx, stats.TotalAssignedJobs); err != nil {
-			c.logger.Warn("periodic capacity reconciliation failed",
-				"error", c.registry.RedactError(err).Error())
-		}
-	}
-	c.updateGauges(stats)
-	if err := c.store.Flush(); err != nil {
-		c.logger.Warn("failed to persist state after reconciliation",
-			"error", c.registry.RedactError(err).Error())
+	if stats := c.statistics(); stats != nil {
+		c.retireSurplus(ctx, stats.TotalAssignedJobs)
 	}
 }
 
@@ -511,7 +420,9 @@ func (c *Controller) tick(ctx context.Context) {
 // GitHub's authoritative runner status (observeRunner), job events or a
 // confirmed container exit change their phase.
 func (c *Controller) reconcileDocker(ctx context.Context) error {
-	managed, err := c.provision.ListManaged(ctx)
+	listCtx, cancel := context.WithTimeout(ctx, dockerListTimeout)
+	managed, err := c.provision.ListManaged(listCtx)
+	cancel()
 	if err != nil {
 		c.setDockerOK(false)
 		return err
@@ -706,36 +617,12 @@ func (c *Controller) retryCleanup(ctx context.Context) {
 	}
 }
 
-// scaler adapts Controller to listener.Scaler.
-type scaler struct {
-	ctrl *Controller
-}
-
-func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
-	return s.ctrl.Scale(ctx, msg)
-}
-
-// errLoopStopped is returned by Scale after the event loop has exited.
-var errLoopStopped = errors.New("controller event loop stopped")
-
-// Scale hands one poll result to the event loop and waits for it to be
-// processed. It must only be called while serve is running.
-func (c *Controller) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
-	req := loopRequest{ctx: ctx, msg: msg, done: make(chan error, 1)}
-	select {
-	case c.requests <- req:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.loopStopped:
-		return errLoopStopped
-	}
-	return <-req.done
-}
-
-// handleMessage processes one poll result inside the event loop. It must be
-// idempotent: the listener redelivers a message when handling returns an
-// error. Returning an error stops the listener (and the controller), so
-// recoverable Docker failures are retried by reconciliation instead.
+// handleMessage processes one poll result of this scale set inside the event
+// loop. It must be idempotent: the listener redelivers a message when
+// handling returns an error. Returning an error ends this scale set's
+// session (the supervisor reconnects with backoff; other scale sets are not
+// affected), so recoverable Docker failures are retried by reconciliation
+// instead.
 func (c *Controller) handleMessage(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
 	if c.ShutdownRequested() {
 		// Stop acquiring new work; redelivered messages will be requeued by
@@ -766,6 +653,7 @@ func (c *Controller) handleMessage(ctx context.Context, msg *scaleset.RunnerScal
 			requestIDs = append(requestIDs, job.RunnerRequestID)
 		}
 		if _, err := c.sessionAcquire(ctx, requestIDs); err != nil {
+			c.metrics.IncGitHubFailure()
 			return fmt.Errorf("failed to acquire jobs: %w", err)
 		}
 	}
@@ -790,7 +678,6 @@ func (c *Controller) handleMessage(ctx context.Context, msg *scaleset.RunnerScal
 
 	c.reapExpired(ctx)
 	c.markReconciled()
-	c.updateGauges(stats)
 	return c.store.Flush()
 }
 
@@ -801,34 +688,16 @@ func (c *Controller) statistics() *scaleset.RunnerScaleSetStatistic {
 	return c.lastStats
 }
 
-func (c *Controller) updateGauges(stats *scaleset.RunnerScaleSetStatistic) {
-	if c.metrics == nil {
-		return
-	}
-	counts := c.tracker.CountByPhase()
-	c.metrics.SetGauges(
-		c.policyDesired(lastAssigned(stats)),
-		counts[reconcile.PhaseIdle],
-		counts[reconcile.PhaseRunning],
-		counts[reconcile.PhaseProvisioning],
-	)
-}
-
-// lastAssigned returns the authoritative assigned-job count from the latest
-// statistics. TotalAssignedJobs already includes running jobs; see
-// scaleTo for the rationale.
-func lastAssigned(stats *scaleset.RunnerScaleSetStatistic) int {
-	if stats == nil {
-		return 0
-	}
-	return stats.TotalAssignedJobs
-}
-
 func (c *Controller) sessionAcquire(ctx context.Context, requestIDs []int64) ([]int64, error) {
-	if c.session == nil {
+	c.mu.Lock()
+	session := c.session
+	c.mu.Unlock()
+	if session == nil {
 		return nil, errors.New("message session not established")
 	}
-	return c.session.AcquireJobs(ctx, requestIDs)
+	ctx, cancel := context.WithTimeout(ctx, githubCallTimeout)
+	defer cancel()
+	return session.AcquireJobs(ctx, requestIDs)
 }
 
 // observeRunner resolves a runner whose readiness is not established
@@ -863,9 +732,16 @@ func (c *Controller) observeRunner(ctx context.Context, name string) {
 		return
 	}
 	c.statusChecks[name] = now
+	if c.githubDegraded() {
+		// A suspended lookup is a failed lookup: nothing is inferred and
+		// the not-ready window restarts.
+		c.tracker.RecordLookup(name, false, true, now)
+		return
+	}
 
 	st, err := c.registryLookup.RunnerStatus(ctx, name)
 	if err != nil {
+		c.noteGitHubError(err)
 		c.tracker.RecordLookup(name, false, true, now)
 		c.metrics.IncGitHubFailure()
 		c.logger.Warn("runner status lookup failed; state unchanged, retrying later",
@@ -948,19 +824,21 @@ func (c *Controller) handleJobCompleted(ctx context.Context, job *scaleset.JobCo
 	c.attemptRemoval(ctx, job.RunnerName)
 }
 
-// scaleTo converges runner capacity toward the desired count derived from
-// authoritative GitHub statistics. MAX_RUNNERS bounds the physical runner
-// count (tracker.Physical), which includes ambiguous creations and unknown
-// or cleaning records that still hold a container. Scale-down is active:
-// surplus idle runners are retired immediately while running jobs are always
-// preserved.
-//
-// A newly provisioned container is tracked as provisioning (not idle):
-// container startup is not proof of GitHub registration. The runner becomes
-// idle only when an authoritative registration lookup (or a job event)
-// confirms it; the registration-timeout reaper removes runners that never
-// confirm.
+// scaleTo retires surplus idle runners of this scale set against the desired
+// count derived from authoritative GitHub statistics, then runs a global
+// scheduling pass (Manager.schedule), which decides scale-up for every scale
+// set against the global and per-scale-set limits. Scale-down is active: surplus idle runners are retired immediately
+// while running jobs are always preserved.
 func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
+	c.retireSurplus(ctx, assignedJobs)
+	return c.mgr.schedule(ctx)
+}
+
+// retireSurplus retires idle runners beyond the scale set's desired count.
+// An idle runner is retired only after GitHub confirms it is not busy and
+// it was withdrawn from scheduling (retireIdle). Running runners are never
+// retired here.
+func (c *Controller) retireSurplus(ctx context.Context, assignedJobs int) {
 	desired := c.policyDesired(assignedJobs)
 	c.logger.Info("capacity check",
 		slog.Int("assigned_jobs", assignedJobs),
@@ -968,94 +846,104 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 		slog.Int("physical", c.tracker.Physical()),
 		slog.Int("in_flight", c.tracker.InFlight()),
 	)
-
-	// Active scale-down: retire surplus idle runners now instead of waiting
-	// for the idle timeout. Running runners are never retired here, and an
-	// idle runner is retired only after GitHub confirms it is not busy and it
-	// was withdrawn from scheduling (retireIdle).
 	for _, name := range c.tracker.SurplusIdle(desired) {
 		if c.ShutdownRequested() {
 			break
 		}
 		c.retireIdle(ctx, name, "surplus capacity")
 	}
+}
 
-	gap := c.tracker.ScaleUpGap(assignedJobs)
-	if limit := c.cfg.MaxConcurrentP - c.tracker.InFlight(); gap > limit {
-		gap = limit
+// yieldIdle withdraws up to n idle runners (oldest first) through the safe
+// retirement path so that another scale set's waiting jobs can use the
+// capacity, or so that physical capacity returns within a reduced global
+// limit. It returns the number of runners removed.
+func (c *Controller) yieldIdle(ctx context.Context, n int) int {
+	removed := 0
+	for _, name := range c.tracker.SurplusIdle(c.tracker.Physical() - n) {
+		if c.ShutdownRequested() {
+			break
+		}
+		if c.retireIdle(ctx, name, "capacity needed elsewhere") {
+			removed++
+		}
 	}
-	if gap <= 0 {
-		return c.store.Flush()
-	}
+	return removed
+}
 
-	// Bounded retries with exponential backoff: after consecutive
-	// provisioning failures the controller waits with growing delay before
-	// retrying, so a persistently failing provisioning path cannot be
-	// hammered forever. The first success resets the budget.
+// inBackoff reports whether provisioning for this scale set is backing off
+// after consecutive failures (bounded exponential backoff; the first
+// success resets it).
+func (c *Controller) inBackoff() (bool, int, time.Duration) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	failures := c.provisionFailures
 	backoff := Backoff(failures)
-	inBackoff := failures > 0 && time.Since(c.lastProvisionFailure) < backoff
-	c.mu.Unlock()
-	if inBackoff {
-		c.logger.Warn("provisioning backing off after consecutive failures",
-			slog.Int("consecutive_failures", failures),
-			slog.String("retry_in", backoff.String()))
-		return c.store.Flush()
+	return failures > 0 && time.Since(c.lastProvisionFailure) < backoff, failures, backoff
+}
+
+// provisionOne provisions one runner granted by the global scheduler. It
+// reports whether provisioning may continue for this scale set in the same
+// pass (false after a failure). An error is returned only when the
+// provisioning intent cannot be persisted (then nothing was created).
+//
+// A newly provisioned container is tracked as provisioning (not idle):
+// container startup is not proof of GitHub registration. The runner becomes
+// idle only when an authoritative registration lookup (or a job event)
+// confirms it; the registration-timeout reaper removes runners that never
+// confirm.
+func (c *Controller) provisionOne(ctx context.Context) (bool, error) {
+	name := c.tracker.NextRunnerName("runner")
+	if err := c.tracker.Add(&reconcile.Runner{
+		Name:      name,
+		Phase:     reconcile.PhaseProvisioning,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		return false, err
+	}
+	c.persist(name)
+	// The provisioning intent must be on disk before GitHub creates an
+	// identity or Docker a container for it: after a crash in between,
+	// recover() finds the record and releases what it left behind.
+	// Without a durable intent provisioning stops (fail closed).
+	if err := c.store.Flush(); err != nil {
+		c.forget(name)
+		return false, fmt.Errorf("failed to persist provisioning intent: %w", err)
 	}
 
-	for range gap {
-		if c.ShutdownRequested() {
-			return nil
-		}
-		name := c.tracker.NextRunnerName("runner")
-		if err := c.tracker.Add(&reconcile.Runner{
-			Name:      name,
-			Phase:     reconcile.PhaseProvisioning,
-			CreatedAt: time.Now(),
-		}); err != nil {
-			return err
-		}
-		c.persist(name)
-		// The provisioning intent must be on disk before GitHub creates an
-		// identity or Docker a container for it: after a crash in between,
-		// recover() finds the record and releases what it left behind.
-		// Without a durable intent provisioning stops (fail closed).
-		if err := c.store.Flush(); err != nil {
-			c.forget(name)
-			return fmt.Errorf("failed to persist provisioning intent: %w", err)
-		}
-
-		provisionStart := time.Now()
-		jit, err := c.jit.GenerateJITConfig(ctx, c.scaleSetID, name)
-		if err != nil {
-			// No container can exist without a JIT configuration.
-			c.failProvisioning(ctx, name, "", false, err)
-			break
-		}
-		containerID, err := c.provision.CreateRunner(ctx, name, jit, "")
-		if err != nil {
-			c.failProvisioning(ctx, name, containerID, true, err)
-			break
-		}
-		c.provisionSucceeded()
-		c.setDockerOK(true)
-		c.metrics.AddProvisionLatency(time.Since(provisionStart).Seconds())
-		_ = c.tracker.SetContainer(name, containerID, time.Now())
-		// Container startup is not proof of GitHub registration. The runner
-		// stays in provisioning (still holding capacity) until an
-		// authoritative registration lookup or a job event confirms it;
-		// reconcileDocker/observeRunner drives that transition and
-		// reapExpired reaps runners that never confirm within
-		// RUNNER_REGISTRATION_TIMEOUT.
-		c.persist(name)
-		// Check GitHub right away (a new runner is normally still offline,
-		// which starts its not-ready window); later reconciliation ticks
-		// confirm readiness once GitHub reports it online. It holds
-		// capacity until then.
-		c.observeRunner(ctx, name)
+	provisionStart := time.Now()
+	jitCtx, cancel := context.WithTimeout(ctx, githubCallTimeout)
+	jit, err := c.jit.GenerateJITConfig(jitCtx, c.scaleSetID, name)
+	cancel()
+	if err != nil {
+		// No container can exist without a JIT configuration.
+		c.noteGitHubError(err)
+		c.failProvisioning(ctx, name, "", false, err)
+		return false, nil
 	}
-	return c.store.Flush()
+	createCtx, cancel := context.WithTimeout(ctx, dockerCreateTimeout)
+	containerID, err := c.provision.CreateRunner(createCtx, name, jit, "")
+	cancel()
+	if err != nil {
+		c.failProvisioning(ctx, name, containerID, true, err)
+		return false, nil
+	}
+	c.provisionSucceeded()
+	c.setDockerOK(true)
+	c.metrics.AddProvisionLatency(time.Since(provisionStart).Seconds())
+	_ = c.tracker.SetContainer(name, containerID, time.Now())
+	// Container startup is not proof of GitHub registration. The runner
+	// stays in provisioning (still holding capacity) until an authoritative
+	// registration lookup or a job event confirms it;
+	// reconcileDocker/observeRunner drives that transition and reapExpired
+	// reaps runners that never confirm within the registration timeout.
+	c.persist(name)
+	// Check GitHub right away (a new runner is normally still offline,
+	// which starts its not-ready window); later reconciliation ticks
+	// confirm readiness once GitHub reports it online. It holds capacity
+	// until then.
+	c.observeRunner(ctx, name)
+	return true, nil
 }
 
 // failProvisioning records a provisioning failure. Capacity is released only
@@ -1115,8 +1003,8 @@ func (c *Controller) provisionSucceeded() {
 
 func (c *Controller) policyDesired(assignedJobs int) int {
 	policy := reconcile.CapacityPolicy{
-		MaxRunners:     c.cfg.MaxRunners,
-		MinIdleRunners: c.cfg.MinIdleRunners,
+		MaxRunners:     c.ss.MaxRunners,
+		MinIdleRunners: c.ss.MinIdleRunners,
 	}
 	return policy.TotalDesired(assignedJobs)
 }
@@ -1128,10 +1016,10 @@ func (c *Controller) policyDesired(assignedJobs int) int {
 // retireIdle, which revalidates GitHub's status first.
 func (c *Controller) reapExpired(ctx context.Context) {
 	now := time.Now()
-	for _, name := range c.tracker.ExpireIdle(c.cfg.RunnerIdleTimeout, now) {
+	for _, name := range c.tracker.ExpireIdle(c.ss.IdleTimeout, now) {
 		c.retireIdle(ctx, name, "idle timeout")
 	}
-	for _, name := range c.tracker.ExpireLifetime(c.cfg.RunnerMaxLifetime, now) {
+	for _, name := range c.tracker.ExpireLifetime(c.ss.MaxLifetime, now) {
 		r, ok := c.tracker.Get(name)
 		if !ok {
 			continue
@@ -1154,13 +1042,13 @@ func (c *Controller) reapExpired(ctx context.Context) {
 		// configurations, and unknown runners after a restart whose process
 		// never reconnected. The removal additionally requires a FRESH
 		// authoritative offline/absent observation (retireNotReady).
-		for _, name := range c.tracker.NotReadyExpired(c.cfg.RunnerRegistrationTimeout, now) {
+		for _, name := range c.tracker.NotReadyExpired(c.ss.RegistrationTimeout, now) {
 			c.retireNotReady(ctx, name)
 		}
 	} else {
 		// No authoritative status source: reap unconfirmed provisioning
 		// runners by age alone. Unknown runners are never reaped here.
-		for _, name := range c.tracker.RegistrationTimeoutExceeded(c.cfg.RunnerRegistrationTimeout, now) {
+		for _, name := range c.tracker.RegistrationTimeoutExceeded(c.ss.RegistrationTimeout, now) {
 			r, ok := c.tracker.Get(name)
 			if !ok || r.ContainerID == "" {
 				// Containerless provisioning records are ambiguous creations;
@@ -1200,7 +1088,11 @@ func (c *Controller) attemptRemoval(ctx context.Context, name string) bool {
 		c.flushIntent(name, "cleanup")
 	}
 	if r.ContainerID != "" {
-		if err := c.provision.Remove(ctx, r.ContainerID); err != nil {
+		removeCtx, cancel := context.WithTimeout(ctx, dockerRemoveTimeout)
+		err := c.provision.Remove(removeCtx, r.ContainerID)
+		cancel()
+		if err != nil {
+			c.metrics.IncCleanupFailure()
 			delay := c.scheduleCleanupRetry(name)
 			c.logger.Error("failed to remove runner container; will retry",
 				slog.String("runner", name),
@@ -1245,12 +1137,13 @@ func (c *Controller) retireIdle(ctx context.Context, name, reason string) bool {
 			slog.String("runner", name), slog.String("reason", reason))
 		return false
 	}
-	if !c.retireAttemptDue(name) {
+	if !c.retireAttemptDue(name) || c.githubDegraded() {
 		return false
 	}
 	now := time.Now()
 	st, err := c.registryLookup.RunnerStatus(ctx, name)
 	if err != nil {
+		c.noteGitHubError(err)
 		c.tracker.RecordLookup(name, false, true, now)
 		c.metrics.IncGitHubFailure()
 		c.logger.Warn("runner status unavailable; idle runner preserved, retrying later",
@@ -1282,7 +1175,7 @@ func (c *Controller) retireNotReady(ctx context.Context, name string) bool {
 	delete(c.statusChecks, name) // force a fresh lookup
 	c.observeRunner(ctx, name)
 	now := time.Now()
-	if !slices.Contains(c.tracker.NotReadyExpired(c.cfg.RunnerRegistrationTimeout, now), name) {
+	if !slices.Contains(c.tracker.NotReadyExpired(c.ss.RegistrationTimeout, now), name) {
 		return false
 	}
 	r, _ := c.tracker.Get(name)
@@ -1311,10 +1204,12 @@ func (c *Controller) retireAttemptDue(name string) bool {
 // any other failure preserves it for a later attempt.
 func (c *Controller) withdrawAndRemove(ctx context.Context, name string) bool {
 	r, ok := c.tracker.Get(name)
-	if !ok {
+	if !ok || c.githubDegraded() {
 		return false
 	}
-	_, err := c.registryLookup.DeregisterRunner(ctx, name, c.scaleSetID)
+	deregCtx, cancel := context.WithTimeout(ctx, githubCallTimeout)
+	_, err := c.registryLookup.DeregisterRunner(deregCtx, name, c.scaleSetID)
+	cancel()
 	switch {
 	case err == nil:
 		c.tracker.MarkDeregistered(name)
@@ -1326,6 +1221,7 @@ func (c *Controller) withdrawAndRemove(ctx context.Context, name string) bool {
 			slog.String("runner", name), slog.String("error", c.registry.RedactError(err).Error()))
 		return false
 	default:
+		c.noteGitHubError(err)
 		c.metrics.IncGitHubFailure()
 		c.logger.Warn("failed to withdraw runner from scheduling; preserving, retrying later",
 			slog.String("runner", name), slog.String("error", c.registry.RedactError(err).Error()))
@@ -1352,8 +1248,10 @@ func (c *Controller) markBusy(name string, r reconcile.Runner, msg string) {
 // set are removed). The pending attempt is persisted so a restart resumes
 // it, and transient failures are retried on a bounded schedule. Empty names
 // (containers without a runner-name label) have no identity to release.
+// Until the scale set's remote ID is resolved (its GitHub side may be
+// unavailable) the deregistration stays pending and is attempted once it is.
 func (c *Controller) releaseIdentity(ctx context.Context, name string) {
-	if name == "" || c.registryLookup == nil || c.scaleSetID == 0 {
+	if name == "" || c.registryLookup == nil {
 		return
 	}
 	if _, pending := c.pendingDeregister[name]; !pending {
@@ -1361,6 +1259,9 @@ func (c *Controller) releaseIdentity(ctx context.Context, name string) {
 	}
 	c.store.AddPendingDeregistration(name)
 	c.flushIntent(name, "identity deregistration")
+	if c.scaleSetID == 0 {
+		return
+	}
 	c.deregister(ctx, name)
 }
 
@@ -1368,7 +1269,12 @@ func (c *Controller) releaseIdentity(ctx context.Context, name string) {
 // confirmed gone. Absent identities and identities owned by another scale
 // set end the attempt; transient failures are retried on a bounded schedule.
 func (c *Controller) deregister(ctx context.Context, name string) {
-	removed, err := c.registryLookup.DeregisterRunner(ctx, name, c.scaleSetID)
+	if c.githubDegraded() {
+		return
+	}
+	deregCtx, cancel := context.WithTimeout(ctx, githubCallTimeout)
+	removed, err := c.registryLookup.DeregisterRunner(deregCtx, name, c.scaleSetID)
+	cancel()
 	switch {
 	case err == nil:
 		c.endDeregistration(name)
@@ -1380,6 +1286,7 @@ func (c *Controller) deregister(ctx context.Context, name string) {
 		c.logger.Error("runner identity is not owned by this scale set; not deregistering",
 			slog.String("runner", name), slog.String("error", c.registry.RedactError(err).Error()))
 	default:
+		c.noteGitHubError(err)
 		st := c.pendingDeregister[name]
 		st.attempts++
 		if st.attempts >= maxDeregisterAttempts {
@@ -1406,6 +1313,9 @@ func (c *Controller) endDeregistration(name string) {
 // retryDeregistrations retries pending identity deregistrations whose retry
 // time has come.
 func (c *Controller) retryDeregistrations(ctx context.Context) {
+	if c.registryLookup == nil || c.scaleSetID == 0 {
+		return
+	}
 	now := time.Now()
 	for name, st := range c.pendingDeregister {
 		if now.Before(st.next) {
@@ -1488,7 +1398,9 @@ func (c *Controller) persist(name string) {
 //   - Where the container state cannot be determined, the container is
 //     retained in the unknown phase and retried on the next pass.
 func (c *Controller) recover(ctx context.Context) error {
-	managed, err := c.provision.ListManaged(ctx)
+	listCtx, cancel := context.WithTimeout(ctx, dockerListTimeout)
+	managed, err := c.provision.ListManaged(listCtx)
+	cancel()
 	if err != nil {
 		c.setDockerOK(false)
 		return err
@@ -1588,6 +1500,9 @@ func (c *Controller) recover(ctx context.Context) error {
 			c.logger.Warn("state recovery conflict", slog.String("runner", rec.Name), slog.String("error", err.Error()))
 			continue
 		}
+		if rec.JobID != "" {
+			c.tracker.RestoreJob(rec.Name, rec.JobID)
+		}
 		c.persist(rec.Name)
 	}
 
@@ -1680,18 +1595,11 @@ func phaseFromState(p state.Phase) reconcile.Phase {
 }
 
 func (c *Controller) markReconciled() {
+	now := time.Now()
 	c.mu.Lock()
-	c.lastReconcil = time.Now()
+	c.lastReconcil = now
 	c.mu.Unlock()
-}
-
-// beginShutdown stops new provisioning.
-func (c *Controller) beginShutdown() {
-	select {
-	case <-c.shutdownCh:
-	default:
-		close(c.shutdownCh)
-	}
+	c.metrics.SetReconciled(now)
 }
 
 // drain performs graceful shutdown work within the shutdown deadline. It
@@ -1702,11 +1610,9 @@ func (c *Controller) beginShutdown() {
 // such a runner would terminate a legitimate job. Running, unknown and
 // ambiguous provisioning records are preserved; pending cleanup is retried
 // and records whose removal is not confirmed stay persisted so the next
-// start resumes them. The scale set is never deleted here.
-func (c *Controller) drain(ctx context.Context) {
-	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.ShutdownTimeout)
-	defer cancel()
-
+// start resumes them. The scale set is never deleted here. drainCtx carries
+// the shared shutdown deadline.
+func (c *Controller) drain(drainCtx context.Context) {
 	for name, r := range c.tracker.All() {
 		switch r.Phase {
 		case reconcile.PhaseCleaning:

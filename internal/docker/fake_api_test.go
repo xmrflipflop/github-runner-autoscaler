@@ -36,6 +36,8 @@ type fakeAPI struct {
 	createdCfg   *container.Config
 	createdHC    *container.HostConfig
 	removed      []string
+	// existing containers by ID (Inspect and List)
+	existing map[string]map[string]string
 }
 
 func (f *fakeAPI) Info(context.Context) (system.Info, error) { return f.info, nil }
@@ -95,12 +97,33 @@ func (f *fakeAPI) ContainerRemove(_ context.Context, id string, _ container.Remo
 	return nil
 }
 
-func (f *fakeAPI) ContainerInspect(context.Context, string) (container.InspectResponse, error) {
+func (f *fakeAPI) ContainerInspect(_ context.Context, id string) (container.InspectResponse, error) {
+	if labels, ok := f.existing[id]; ok {
+		return container.InspectResponse{
+			ContainerJSONBase: &container.ContainerJSONBase{ID: id, State: &container.State{Status: "running", Running: true}},
+			Config:            &container.Config{Labels: labels},
+		}, nil
+	}
 	return container.InspectResponse{}, fmt.Errorf("no such container: %w", errdefs.ErrNotFound)
 }
 
-func (f *fakeAPI) ContainerList(context.Context, container.ListOptions) ([]container.Summary, error) {
-	return nil, nil
+// ContainerList applies the label filters the provisioner sends, like the
+// daemon does.
+func (f *fakeAPI) ContainerList(_ context.Context, opts container.ListOptions) ([]container.Summary, error) {
+	var out []container.Summary
+	for id, labels := range f.existing {
+		match := true
+		for _, kv := range opts.Filters.Get("label") {
+			k, v, _ := strings.Cut(kv, "=")
+			if labels[k] != v {
+				match = false
+			}
+		}
+		if match {
+			out = append(out, container.Summary{ID: id, State: "running", Labels: labels})
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeAPI) Close() error { return nil }
@@ -232,7 +255,7 @@ func TestCreateRunnerStartFailureReturnsContainerID(t *testing.T) {
 	api := &fakeAPI{imagePresent: true, startErr: errors.New("start failed")}
 	p := newTestProvisioner(testConfig(t))
 	p.client = api
-	id, err := p.CreateRunner(context.Background(), "runner-x", "jit-secret", "")
+	id, err := p.ForScaleSet(Owner{LocalID: localA, GitHubURL: urlA}).CreateRunner(context.Background(), "runner-x", "jit-secret", "")
 	if err == nil {
 		t.Fatal("start failure must be reported")
 	}

@@ -13,9 +13,13 @@ import (
 
 // Status reports the result of a health check.
 type Status struct {
-	Live      bool            `json:"live"`
-	Ready     bool            `json:"ready"`
+	Live  bool `json:"live"`
+	Ready bool `json:"ready"`
+	// Degraded reports that at least one scale set is unhealthy while the
+	// controller as a whole is ready (healthy scale sets keep operating).
+	Degraded  bool            `json:"degraded"`
 	Details   map[string]bool `json:"details,omitempty"`
+	ScaleSets map[string]any  `json:"scale_sets,omitempty"`
 	Timestamp time.Time       `json:"timestamp"`
 }
 
@@ -26,11 +30,13 @@ type Status struct {
 // only condition that is one-way within a run (the controller never becomes
 // un-ready at startup once its sequence completed).
 type Checker struct {
-	mu       sync.RWMutex
-	ready    bool
-	details  map[string]bool
-	server   *http.Server
-	listener net.Listener
+	mu        sync.RWMutex
+	ready     bool
+	degraded  bool
+	scaleSets map[string]any
+	details   map[string]bool
+	server    *http.Server
+	listener  net.Listener
 }
 
 // NewChecker creates a health checker. addr is the bind address, e.g.
@@ -69,6 +75,18 @@ func (c *Checker) SetReady(ready bool) {
 func (c *Checker) SetDetail(name string, ok bool) {
 	c.mu.Lock()
 	c.details[name] = ok
+	c.mu.Unlock()
+}
+
+// SetScaleSets records the per-scale-set health report and whether the
+// controller is degraded (some scale set unhealthy). Per-scale-set health is
+// informational: readiness is governed by the details (one of which reports
+// whether any scale set is healthy), so one unavailable scale set does not
+// make the whole controller unready.
+func (c *Checker) SetScaleSets(scaleSets map[string]any, degraded bool) {
+	c.mu.Lock()
+	c.scaleSets = scaleSets
+	c.degraded = degraded
 	c.mu.Unlock()
 }
 
@@ -131,8 +149,10 @@ func (c *Checker) handleReady(w http.ResponseWriter, _ *http.Request) {
 	for k, v := range c.details {
 		details[k] = v
 	}
+	scaleSets := c.scaleSets
+	degraded := c.degraded
 	c.mu.RUnlock()
-	writeStatus(w, Status{Live: true, Ready: ready, Details: details, Timestamp: time.Now().UTC()}, true)
+	writeStatus(w, Status{Live: true, Ready: ready, Degraded: degraded, Details: details, ScaleSets: scaleSets, Timestamp: time.Now().UTC()}, true)
 }
 
 func writeStatus(w http.ResponseWriter, s Status, readyEndpoint bool) {

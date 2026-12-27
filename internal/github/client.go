@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -18,10 +20,15 @@ import (
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/security"
 )
 
-// Client wraps *scaleset.Client with controller-specific behaviour.
+// Client wraps *scaleset.Client for ONE scale set: it is bound to that
+// scale set's registration scope and authentication profile. Every GitHub
+// operation of a scale set (session, JIT configuration, status lookup,
+// deregistration) goes through its own client, so an operation can never
+// use another scale set's scope or credentials.
 type Client struct {
 	inner    *scaleset.Client
 	instance string
+	scaleSet config.ScaleSet
 	// runners reads runner readiness (online/busy) from the REST API.
 	runners *restRunners
 }
@@ -29,127 +36,211 @@ type Client struct {
 // restTimeout bounds every REST runner-status call.
 const restTimeout = 15 * time.Second
 
-// Options configures client creation.
-type Options struct {
-	Config   *config.Config
-	Registry *security.SecretRegistry
-	Logger   interface{ Info(msg string, args ...any) }
+// Factory creates per-scale-set clients and owns the credential material
+// shared between them: each private key or token file is read once, and
+// installation-token caches are shared by every scale set that uses the
+// same GitHub API endpoint, App and installation (and by no other). The
+// cache key includes the endpoint, so credentials are never sent to a
+// different GitHub host.
+type Factory struct {
+	registry *security.SecretRegistry
+	instance string
+
+	mu     sync.Mutex
+	keys   map[string][]byte                 // private key file -> contents
+	tokens map[string]*appInstallationTokens // endpoint|client|installation -> cache
+	pats   map[string]string                 // token file -> token
 }
 
-// New creates a Scale Set client using GitHub App authentication (default) or,
-// when explicitly enabled, a personal access token read from a mounted file.
-func New(ctx context.Context, cfg *config.Config, registry *security.SecretRegistry) (*Client, error) {
+// NewFactory returns a client factory. Secret material it reads is
+// registered with registry for redaction.
+func NewFactory(instance string, registry *security.SecretRegistry) *Factory {
+	return &Factory{
+		registry: registry,
+		instance: instance,
+		keys:     map[string][]byte{},
+		tokens:   map[string]*appInstallationTokens{},
+		pats:     map[string]string{},
+	}
+}
+
+// TokenCaches returns the number of distinct installation-token caches
+// (for tests and diagnostics).
+func (f *Factory) TokenCaches() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.tokens)
+}
+
+func (f *Factory) readKey(path string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if k, ok := f.keys[path]; ok {
+		return k, nil
+	}
+	// #nosec G304 -- the private key path is operator-provided
+	// configuration; reading it is the feature.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read GitHub App private key: %w", f.registry.RedactError(err))
+	}
+	// Register the key material for redaction in logs/errors.
+	f.registry.Add(string(data))
+	f.keys[path] = data
+	return data, nil
+}
+
+// installationTokens returns the shared token cache for one endpoint, App
+// and installation.
+func (f *Factory) installationTokens(apiBase string, p config.AuthProfile, key []byte) (*appInstallationTokens, error) {
+	cacheKey := apiBase + "|" + p.ClientID + "|" + strconv.FormatInt(p.InstallationID, 10)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if t, ok := f.tokens[cacheKey]; ok {
+		return t, nil
+	}
+	t, err := newAppInstallationTokens(apiBase, p.ClientID, p.InstallationID, key, &http.Client{Timeout: restTimeout}, f.registry)
+	if err != nil {
+		return nil, err
+	}
+	f.tokens[cacheKey] = t
+	return t, nil
+}
+
+func (f *Factory) readPAT(path string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if t, ok := f.pats[path]; ok {
+		return t, nil
+	}
+	// #nosec G304 -- operator-provided token file path (opt-in PAT mode).
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to read PAT file: %w", f.registry.RedactError(err))
+	}
+	token := strings.TrimSpace(string(data))
+	f.registry.Add(token)
+	f.pats[path] = token
+	return token, nil
+}
+
+// Client creates the scoped client of one scale set using its
+// authentication profile: GitHub App authentication, or, only in legacy
+// environment mode with ALLOW_PAT_AUTH=true, a personal access token read
+// from a mounted file.
+func (f *Factory) Client(cfg *config.Config, ss config.ScaleSet) (*Client, error) {
+	profile, ok := cfg.Authentication[ss.Authentication]
+	if !ok {
+		return nil, fmt.Errorf("scale set %q: authentication profile %q is not defined", ss.ID, ss.Authentication)
+	}
 	systemInfo := scaleset.SystemInfo{
 		System:    "github-runner-autoscaler",
 		Subsystem: "controller",
 		Version:   Version,
 		CommitSHA: Commit,
 	}
-
 	opts := []scaleset.HTTPOption{scaleset.WithRetry(scaleset.DefaultRetryConfig())}
+	u, err := url.Parse(ss.Scope.URL)
+	if err != nil {
+		return nil, fmt.Errorf("scale set %q: invalid GitHub URL: %w", ss.ID, err)
+	}
+	apiBase := apiBaseURL(u)
 
-	if cfg.GitHubAppClientID != "" {
-		keyData, err := os.ReadFile(cfg.GitHubAppPrivateKey)
+	switch profile.Type {
+	case config.AuthGitHubApp:
+		keyData, err := f.readKey(profile.PrivateKeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read GitHub App private key: %w", registry.RedactError(err))
+			return nil, err
 		}
-		// Register the key material for redaction in logs/errors.
-		registry.Add(string(keyData))
-
 		client, err := scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
-			GitHubConfigURL: cfg.GitHubURL,
+			GitHubConfigURL: ss.Scope.URL,
 			GitHubAppAuth: scaleset.GitHubAppAuth{
-				ClientID:       cfg.GitHubAppClientID,
-				InstallationID: cfg.GitHubAppInstallID,
+				ClientID:       profile.ClientID,
+				InstallationID: profile.InstallationID,
 				PrivateKey:     string(keyData),
 			},
 			SystemInfo: systemInfo,
 		}, opts...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create GitHub App client: %w", registry.RedactError(err))
+			return nil, fmt.Errorf("scale set %q: failed to create GitHub App client: %w", ss.ID, f.registry.RedactError(err))
 		}
-		httpClient := &http.Client{Timeout: restTimeout}
-		u, err := url.Parse(cfg.GitHubURL)
-		if err != nil {
-			return nil, fmt.Errorf("invalid GitHub URL: %w", err)
-		}
-		tokens, err := newAppInstallationTokens(apiBaseURL(u), cfg.GitHubAppClientID, cfg.GitHubAppInstallID, keyData, httpClient, registry)
+		tokens, err := f.installationTokens(apiBase, profile, keyData)
 		if err != nil {
 			return nil, err
 		}
-		runners, err := newRESTRunners(cfg.GitHubURL, tokens, httpClient)
+		runners, err := newRESTRunners(ss.Scope.URL, tokens, &http.Client{Timeout: restTimeout})
 		if err != nil {
 			return nil, err
 		}
-		return &Client{inner: client, instance: cfg.ControllerInst, runners: runners}, nil
-	}
+		return &Client{inner: client, instance: f.instance, scaleSet: ss, runners: runners}, nil
 
-	if cfg.AllowPATAuth && cfg.PersonalAccessToken != "" {
-		tokenData, err := os.ReadFile(cfg.PersonalAccessToken)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read PAT file: %w", registry.RedactError(err))
+	case config.AuthPersonalAccessToken:
+		if !cfg.AllowPATAuth || cfg.Source != config.SourceEnvironment {
+			return nil, errors.New("personal access token authentication is only available in legacy environment mode with ALLOW_PAT_AUTH=true")
 		}
-		token := strings.TrimSpace(string(tokenData))
-		registry.Add(token)
-
+		token, err := f.readPAT(profile.TokenFile)
+		if err != nil {
+			return nil, err
+		}
 		client, err := scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
-			GitHubConfigURL:     cfg.GitHubURL,
+			GitHubConfigURL:     ss.Scope.URL,
 			PersonalAccessToken: token,
 			SystemInfo:          systemInfo,
 		}, opts...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create PAT client: %w", registry.RedactError(err))
+			return nil, fmt.Errorf("scale set %q: failed to create PAT client: %w", ss.ID, f.registry.RedactError(err))
 		}
-		runners, err := newRESTRunners(cfg.GitHubURL, staticToken(token), &http.Client{Timeout: restTimeout})
+		runners, err := newRESTRunners(ss.Scope.URL, staticToken(token), &http.Client{Timeout: restTimeout})
 		if err != nil {
 			return nil, err
 		}
-		return &Client{inner: client, instance: cfg.ControllerInst, runners: runners}, nil
+		return &Client{inner: client, instance: f.instance, scaleSet: ss, runners: runners}, nil
 	}
-
-	return nil, errors.New("no valid authentication configuration provided")
+	return nil, fmt.Errorf("scale set %q: unsupported authentication type %q", ss.ID, profile.Type)
 }
 
-// EnsureScaleSet discovers an existing scale set by name within the
+// ScaleSet returns the configuration of the scale set the client is bound
+// to.
+func (c *Client) ScaleSet() config.ScaleSet { return c.scaleSet }
+
+// EnsureScaleSet discovers the client's scale set by name within the
 // configured runner group, or creates it when absent. It validates the
 // returned scale set's runner group, labels and runner update policy against
 // the configured expectations. Existing scale sets are never deleted or
 // recreated automatically; a mismatch fails closed so a changed or foreign
 // scale set is never adopted silently.
-func (c *Client) EnsureScaleSet(ctx context.Context, cfg *config.Config) (*scaleset.RunnerScaleSet, error) {
-	groupID, err := c.runnerGroupID(ctx, cfg.RunnerGroup)
+func (c *Client) EnsureScaleSet(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
+	ss := c.scaleSet
+	groupID, err := c.runnerGroupID(ctx, ss.RunnerGroup)
 	if err != nil {
 		return nil, err
 	}
 
-	existing, err := c.inner.GetRunnerScaleSet(ctx, groupID, cfg.ScaleSetName)
+	existing, err := c.inner.GetRunnerScaleSet(ctx, groupID, ss.Name)
 	found, err := scaleSetLookupResult(existing, err)
 	if err != nil {
-		return nil, fmt.Errorf("failed to look up scale set %q: %w", cfg.ScaleSetName, err)
+		return nil, fmt.Errorf("failed to look up scale set %q: %w", ss.Name, err)
 	}
 	if found {
-		if err := validateScaleSet(existing, groupID, cfg); err != nil {
+		if err := validateScaleSet(existing, groupID, ss); err != nil {
 			return nil, err
 		}
 		return existing, nil
 	}
 
-	labels := make([]scaleset.Label, 0, len(cfg.ScaleSetLabels))
-	for _, l := range cfg.ScaleSetLabels {
+	labels := make([]scaleset.Label, 0, len(ss.EffectiveLabels()))
+	for _, l := range ss.EffectiveLabels() {
 		labels = append(labels, scaleset.Label{Name: l})
-	}
-	if len(labels) == 0 {
-		labels = append(labels, scaleset.Label{Name: cfg.ScaleSetName})
 	}
 
 	created, err := c.inner.CreateRunnerScaleSet(ctx, &scaleset.RunnerScaleSet{
-		Name:          cfg.ScaleSetName,
+		Name:          ss.Name,
 		RunnerGroupID: groupID,
 		Labels:        labels,
 		RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to create scale set %q: %w", cfg.ScaleSetName, err)
+		return nil, fmt.Errorf("failed to create scale set %q: %w", ss.Name, err)
 	}
 	return created, nil
 }
@@ -170,29 +261,26 @@ func scaleSetLookupResult(ss *scaleset.RunnerScaleSet, err error) (bool, error) 
 // validateScaleSet checks a discovered scale set against the configured
 // ownership expectations: runner group, labels and the immutable runner
 // update policy. Any mismatch is rejected rather than adopted.
-func validateScaleSet(ss *scaleset.RunnerScaleSet, groupID int, cfg *config.Config) error {
+func validateScaleSet(ss *scaleset.RunnerScaleSet, groupID int, cfg config.ScaleSet) error {
 	if ss.RunnerGroupID != groupID {
 		return fmt.Errorf("scale set %q belongs to runner group %d, expected group %d (id=%d)",
-			cfg.ScaleSetName, ss.RunnerGroupID, groupID, ss.ID)
+			cfg.Name, ss.RunnerGroupID, groupID, ss.ID)
 	}
 	if !ss.RunnerSetting.DisableUpdate {
 		return fmt.Errorf("scale set %q (id=%d) allows runner updates; this controller requires DisableUpdate=true so runners cannot be silently upgraded out from under it",
-			cfg.ScaleSetName, ss.ID)
+			cfg.Name, ss.ID)
 	}
-	expected := make(map[string]bool, len(cfg.ScaleSetLabels))
-	for _, l := range cfg.ScaleSetLabels {
+	expected := make(map[string]bool)
+	for _, l := range cfg.EffectiveLabels() {
 		expected[l] = true
-	}
-	if len(expected) == 0 {
-		expected[cfg.ScaleSetName] = true
 	}
 	for _, l := range ss.Labels {
 		if !expected[l.Name] {
 			return fmt.Errorf("scale set %q (id=%d) carries unexpected label %q; refusing to adopt a scale set whose configuration drifted",
-				cfg.ScaleSetName, ss.ID, l.Name)
+				cfg.Name, ss.ID, l.Name)
 		}
 	}
-	for _, l := range cfg.ScaleSetLabels {
+	for _, l := range cfg.Labels {
 		found := false
 		for _, existing := range ss.Labels {
 			if existing.Name == l {
@@ -202,7 +290,7 @@ func validateScaleSet(ss *scaleset.RunnerScaleSet, groupID int, cfg *config.Conf
 		}
 		if !found {
 			return fmt.Errorf("scale set %q (id=%d) is missing expected label %q; refusing to adopt a scale set whose configuration drifted",
-				cfg.ScaleSetName, ss.ID, l)
+				cfg.Name, ss.ID, l)
 		}
 	}
 	return nil

@@ -8,6 +8,7 @@ import (
 
 	"github.com/actions/scaleset"
 	"github.com/docker/docker/api/types/container"
+	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/reconcile"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/state"
 )
@@ -34,11 +35,11 @@ var retirementTriggers = []struct {
 	fire func(t *testing.T, c *Controller, name string)
 }{
 	{"idle timeout", func(t *testing.T, c *Controller, name string) {
-		c.tracker.AgeStart(name, c.cfg.RunnerIdleTimeout+time.Minute)
+		c.tracker.AgeStart(name, c.ss.IdleTimeout+time.Minute)
 		c.reapExpired(context.Background())
 	}},
 	{"maximum lifetime", func(t *testing.T, c *Controller, name string) {
-		c.tracker.AgeCreated(name, c.cfg.RunnerMaxLifetime+time.Minute)
+		c.tracker.AgeCreated(name, c.ss.MaxLifetime+time.Minute)
 		c.reapExpired(context.Background())
 	}},
 	{"surplus capacity", func(t *testing.T, c *Controller, _ string) {
@@ -299,7 +300,7 @@ func TestRecoveryReleasesIdentitiesOfMissingAndExitedContainers(t *testing.T) {
 	fake.listResult = []container.Summary{
 		{ID: "cid-exited", State: testStateExited, Labels: managedLabels("runner-exited")},
 		{ID: "cid-orphan", State: testStateExited, Labels: managedLabels("runner-orphan")},
-		{ID: "cid-nolabel", State: testStateExited, Labels: map[string]string{testLabelManaged: "true", testLabelInst: testInstance}},
+		{ID: "cid-nolabel", State: testStateExited, Labels: map[string]string{testLabelManaged: testTrue, testLabelInst: testInstance}},
 	}
 	if err := c.recover(context.Background()); err != nil {
 		t.Fatal(err)
@@ -328,7 +329,7 @@ func TestReconcileReleasesIdentityOfUntrackedExitedContainer(t *testing.T) {
 	c, fake := testController(t)
 	reg := &fakeRegistry{def: absent}
 	c.SetRunnerRegistry(reg)
-	fake.listResult = []container.Summary{{ID: "cid-x", State: testStateExited, Labels: managedLabels("runner-x")}}
+	fake.listResult = []container.Summary{{ID: cidX, State: testStateExited, Labels: managedLabels("runner-x")}}
 	if err := c.reconcileDocker(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +350,7 @@ func TestRestartResumesPendingDeregistration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c1.store = store1
+	useStore(c1, store1)
 	reg1 := &fakeRegistry{def: onlineIdle, deregErr: errors.New("github api unavailable")}
 	c1.SetRunnerRegistry(reg1)
 	name, id := provisionOne(t, c1, fake1)
@@ -361,7 +362,7 @@ func TestRestartResumesPendingDeregistration(t *testing.T) {
 		t.Fatal("deregistration must be pending after the failed attempt")
 	}
 	// Controller stops: the event loop is gone, state is flushed.
-	c1.beginShutdown()
+	c1.mgr.beginShutdown()
 	c1.drain(ctx)
 	if err := c1.store.Flush(); err != nil {
 		t.Fatal(err)
@@ -373,7 +374,7 @@ func TestRestartResumesPendingDeregistration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c2.store = store2
+	useStore(c2, store2)
 	reg2 := &fakeRegistry{def: absent}
 	c2.SetRunnerRegistry(reg2)
 	fake2.listResult = nil
@@ -383,7 +384,7 @@ func TestRestartResumesPendingDeregistration(t *testing.T) {
 	if _, pending := c2.pendingDeregister[name]; !pending {
 		t.Fatalf("pending deregistration not resumed after restart: %v", c2.store.PendingDeregistrations())
 	}
-	c2.tick(ctx)
+	c2.mgr.tick(ctx)
 	if got := reg2.deregs(); len(got) != 1 || got[0] != name {
 		t.Fatalf("deregistered after restart = %v, want [%s]", got, name)
 	}
@@ -391,21 +392,21 @@ func TestRestartResumesPendingDeregistration(t *testing.T) {
 		t.Fatalf("persisted pending list = %v, want empty", got)
 	}
 	reloaded, _ := state.Open(dir, testInstance)
-	if got := reloaded.PendingDeregistrations(); len(got) != 0 {
+	if got := reloaded.ScaleSet(config.LegacyScaleSetID).PendingDeregistrations(); len(got) != 0 {
 		t.Fatalf("state file still lists pending deregistrations: %v", got)
 	}
 
 	// Ownership is still enforced on the resumed attempt.
 	c3, _ := testController(t)
 	store3, _ := state.Open(t.TempDir(), testInstance)
-	store3.AddPendingDeregistration("runner-foreign")
-	c3.store = store3
+	store3.ScaleSet(config.LegacyScaleSetID).AddPendingDeregistration("runner-foreign")
+	useStore(c3, store3)
 	reg3 := &fakeRegistry{def: absent, notOwned: true}
 	c3.SetRunnerRegistry(reg3)
 	if err := c3.recover(ctx); err != nil {
 		t.Fatal(err)
 	}
-	c3.tick(ctx)
+	c3.mgr.tick(ctx)
 	if len(reg3.deregs()) != 0 || len(c3.store.PendingDeregistrations()) != 0 {
 		t.Fatalf("foreign identity: deregistered=%v pending=%v, want none and dropped",
 			reg3.deregs(), c3.store.PendingDeregistrations())

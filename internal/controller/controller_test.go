@@ -30,12 +30,17 @@ const (
 	testLabelManaged = "io.github-runner-autoscaler.managed"
 	testLabelInst    = "io.github-runner-autoscaler.instance"
 	testLabelRunner  = "io.github-runner-autoscaler.runner-name"
+	testLabelLocalID = "io.github-runner-autoscaler.scale-set-local-id"
+	testScaleSetName = "docker-ci"
+	testTrue         = "true"
+	cidA             = "cid-a"
+	cidX             = "cid-x"
 )
 
 // managedLabels builds the ownership label set used in test fixtures.
 func managedLabels(runnerName string) map[string]string {
 	return map[string]string{
-		testLabelManaged: "true",
+		testLabelManaged: testTrue,
 		testLabelInst:    testInstance,
 		testLabelRunner:  runnerName,
 	}
@@ -63,6 +68,56 @@ type fakeProvisioner struct {
 	maxLive     int
 	events      []string
 	removeDelay time.Duration
+
+	// localID, when set, makes the fake behave like one scale set's view of
+	// a shared daemon: created containers carry the local scale set ID
+	// label and Owns accepts only containers carrying it.
+	localID string
+	// counter, when set, is shared by the fakes of several scale sets to
+	// observe the number of containers alive across all of them.
+	counter *liveCounter
+}
+
+// liveCounter counts containers alive across several fakes (one shared
+// daemon) and records the maximum.
+type liveCounter struct {
+	mu      sync.Mutex
+	live    int
+	maxLive int
+}
+
+func (l *liveCounter) add(d int) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.live += d
+	if l.live > l.maxLive {
+		l.maxLive = l.live
+	}
+}
+
+func (l *liveCounter) max() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.maxLive
+}
+
+// Owns implements RunnerProvisioner.Owns.
+func (f *fakeProvisioner) Owns(labels map[string]string) bool {
+	if labels[testLabelManaged] != testTrue {
+		return false
+	}
+	if f.localID == "" {
+		return true
+	}
+	return labels[testLabelLocalID] == f.localID
+}
+
+// ListAll implements DockerDaemon for single-scale-set tests.
+func (f *fakeProvisioner) ListAll(ctx context.Context) ([]container.Summary, error) {
+	return f.ListManaged(ctx)
 }
 
 func newFake() *fakeProvisioner {
@@ -87,7 +142,12 @@ func (f *fakeProvisioner) CreateRunner(_ context.Context, name, _, _ string) (st
 	if f.startFails {
 		state = "created"
 	}
-	f.containers[id] = container.Summary{ID: id, State: state, Labels: managedLabels(name)}
+	labels := managedLabels(name)
+	if f.localID != "" {
+		labels[testLabelLocalID] = f.localID
+	}
+	f.containers[id] = container.Summary{ID: id, State: state, Labels: labels}
+	f.counter.add(1)
 	if len(f.containers) > f.maxLive {
 		f.maxLive = len(f.containers)
 	}
@@ -111,6 +171,9 @@ func (f *fakeProvisioner) Remove(_ context.Context, containerID string) error {
 		return f.removeErr
 	}
 	f.removed = append(f.removed, containerID)
+	if _, ok := f.containers[containerID]; ok {
+		f.counter.add(-1)
+	}
 	delete(f.containers, containerID)
 	return nil
 }
@@ -167,38 +230,124 @@ func (f *fakeProvisioner) removedCount() int {
 
 func testController(t *testing.T) (*Controller, *fakeProvisioner) {
 	t.Helper()
-	cfg := &config.Config{
-		ControllerInst:            testInstance,
-		ScaleSetName:              "docker-ci",
-		MaxRunners:                3,
-		MinIdleRunners:            0,
-		MaxConcurrentP:            3,
-		RunnerIdleTimeout:         10 * time.Minute,
-		RunnerMaxLifetime:         6 * time.Hour,
-		RunnerRegistrationTimeout: 5 * time.Minute,
-		ShutdownTimeout:           5 * time.Second,
-		RunnerResourceLimitMode:   config.LimitModeAggregate,
-		RequireRootlessDocker:     true,
-		RequireRunnerImageDigest:  true,
-		DockerHost:                "unix:///run/ci-docker/docker.sock",
-		LogLevel:                  "info",
-		LogFormat:                 "json",
+	cfg := testConfig(3, 3)
+	m, fakes := newTestManager(t, cfg, testScaleSet(config.LegacyScaleSetID, 3))
+	fakes[0].localID = ""
+	c := m.pools[0]
+	return c, fakes[0]
+}
+
+// testConfig returns infrastructure configuration with the given global
+// limits.
+func testConfig(maxRunners, maxConcurrent int) *config.Config {
+	return &config.Config{
+		Source:                   config.SourceFile,
+		ControllerInst:           testInstance,
+		ShutdownTimeout:          5 * time.Second,
+		RunnerResourceLimitMode:  config.LimitModeAggregate,
+		RequireRootlessDocker:    true,
+		RequireRunnerImageDigest: true,
+		DockerHost:               "unix:///run/ci-docker/docker.sock",
+		LogLevel:                 "info",
+		LogFormat:                "json",
+		Global: config.Global{
+			MaxRunners:                maxRunners,
+			MaxConcurrentProvisioning: maxConcurrent,
+			Scheduling:                config.SchedulingRoundRobin,
+		},
 	}
+}
+
+// testScaleSet returns a scale set configuration in its own repository.
+func testScaleSet(id string, maxRunners int) config.ScaleSet {
+	scope, err := config.ParseScope("https://github.com/owner/" + id)
+	if err != nil {
+		panic(err)
+	}
+	return config.ScaleSet{
+		ID:                        id,
+		Scope:                     scope,
+		Name:                      testScaleSetName,
+		RunnerGroup:               "Default",
+		Authentication:            "app",
+		MaxRunners:                maxRunners,
+		MaxConcurrentProvisioning: maxRunners,
+		RegistrationTimeout:       5 * time.Minute,
+		IdleTimeout:               10 * time.Minute,
+		MaxLifetime:               6 * time.Hour,
+		AdoptLegacyRunners:        id == config.LegacyScaleSetID,
+	}
+}
+
+// fakeDaemon is the daemon-wide view over the fakes of several scale sets.
+type fakeDaemon struct {
+	fakes []*fakeProvisioner
+	extra []container.Summary // containers of no configured scale set
+}
+
+func (d *fakeDaemon) EnsureImage(context.Context) error { return nil }
+
+func (d *fakeDaemon) ListAll(ctx context.Context) ([]container.Summary, error) {
+	out := append([]container.Summary(nil), d.extra...)
+	for _, f := range d.fakes {
+		list, err := f.ListManaged(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, list...)
+	}
+	return out, nil
+}
+
+// newTestManager builds a Manager with one fake provisioner per scale set
+// (sharing one live-container counter), fake JIT configuration, and a fake
+// GitHub registry reporting every runner online and idle (tests exercising
+// unconfirmed, offline or busy paths override it). Every scale set starts
+// resolved (remote scale set ID 1).
+func newTestManager(t *testing.T, cfg *config.Config, scaleSets ...config.ScaleSet) (*Manager, []*fakeProvisioner) {
+	t.Helper()
 	registry := security.NewSecretRegistry()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	store, err := state.Open("", cfg.ControllerInst)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake := newFake()
-	c := New(cfg, nil, fake, store, registry, logger, telemetry.New())
-	c.SetJITProvider(fakeJIT{})
-	// GitHub reports every runner online and idle by default, so a new
-	// runner is confirmed on its first status check; tests that exercise
-	// the unconfirmed, offline or busy paths override this fake.
-	c.SetRunnerRegistry(&fakeRegistry{def: onlineIdle})
-	c.scaleSetID = 1
-	return c, fake
+	counter := &liveCounter{}
+	daemon := &fakeDaemon{}
+	deps := Deps{Config: cfg, Daemon: daemon, Store: store, Registry: registry, Logger: logger, Metrics: telemetry.New()}
+	var fakes []*fakeProvisioner
+	for _, ss := range scaleSets {
+		f := newFake()
+		f.localID = ss.ID
+		f.counter = counter
+		fakes = append(fakes, f)
+		deps.ScaleSets = append(deps.ScaleSets, ScaleSetDeps{Config: ss, Provisioner: f})
+	}
+	daemon.fakes = fakes
+	m, err := NewManager(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range m.pools {
+		c.SetJITProvider(fakeJIT{})
+		c.SetRunnerRegistry(&fakeRegistry{def: onlineIdle})
+		c.scaleSetID = 1
+	}
+	return m, fakes
+}
+
+// setMaxRunners changes a single-scale-set test controller's limit (scale
+// set and global).
+func setMaxRunners(c *Controller, n int) {
+	c.ss.MaxRunners = n
+	c.mgr.cfg.Global.MaxRunners = n
+	c.tracker = reconcile.NewTracker(reconcile.CapacityPolicy{MaxRunners: n, MinIdleRunners: c.ss.MinIdleRunners}, c.cfg.RunnerResourceLimitMode)
+}
+
+// useStore replaces a test controller's state store.
+func useStore(c *Controller, store *state.Store) {
+	c.mgr.store = store
+	c.store = store.ScaleSet(c.ss.ID)
 }
 
 type fakeJIT struct{}
@@ -335,8 +484,8 @@ func TestScaleUpRespectsMaxRunners(t *testing.T) {
 	if err := c.handleMessage(context.Background(), msg); err != nil {
 		t.Fatal(err)
 	}
-	if len(fake.created) != c.cfg.MaxRunners {
-		t.Fatalf("expected %d runners (max), got %d", c.cfg.MaxRunners, len(fake.created))
+	if len(fake.created) != c.ss.MaxRunners {
+		t.Fatalf("expected %d runners (max), got %d", c.ss.MaxRunners, len(fake.created))
 	}
 }
 
@@ -424,7 +573,7 @@ func TestJobStartedOnUntrackedRunnerIsIgnored(t *testing.T) {
 
 func TestShutdownStopsProvisioning(t *testing.T) {
 	c, fake := testController(t)
-	c.beginShutdown()
+	c.mgr.beginShutdown()
 
 	msg := &scaleset.RunnerScaleSetMessage{
 		MessageID:  1,
@@ -508,7 +657,7 @@ func listenerInitialMessageID() int { return -1 }
 // container exists, after which a replacement is provisioned.
 func TestFailedProvisioningReleasesCapacity(t *testing.T) {
 	c, fake := testController(t)
-	c.cfg.MaxRunners = 2
+	setMaxRunners(c, 2)
 
 	// First pass: container creation fails without returning an ID.
 	fake.createErr = errors.New("docker unavailable")
@@ -663,13 +812,10 @@ func TestRecoverDropsStaleStateRecords(t *testing.T) {
 	if err := c.store.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	// Re-open a controller sharing the same store to simulate a restart.
-	registry := security.NewSecretRegistry()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	fake := newFake() // no containers discovered
-	c2 := New(c.cfg, nil, fake, c.store, registry, logger, telemetry.New())
-	c2.SetJITProvider(fakeJIT{})
-	c2.scaleSetID = 1
+	// Re-open a controller sharing the same store to simulate a restart
+	// (no containers discovered).
+	c2, _ := testController(t)
+	useStore(c2, c.mgr.store)
 
 	if err := c2.recover(context.Background()); err != nil {
 		t.Fatal(err)
@@ -893,7 +1039,7 @@ func TestReconcileDockerBoundedExitRecovery(t *testing.T) {
 // added to TotalRunningJobs (which would double-count running work).
 func TestScaleDownUsesAssignedJobsAlone(t *testing.T) {
 	c, fake := testController(t)
-	c.cfg.MaxRunners = 5
+	setMaxRunners(c, 5)
 
 	// One assigned job that is also running: assigned=1, running=1.
 	// Demand must be 1 runner, not 2.

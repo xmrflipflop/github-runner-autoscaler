@@ -529,6 +529,20 @@ func holdsCapacity(r *Runner) bool {
 	}
 }
 
+// CleaningWithContainer returns the number of runners being cleaned up that
+// still hold a container: they count as physical but cannot serve a job.
+func (t *Tracker) CleaningWithContainer() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for _, r := range t.runners {
+		if r.Phase == PhaseCleaning && r.ContainerID != "" {
+			n++
+		}
+	}
+	return n
+}
+
 // Total returns the number of tracked runners in all phases. It includes
 // records that hold no capacity; use Physical for capacity accounting.
 func (t *Tracker) Total() int {
@@ -721,6 +735,16 @@ func (t *Tracker) Recover(name, containerID string, phase Phase, startedAt time.
 	}
 	t.runners[name] = r
 	return nil
+}
+
+// RestoreJob records the job a recovered runner was executing, from
+// persisted state. It never changes the phase.
+func (t *Tracker) RestoreJob(name, jobID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.runners[name]; ok && r.JobID == "" {
+		r.JobID = jobID
+	}
 }
 
 // All returns snapshots of all tracked runners keyed by name. Mutating the
