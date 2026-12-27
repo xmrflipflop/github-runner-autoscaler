@@ -1,0 +1,259 @@
+# github-runner-autoscaler — multi-scale-set deployment (rootless DinD).
+#
+# One controller manages several runner scale sets (repositories,
+# organisations) from config.yaml, sharing ONE dedicated rootless Docker
+# daemon and one global runner budget. Uses only published images. No build
+# directives, no local compilation.
+#
+# The init and docker services are identical to the canonical
+# examples/rootless-dind/compose.yaml; test/compose/hardening_test.py fails
+# CI if the hardening of the two stacks ever diverges. (Compose `extends`
+# cannot share them: Compose interpolates the whole base file, so the
+# canonical file's required single-scale-set variables would leak in.)
+#
+# Prerequisites:
+#   - Docker Engine with Compose v2 on the host.
+#   - A GitHub App installed on every repository/organisation in config.yaml
+#     (one installation may cover several repositories).
+#   - config.yaml (from config.example.yaml) and every private key it
+#     references under ./secrets/, readable by the controller's uid 1000 and
+#     by nobody else (see README.md).
+#
+# Usage:
+#   cp .env.example .env               # then edit .env
+#   cp config.example.yaml config.yaml # then edit config.yaml
+#   docker compose config --quiet
+#   docker compose run --rm --no-deps controller validate-config
+#   docker compose pull
+#   docker compose up -d
+#   docker compose logs -f controller
+
+name: github-runner-autoscaler-multi
+
+# Bounded logs for every service: json-file rotated at 10 MiB, three files
+# kept (at most 30 MiB per container). The driver is explicit because the
+# options are driver-specific and the host's default driver may differ.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # One-time volume initialisation. Named volumes are created empty and
+  # owned by root:root on a clean deployment, but the nested daemon and the
+  # controller both run as the unprivileged uid 1000, which cannot chmod or
+  # chown a root-owned directory. This service therefore runs as root with
+  # only the two capabilities it needs and hands the three volume roots to
+  # uid 1000:
+  #
+  #   docker-socket     1000:1000 0700. The rootless entrypoint runs
+  #                     rootlesskit as uid 1000 (the image's "rootless"
+  #                     user); dockerd is root only inside rootlesskit's user
+  #                     namespace, which maps back to uid 1000, so it can
+  #                     create /run/ci-docker/docker.sock in a directory owned
+  #                     by 1000. The socket is owned by uid 1000 (mode 0660),
+  #                     and the controller, also uid 1000, can traverse the
+  #                     0700 directory and connect. Nobody else needs access,
+  #                     so a world-writable directory is never required.
+  #   controller-state  1000:1000 0700, private to the controller.
+  #   docker-data       1000:1000 0700 on the mountpoint only. The rootless
+  #                     entrypoint refuses to start unless
+  #                     $HOME/.local/share/docker is writable by uid 1000.
+  #                     Everything below it belongs to the nested daemon and
+  #                     its subordinate uids, so nothing is changed
+  #                     recursively. dockerd resets its own data root to 0711
+  #                     at every start (moby setupDaemonRoot); that is
+  #                     expected.
+  #
+  # Capabilities: CHOWN to hand the directories to uid 1000, and FOWNER so
+  # chmod still succeeds on re-runs, when the directories are already owned
+  # by uid 1000 (`docker compose up` runs this service again). DAC_OVERRIDE
+  # is not needed: chmod and chown act on the volume roots themselves, which
+  # only requires search permission on their root-owned parents; nothing
+  # inside a 0700 directory is ever read or written. No network, read-only
+  # root filesystem, no privilege gain; the script is idempotent and exits
+  # immediately.
+  init:
+    image: ${DIND_IMAGE:?Set DIND_IMAGE in .env}
+    user: "0:0"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -eu
+        prepare() {
+          # chmod before chown: on a fresh, root-owned volume neither step
+          # needs FOWNER. FOWNER covers the chmod on re-runs and for
+          # docker-data, which Docker pre-populates with the image
+          # directory's 1000:1000 ownership when the volume is empty.
+          chmod 0700 "$$1"
+          chown 1000:1000 "$$1"
+          stat -c 'prepared %n owner=%u:%g mode=%a' "$$1"
+        }
+        prepare /run/ci-docker
+        prepare /var/lib/github-runner-autoscaler
+        prepare /home/rootless/.local/share/docker
+        echo "volume initialisation complete"
+    volumes:
+      - docker-data:/home/rootless/.local/share/docker
+      - docker-socket:/run/ci-docker
+      - controller-state:/var/lib/github-runner-autoscaler
+    restart: "no"
+    logging: *logging
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+
+  # Dedicated rootless Docker daemon for CI runners. The outer container is
+  # privileged because rootless DinD requires user namespace creation; this
+  # is an unavoidable exception for this deployment method (see
+  # docs/threat-model.md). The daemon itself runs as the unprivileged
+  # "rootless" user (uid 1000) inside the container.
+  docker:
+    image: ${DIND_IMAGE:?Set DIND_IMAGE in .env}
+    restart: unless-stopped
+    logging: *logging
+    privileged: true
+
+    # Run the official rootless entrypoint, which performs the essential
+    # rootless setup (userns/rootlesskit) before starting the daemon.
+    # Passing "dockerd" explicitly as the first argument selects the
+    # dockerd path and suppresses the entrypoint's default TCP listeners
+    # (2375/2376); no ports are published. Running dockerd directly would
+    # bypass rootlesskit and is NOT equivalent.
+    entrypoint: ["dockerd-entrypoint.sh"]
+    command:
+      - dockerd
+      - "--host=unix:///run/ci-docker/docker.sock"
+
+    environment:
+      # Socket location expected by the controller and the rootless entrypoint.
+      XDG_RUNTIME_DIR: /run/user/1000
+      HOME: /home/rootless
+      # Do not auto-generate TLS material; Unix socket mode only.
+      DOCKER_TLS_CERTDIR: ""
+
+    volumes:
+      # Persistent image/storage layer for the nested daemon.
+      - docker-data:/home/rootless/.local/share/docker
+      # Private socket directory shared with the controller only. Not a host
+      # bind mount and not reachable from runner containers.
+      - docker-socket:/run/ci-docker
+
+    # Aggregate resource budget for all nested runners (see
+    # RUNNER_RESOURCE_LIMIT_MODE=aggregate in docs/configuration.md).
+    # memswap_limit equal to mem_limit means no swap: left unset, Docker
+    # allows swap equal to mem_limit, doubling the effective memory budget.
+    mem_limit: ${DIND_MEMORY:-8g}
+    memswap_limit: ${DIND_MEMORY:-8g}
+    cpus: ${DIND_CPUS:-4}
+    pids_limit: ${DIND_PIDS:-2048}
+
+    healthcheck:
+      # The dind image includes the docker CLI; probe the private socket.
+      test: ["CMD", "docker", "-H", "unix:///run/ci-docker/docker.sock", "info"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+    depends_on:
+      init:
+        condition: service_completed_successfully
+
+  controller:
+    image: ${CONTROLLER_IMAGE:?Set CONTROLLER_IMAGE in .env}
+    restart: unless-stopped
+    logging: *logging
+
+    # Hardening: non-root, unprivileged, read-only filesystem, no
+    # capabilities, no privilege escalation, no core dumps (the controller's
+    # memory holds App private keys, installation tokens and JIT
+    # configurations).
+    user: "1000:1000"
+    privileged: false
+    read_only: true
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core: 0
+
+    # No host network/pid/ipc namespaces, no published ports.
+    volumes:
+      - docker-socket:/run/ci-docker:ro
+      - controller-state:/var/lib/github-runner-autoscaler
+      # Scale sets, authentication profiles and capacity. With
+      # create_host_path false a missing file fails `docker compose up`
+      # instead of Docker creating an empty, root-owned directory.
+      - type: bind
+        source: ./config.yaml
+        target: /etc/autoscaler/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      # GitHub App private key of the authentication profile(s) in
+      # config.yaml. Readable by uid 1000 (see README.md).
+      - type: bind
+        source: ./secrets/github-app.pem
+        target: /run/secrets/github-app.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      # Every additional authentication profile needs its own read-only key
+      # mount, for example:
+      # - type: bind
+      #   source: ./secrets/organisation-app.pem
+      #   target: /run/secrets/organisation-app.pem
+      #   read_only: true
+      #   bind:
+      #     create_host_path: false
+
+    environment:
+      # Scale sets, authentication and capacity come from the file. The
+      # single-scale-set variables (GITHUB_URL, SCALESET_NAME, MAX_RUNNERS,
+      # ...) must NOT be set: the controller rejects the combination.
+      CONFIG_FILE: /etc/autoscaler/config.yaml
+
+      # Shared infrastructure settings.
+      CONTROLLER_INSTANCE_ID: ${CONTROLLER_INSTANCE_ID:-docker-ci-01}
+
+      DOCKER_HOST: unix:///run/ci-docker/docker.sock
+      RUNNER_IMAGE: ${RUNNER_IMAGE:?Set RUNNER_IMAGE in .env}
+
+      REQUIRE_ROOTLESS_DOCKER: "true"
+      REQUIRE_RUNNER_IMAGE_DIGEST: "true"
+      ALLOW_PAT_AUTH: "false"
+
+      RUNNER_RESOURCE_LIMIT_MODE: aggregate
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-45s}
+
+      STATE_DIR: /var/lib/github-runner-autoscaler
+      HEALTH_ADDR: 127.0.0.1:8080
+
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+
+    mem_limit: ${CONTROLLER_MEMORY:-512m}
+    memswap_limit: ${CONTROLLER_MEMORY:-512m}
+    cpus: ${CONTROLLER_CPUS:-1}
+    pids_limit: ${CONTROLLER_PIDS:-128}
+
+    stop_grace_period: 60s
+
+    depends_on:
+      docker:
+        condition: service_healthy
+
+volumes:
+  docker-data:
+  docker-socket:
+  controller-state:

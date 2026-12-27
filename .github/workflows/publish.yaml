@@ -732,6 +732,37 @@ jobs:
           grep -q '^preflight passed' <<<"$out"
           echo "RESULT: candidate ${IMAGE}@${PLATFORM_DIGEST} (${PLATFORM}) passed --version, validate-config and preflight"
 
+      - name: Multi-scale-set Compose controller service (validate-config, preflight)
+        run: |
+          set -euo pipefail
+          dir=examples/multi-scale-set
+          if [ ! -d "$dir" ]; then
+            # Recovery of a release that predates the multi-scale-set
+            # deployment: there is nothing to validate.
+            echo "commit ${COMMIT_SHA} has no $dir; skipping the multi-scale-set deployment check"
+            exit 0
+          fi
+          export COMPOSE_FILE="$dir/compose.yaml"
+          export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME}-multi"
+          trap 'docker compose logs --no-color init docker || true; docker compose down -v --remove-orphans || true' EXIT
+          # The shipped example with the candidate image; placeholder App
+          # values and a throwaway key (validate-config and preflight never
+          # contact GitHub).
+          sed "s|^CONTROLLER_IMAGE=.*|CONTROLLER_IMAGE=${IMAGE}@${DIGEST}|" "$dir/.env.example" > "$dir/.env"
+          cp "$dir/config.example.yaml" "$dir/config.yaml"
+          mkdir -p "$dir/secrets"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/secrets/github-app.pem" 2>/dev/null
+          chmod 0644 "$dir/secrets/github-app.pem" "$dir/config.yaml"
+          docker compose config --quiet
+          docker compose up -d --wait docker
+          out="$(docker compose run --rm --no-deps controller validate-config)"
+          echo "$out"
+          grep -q '"source": "file"' <<<"$out"
+          out="$(docker compose run --rm --no-deps controller preflight)"
+          echo "$out"
+          grep -q '^preflight passed' <<<"$out"
+          echo "RESULT: candidate ${IMAGE}@${PLATFORM_DIGEST} (${PLATFORM}) passed validate-config and preflight with the multi-scale-set deployment"
+
       - name: Diagnostics
         if: failure()
         run: |

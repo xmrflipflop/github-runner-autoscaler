@@ -389,18 +389,29 @@ func TestRunnerSecurity(t *testing.T) {
 		notExecuted(t, check, "no managed container for active runner %q: %v", job.RunnerName, err)
 	}
 
+	h.assertRunnerSecurity(check, c.ID)
+
+	h.requireRunConclusion(d, runCompleteTimeout, conclusionSuccess)
+}
+
+// assertRunnerSecurity verifies the effective security state of a running
+// runner container from the Docker API and from inside the container
+// (/proc/self/status and /proc/1/status).
+func (h *harness) assertRunnerSecurity(check, containerID string) {
+	t := h.t
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	insp, err := h.docker.ContainerInspect(ctx, c.ID)
+	insp, err := h.docker.ContainerInspect(ctx, containerID)
 	if err != nil {
 		t.Fatalf("inspecting runner container: %v", err)
 	}
 	if insp.State == nil || !insp.State.Running {
-		notExecuted(t, check, "runner container %s is no longer running", shortID(c.ID))
+		notExecuted(t, check, "runner container %s is no longer running", shortID(containerID))
 	}
 	statuses := map[string]map[string]string{}
 	for _, target := range []string{"/proc/self/status", "/proc/1/status"} {
-		stdout, stderr, code, err := h.execInContainer(ctx, c.ID, "cat", target)
+		stdout, stderr, code, err := h.execInContainer(ctx, containerID, "cat", target)
 		if err != nil || code != 0 {
 			t.Fatalf("exec cat %s in runner container: exit %d, err %v, stderr %q", target, code, err, stderr)
 		}
@@ -410,10 +421,8 @@ func TestRunnerSecurity(t *testing.T) {
 			target, st["Uid"], st["Gid"], st["CapEff"], st["CapBnd"], st["NoNewPrivs"], st["Seccomp"])
 	}
 	for _, v := range checkRunnerSecurity(insp, statuses["/proc/self/status"], statuses["/proc/1/status"]) {
-		t.Errorf("security violation in runner container %s: %s", shortID(c.ID), v)
+		t.Errorf("security violation in runner container %s: %s", shortID(containerID), v)
 	}
-
-	h.requireRunConclusion(d, runCompleteTimeout, conclusionSuccess)
 }
 
 // logState logs the managed containers and tracked runners for diagnosis.

@@ -1,9 +1,14 @@
 name: Integration tests
 
 # Release gate for the Docker integration suite, run against the actual
-# supported deployment: the rootless DinD Compose stack in
-# examples/rootless-dind, brought up from empty named volumes with the
-# pinned DIND_IMAGE from .env.example.
+# supported deployments: the rootless DinD Compose stacks in
+# examples/rootless-dind (single scale set, environment configuration) and
+# examples/multi-scale-set (CONFIG_FILE), each brought up from empty named
+# volumes with the pinned DIND_IMAGE from its .env.example. The
+# multi-scale-set leg additionally builds the controller image from the
+# checked-out commit and runs validate-config and preflight through the
+# stack's hardened controller service (configuration and credential mounts,
+# read-only root, uid 1000).
 #
 # The same job runs standalone (push/schedule/dispatch) and as a reusable
 # workflow (workflow_call) so the publish workflow can use it as its release
@@ -46,8 +51,11 @@ on:
       - "internal/docker/**"
       - "test/integration/**"
       - "test/tools/testsummary/**"
+      - "internal/controller/**"
+      - "internal/config/**"
       - "examples/rootless-dind/compose.yaml"
       - "examples/rootless-dind/.env.example"
+      - "examples/multi-scale-set/**"
       - ".github/workflows/integration.yaml"
 
 permissions:
@@ -58,18 +66,24 @@ permissions:
 # from forks).
 jobs:
   release-gate:
-    name: Rootless DinD Compose stack and integration suite
+    name: Rootless DinD Compose stack and integration suite (${{ matrix.stack }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      # Both deployment modes must pass; one failing never hides the other.
+      fail-fast: false
+      matrix:
+        stack: [rootless-dind, multi-scale-set]
     env:
       # Fail closed: only an explicit `required: false` relaxes the gate.
       # Push and schedule events carry no inputs, so they run required.
       INTEGRATION_REQUIRED: ${{ format('{0}', inputs.required) != 'false' }}
       # A per-run project name guarantees fresh, empty named volumes.
-      COMPOSE_PROJECT_NAME: gra-it-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPOSE_PROJECT_NAME: gra-it-${{ matrix.stack }}-${{ github.run_id }}-${{ github.run_attempt }}
       # Compose loads .env from the directory of the first compose file.
-      COMPOSE_FILE: examples/rootless-dind/compose.yaml
+      COMPOSE_FILE: examples/${{ matrix.stack }}/compose.yaml
+      STACK: ${{ matrix.stack }}
       # Go toolchain image for running the suite inside the Compose
       # volume's uid. Same digest as the GO_BUILDER ARG in the Dockerfile.
       GO_IMAGE: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
@@ -98,14 +112,31 @@ jobs:
       - name: Prepare deployment configuration
         run: |
           # .env from the shipped example so the pinned DIND_IMAGE is the one
-          # under test. GitHub App values are placeholders: the controller is
-          # not started by this job (it needs a real GitHub installation).
-          dir=examples/rootless-dind
-          sed -e 's/^GITHUB_APP_CLIENT_ID=$/GITHUB_APP_CLIENT_ID=ci-placeholder/' \
-              -e 's/^GITHUB_APP_INSTALLATION_ID=$/GITHUB_APP_INSTALLATION_ID=1/' \
-              "$dir/.env.example" > "$dir/.env"
-          grep -qx 'GITHUB_APP_CLIENT_ID=ci-placeholder' "$dir/.env"
-          grep -qx 'GITHUB_APP_INSTALLATION_ID=1' "$dir/.env"
+          # under test. GitHub App values are placeholders: the controller
+          # never contacts GitHub in this job (it needs a real installation).
+          dir="examples/$STACK"
+          case "$STACK" in
+            rootless-dind)
+              sed -e 's/^GITHUB_APP_CLIENT_ID=$/GITHUB_APP_CLIENT_ID=ci-placeholder/' \
+                  -e 's/^GITHUB_APP_INSTALLATION_ID=$/GITHUB_APP_INSTALLATION_ID=1/' \
+                  "$dir/.env.example" > "$dir/.env"
+              grep -qx 'GITHUB_APP_CLIENT_ID=ci-placeholder' "$dir/.env"
+              grep -qx 'GITHUB_APP_INSTALLATION_ID=1' "$dir/.env"
+              ;;
+            multi-scale-set)
+              # The shipped example as is: config.example.yaml becomes
+              # config.yaml, and a throwaway key (never a real credential)
+              # is owned by the controller's uid 1000, mode 0600, as the
+              # README instructs.
+              cp "$dir/.env.example" "$dir/.env"
+              cp "$dir/config.example.yaml" "$dir/config.yaml"
+              mkdir -p "$dir/secrets"
+              (umask 077 && openssl genrsa -out "$dir/secrets/github-app.pem" 2048)
+              sudo chown 1000:1000 "$dir/secrets/github-app.pem"
+              chmod 0644 "$dir/config.yaml"
+              ;;
+            *) echo "::error::unknown stack $STACK"; exit 1 ;;
+          esac
           dind_image="$(sed -n 's/^DIND_IMAGE=//p' "$dir/.env")"
           case "$dind_image" in
             *@sha256:*) ;;
@@ -241,11 +272,44 @@ jobs:
           jq -j 'select(.Action == "output") | .Output' "$RUNNER_TEMP/integration.json" || true
           echo "go test exit code: $status"
 
+      - name: Validate the controller service of the multi-scale-set stack
+        if: matrix.stack == 'multi-scale-set'
+        run: |
+          # Build the controller from the checked-out commit (test-only local
+          # image; the example itself references published images) and run
+          # it through the stack's hardened controller service: uid 1000,
+          # read-only root, no capabilities, config.yaml and the key mounted
+          # read-only. validate-config parses the shipped example and reads
+          # the key through the mount; preflight reaches the nested rootless
+          # daemon over the private socket and pulls the pinned runner image.
+          docker build -t gra-it-controller:local .
+          export CONTROLLER_IMAGE=gra-it-controller:local
+          out="$(docker compose run --rm --no-deps controller validate-config)"
+          echo "$out"
+          grep -q '"source": "file"' <<<"$out"
+          grep -q '"sum_of_scale_set_max_runners": 6' <<<"$out"
+          for id in repo-a repo-b repo-c; do grep -q "\"id\": \"$id\"" <<<"$out"; done
+          if grep -q 'BEGIN' <<<"$out"; then
+            echo "::error::validate-config printed key material"
+            exit 1
+          fi
+          docker compose run --rm --no-deps controller preflight
+          # A legacy variable combined with CONFIG_FILE must be rejected
+          # (exit code 2, configuration error).
+          set +e
+          docker compose run --rm --no-deps -e MAX_RUNNERS=3 controller validate-config
+          code=$?
+          set -e
+          if [ "$code" != "2" ]; then
+            echo "::error::legacy variable with CONFIG_FILE exited $code, want 2"
+            exit 1
+          fi
+
       - name: Summarise results (executed/passed/failed/skipped)
         if: always() && steps.suite.outcome == 'success'
         run: |
           go run ./test/tools/testsummary \
-            -title "Integration suite (rootless DinD Compose, required=${INTEGRATION_REQUIRED})" \
+            -title "Integration suite (${STACK} Compose, required=${INTEGRATION_REQUIRED})" \
             -required="${INTEGRATION_REQUIRED}" \
             -input "$RUNNER_TEMP/integration.json" \
             -summary "$GITHUB_STEP_SUMMARY"

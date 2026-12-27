@@ -21,9 +21,21 @@ name: E2E tests
 #     E2E_RUNNER_IMAGE                ghcr.io/actions/actions-runner@sha256:...
 #     E2E_WORKFLOW_FILE               optional, default e2e-job.yaml
 #     E2E_WORKFLOW_REF                optional, default main
+#     E2E_SECOND_GITHUB_URL           optional second TEST repository on the
+#                                     same host, covered by the same App
+#                                     installation and E2E_GITHUB_TOKEN. The
+#                                     multi-scale-set test then places its
+#                                     second scale set there; without it,
+#                                     cross-repository validation is reported
+#                                     NOT EXECUTED and both scale sets live in
+#                                     E2E_GITHUB_URL.
 #
-# The test repository must contain examples/workflows/e2e-job.yaml as
+# The test repositories must contain examples/workflows/e2e-job.yaml as
 # .github/workflows/<E2E_WORKFLOW_FILE> on <E2E_WORKFLOW_REF>.
+#
+# Coverage: the single-scale-set tests run in legacy environment mode
+# (GITHUB_URL, SCALESET_NAME, ...); TestMultiScaleSetLive runs several scale
+# sets from a CONFIG_FILE under one global limit.
 #
 # E2E_REQUIRED=true: every missing prerequisite fails the suite; the summary
 # step additionally fails when any test skipped or no test executed.
@@ -47,7 +59,7 @@ jobs:
   e2e:
     name: Live E2E suite (rootless DinD + test installation)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 140
     environment: e2e
     env:
       # A per-run project name guarantees fresh, empty named volumes.
@@ -164,6 +176,7 @@ jobs:
           E2E_RUNNER_IMAGE: ${{ vars.E2E_RUNNER_IMAGE }}
           E2E_WORKFLOW_FILE: ${{ vars.E2E_WORKFLOW_FILE }}
           E2E_WORKFLOW_REF: ${{ vars.E2E_WORKFLOW_REF }}
+          E2E_SECOND_GITHUB_URL: ${{ vars.E2E_SECOND_GITHUB_URL }}
           E2E_GITHUB_APP_CLIENT_ID: ${{ secrets.E2E_GITHUB_APP_CLIENT_ID }}
           E2E_GITHUB_APP_INSTALLATION_ID: ${{ secrets.E2E_GITHUB_APP_INSTALLATION_ID }}
           E2E_GITHUB_TOKEN: ${{ secrets.E2E_GITHUB_TOKEN }}
@@ -180,12 +193,12 @@ jobs:
             -e E2E_REQUIRED=true \
             -e E2E_DOCKER_HOST=unix:///run/ci-docker/docker.sock \
             -e E2E_GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/e2e-app.pem \
-            -e E2E_GITHUB_URL -e E2E_RUNNER_IMAGE -e E2E_WORKFLOW_FILE -e E2E_WORKFLOW_REF \
+            -e E2E_GITHUB_URL -e E2E_RUNNER_IMAGE -e E2E_WORKFLOW_FILE -e E2E_WORKFLOW_REF -e E2E_SECOND_GITHUB_URL \
             -e E2E_GITHUB_APP_CLIENT_ID -e E2E_GITHUB_APP_INSTALLATION_ID -e E2E_GITHUB_TOKEN \
             -e HOME=/tmp -e GOCACHE=/tmp/go-cache -e GOMODCACHE=/tmp/go-mod \
             -e GOFLAGS=-mod=readonly -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
             "$GO_IMAGE" \
-            go test -tags e2e -count=1 -timeout 60m -json ./test/e2e/... \
+            go test -tags e2e -count=1 -timeout 120m -json ./test/e2e/... \
             > "$RUNNER_TEMP/e2e.json"
           status=$?
           set -e

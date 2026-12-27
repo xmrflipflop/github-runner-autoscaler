@@ -1,16 +1,21 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Shared Docker host fixtures used across validation tests.
 const (
-	plainTCP = "tcp://docker:2375"
-	tlsHost  = "tls://docker:2376"
+	plainTCP    = "tcp://docker:2375"
+	tlsHost     = "tls://docker:2376"
+	digestImage = "ghcr.io/actions/actions-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	tagImage    = "ghcr.io/actions/actions-runner:latest"
+	repoURL     = "https://github.com/owner/repo"
 )
 
 func validEnv(t *testing.T) Env {
@@ -30,7 +35,7 @@ MC4CAQAwBQYDK2VwBCIEIBtFesZ2NhWFDPd2Kg74YW2XKNcGWncwLqH+IPbStiCH
 		"GITHUB_APP_CLIENT_ID":        "Iv1.example",
 		"GITHUB_APP_INSTALLATION_ID":  "42",
 		"GITHUB_APP_PRIVATE_KEY_FILE": keyPath,
-		"RUNNER_IMAGE":                "ghcr.io/actions/actions-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		"RUNNER_IMAGE":                digestImage,
 	}
 }
 
@@ -39,14 +44,34 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.ScaleSetName != "docker-ci" {
-		t.Errorf("ScaleSetName = %q, want docker-ci", cfg.ScaleSetName)
+	if cfg.Source != SourceEnvironment || len(cfg.ScaleSets) != 1 {
+		t.Fatalf("source=%q scale sets=%d, want one scale set from the environment", cfg.Source, len(cfg.ScaleSets))
 	}
-	if cfg.MinIdleRunners != 0 {
-		t.Errorf("MinIdleRunners = %d, want 0", cfg.MinIdleRunners)
+	ss := cfg.ScaleSets[0]
+	if ss.ID != LegacyScaleSetID || !ss.AdoptLegacyRunners {
+		t.Errorf("legacy scale set id=%q adopt=%v, want %q and adoption of 1.x runners", ss.ID, ss.AdoptLegacyRunners, LegacyScaleSetID)
 	}
-	if cfg.MaxRunners != 2 {
-		t.Errorf("MaxRunners = %d, want 2", cfg.MaxRunners)
+	if ss.Name != "docker-ci" {
+		t.Errorf("Name = %q, want docker-ci", ss.Name)
+	}
+	if ss.MinIdleRunners != 0 {
+		t.Errorf("MinIdleRunners = %d, want 0", ss.MinIdleRunners)
+	}
+	if ss.MaxRunners != 2 || cfg.Global.MaxRunners != 2 {
+		t.Errorf("MaxRunners = %d (global %d), want 2", ss.MaxRunners, cfg.Global.MaxRunners)
+	}
+	if cfg.Global.MaxConcurrentProvisioning != 2 || ss.MaxConcurrentProvisioning != 2 {
+		t.Errorf("concurrency global=%d scale set=%d, want 2", cfg.Global.MaxConcurrentProvisioning, ss.MaxConcurrentProvisioning)
+	}
+	if ss.RegistrationTimeout != 5*time.Minute || ss.IdleTimeout != 10*time.Minute || ss.MaxLifetime != 6*time.Hour {
+		t.Errorf("timeouts = %s/%s/%s", ss.RegistrationTimeout, ss.IdleTimeout, ss.MaxLifetime)
+	}
+	if ss.Scope.URL != "https://github.com/example/repo" || !ss.Scope.IsRepository() {
+		t.Errorf("scope = %+v", ss.Scope)
+	}
+	p := cfg.Authentication[ss.Authentication]
+	if p.Type != AuthGitHubApp || p.ClientID != "Iv1.example" || p.InstallationID != 42 {
+		t.Errorf("auth profile = %+v", p)
 	}
 	if !cfg.RequireRootlessDocker {
 		t.Error("RequireRootlessDocker = false, want true")
@@ -87,7 +112,7 @@ func TestLoadValidationFailures(t *testing.T) {
 			delete(e, "GITHUB_APP_INSTALLATION_ID")
 			delete(e, "GITHUB_APP_PRIVATE_KEY_FILE")
 		}, "ALLOW_PAT_AUTH"},
-		{"tag runner image rejected", func(e Env) { e["RUNNER_IMAGE"] = "ghcr.io/actions/actions-runner:latest" }, "digest"},
+		{"tag runner image rejected", func(e Env) { e["RUNNER_IMAGE"] = tagImage }, "digest"},
 		{"negative max runners", func(e Env) { e["MAX_RUNNERS"] = "-1" }, "MAX_RUNNERS"},
 		{"min above max", func(e Env) { e["MIN_IDLE_RUNNERS"] = "5"; e["MAX_RUNNERS"] = "2" }, "MIN_IDLE_RUNNERS"},
 		{"tcp docker host rejected", func(e Env) { e["DOCKER_HOST"] = plainTCP }, "DOCKER_TLS_VERIFY"},
@@ -97,6 +122,9 @@ func TestLoadValidationFailures(t *testing.T) {
 		{"negative runner memory", func(e Env) { e["RUNNER_MEMORY_MIB"] = "-5" }, "must not be negative"},
 		{"invalid log level", func(e Env) { e["LOG_LEVEL"] = "loud" }, "LOG_LEVEL"},
 		{"provisioning above max", func(e Env) { e["MAX_CONCURRENT_PROVISIONING"] = "9" }, "MAX_CONCURRENT_PROVISIONING"},
+		{"enterprise URL rejected", func(e Env) { e["GITHUB_URL"] = "https://github.com/enterprises/acme" }, "enterprise"},
+		{"zero max runners", func(e Env) { e["MAX_RUNNERS"] = "0" }, "MAX_RUNNERS must be > 0"},
+		{"invalid idle timeout", func(e Env) { e["RUNNER_IDLE_TIMEOUT"] = "0s" }, "RUNNER_IDLE_TIMEOUT"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,13 +179,16 @@ func TestPATOptIn(t *testing.T) {
 	if !cfg.AllowPATAuth {
 		t.Error("AllowPATAuth not set")
 	}
+	if p := cfg.Authentication[cfg.ScaleSets[0].Authentication]; p.Type != AuthPersonalAccessToken || p.TokenFile != tokenPath {
+		t.Errorf("PAT profile = %+v", p)
+	}
 }
 
 func TestHasDigest(t *testing.T) {
 	cases := map[string]bool{
-		"ghcr.io/actions/actions-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000": true,
-		"ghcr.io/actions/actions-runner:latest":     false,
-		"ghcr.io/actions/actions-runner":            false,
+		digestImage:                      true,
+		tagImage:                         false,
+		"ghcr.io/actions/actions-runner": false,
 		"ghcr.io/actions/actions-runner@sha256:xyz": false,
 		"ghcr.io/actions/actions-runner@sha512:0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000": false,
 	}
@@ -202,18 +233,25 @@ func TestValidateDockerHost(t *testing.T) {
 }
 
 func TestSanitisedOmitsSecrets(t *testing.T) {
-	cfg, err := Load(validEnv(t))
+	env := validEnv(t)
+	cfg, err := Load(env)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sanitised := cfg.Sanitised()
-	for key, value := range sanitised {
-		if strings.Contains(strings.ToLower(key), "private_key") || strings.Contains(strings.ToLower(key), "token") && key != "pat_auth_enabled" {
-			t.Errorf("sanitised output contains secret key %q", key)
-		}
-		_ = value
+	keyData, err := os.ReadFile(env["GITHUB_APP_PRIVATE_KEY_FILE"])
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := sanitised["github_app_private_key"]; ok {
-		t.Error("private key path present in sanitised output; expected only non-secret fields")
+	out, err := json.Marshal(cfg.Sanitised())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(keyData)), "\n") {
+		if strings.Contains(string(out), line) {
+			t.Fatalf("sanitised output contains private key material %q", line)
+		}
+	}
+	if !strings.Contains(string(out), `"source":"environment"`) || !strings.Contains(string(out), `"id":"default"`) {
+		t.Fatalf("sanitised output lacks the effective legacy scale set: %s", out)
 	}
 }

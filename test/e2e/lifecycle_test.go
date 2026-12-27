@@ -209,7 +209,7 @@ func TestRestartWithWarmIdleRunnerScalesToZero(t *testing.T) {
 	}
 
 	h.stopController()
-	h.cfg.MinIdleRunners = 0 // no demand after the restart
+	h.cfg.ScaleSets[0].MinIdleRunners = 0 // no demand after the restart
 	smp := h.startSampler(2 * time.Second)
 	h.startController()
 

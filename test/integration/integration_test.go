@@ -58,27 +58,24 @@ func testEnv(t *testing.T) (*config.Config, string) {
 		ensureFixtureImage(t, host)
 	}
 	cfg := &config.Config{
-		ControllerInst:            "integration-test",
-		ScaleSetName:              "integration",
-		MaxRunners:                2,
-		MinIdleRunners:            0,
-		MaxConcurrentP:            2,
-		RunnerImage:               image,
-		DockerHost:                host,
-		RequireRootlessDocker:     true,
-		RequireRunnerImageDigest:  false,
-		RunnerResourceLimitMode:   config.LimitModeAggregate,
-		RunnerIdleTimeout:         time.Minute,
-		RunnerMaxLifetime:         time.Hour,
-		RunnerRegistrationTimeout: time.Minute,
-		ShutdownTimeout:           10 * time.Second,
-		LogLevel:                  "info",
-		LogFormat:                 "json",
+		ControllerInst:           "integration-test",
+		RunnerImage:              image,
+		DockerHost:               host,
+		RequireRootlessDocker:    true,
+		RequireRunnerImageDigest: false,
+		RunnerResourceLimitMode:  config.LimitModeAggregate,
+		ShutdownTimeout:          10 * time.Second,
+		LogLevel:                 "info",
+		LogFormat:                "json",
 	}
 	return cfg, image
 }
 
-func newProvisioner(t *testing.T, cfg *config.Config) *docker.Provisioner {
+// integrationOwner is the scale set identity of the single-scale-set tests.
+var integrationOwner = docker.Owner{LocalID: "integration", GitHubURL: "https://github.com/integration/test"}
+
+// newDaemon connects the shared provisioner to the daemon under test.
+func newDaemon(t *testing.T, cfg *config.Config) *docker.Provisioner {
 	t.Helper()
 	ctx := context.Background()
 	registry := security.NewSecretRegistry()
@@ -91,6 +88,13 @@ func newProvisioner(t *testing.T, cfg *config.Config) *docker.Provisioner {
 	}
 	t.Cleanup(p.Close)
 	return p
+}
+
+// newProvisioner returns the scale set view used by the single-scale-set
+// tests.
+func newProvisioner(t *testing.T, cfg *config.Config) *docker.ScaleSetProvisioner {
+	t.Helper()
+	return newDaemon(t, cfg).ForScaleSet(integrationOwner)
 }
 
 func TestContainerCreationAndRemoval(t *testing.T) {
@@ -148,6 +152,9 @@ func TestManagedContainersAreLabelled(t *testing.T) {
 			}
 			if s.Labels[docker.LabelInstance] != cfg.ControllerInst {
 				t.Error("instance label missing")
+			}
+			if s.Labels[docker.LabelLocalID] != integrationOwner.LocalID || s.Labels[docker.LabelGitHubURL] != integrationOwner.GitHubURL {
+				t.Errorf("scale set ownership labels missing: %v", s.Labels)
 			}
 		}
 	}
@@ -258,11 +265,12 @@ func TestStrictModeResourceLimits(t *testing.T) {
 	assertNoProbeLeft()
 	t.Log("RESULT: daemon enforces per-runner limits; strict mode verified them inside the probe container")
 
-	id, err := p.CreateRunner(ctx, "integration-runner-strict", "jit", "job-strict")
+	v := p.ForScaleSet(integrationOwner)
+	id, err := v.CreateRunner(ctx, "integration-runner-strict", "jit", "job-strict")
 	if err != nil {
 		t.Fatalf("CreateRunner: %v", err)
 	}
-	t.Cleanup(func() { _ = p.Remove(context.WithoutCancel(ctx), id) })
+	t.Cleanup(func() { _ = v.Remove(context.WithoutCancel(ctx), id) })
 	insp, err := cl.ContainerInspect(ctx, id)
 	if err != nil {
 		t.Fatal(err)

@@ -8,7 +8,10 @@ coverage.out
 .env
 .env.*
 !.env.example
-secrets/
+# Deployment configuration copied from config.example.yaml
+examples/*/config.yaml
+**/secrets/*
+!examples/multi-scale-set/secrets/.gitkeep
 *.pem
 *.key
 

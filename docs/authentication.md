@@ -70,6 +70,21 @@ More advanced signing providers (KMS/HSM-backed JWT signing) can be added
 via the SDK's `NewClientWithJWTProvider` if justified; they are not
 implemented here.
 
+## Authentication profiles (multiple scale sets)
+
+With `CONFIG_FILE`, GitHub App credentials are named profiles under
+`authentication:` and each scale set references one (directly or through
+`defaults.authentication`). One App installation with access to several
+repositories serves all of their scale sets; separate organisations or trust
+boundaries use separate profiles (and, ideally, separate Apps). Each profile
+is bound to one GitHub host: using a profile for scale sets on different
+hosts is rejected. Every scale set gets its own scoped Scale Set client;
+installation-token caches are shared only between scale sets with the same
+API endpoint, App and installation. Every key file needs its own read-only
+mount and must be readable by uid 1000 only. Permissions are the same as
+above. PAT authentication is not available in file mode. See
+[multi-scale-set.md](multi-scale-set.md#authentication-profiles).
+
 ## PAT authentication (opt-in, discouraged)
 
 Personal access token authentication is **disabled by default**. To enable:

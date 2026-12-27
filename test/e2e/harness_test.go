@@ -63,8 +63,13 @@ type harnessOptions struct {
 
 // harness runs the real controller in-process against the dedicated test
 // installation and the rootless daemon at E2E_DOCKER_HOST, wired exactly
-// like cmd/github-runner-autoscaler (state.Open, security registry,
-// docker.NewProvisioner, gh.New, controller.New, Run).
+// like cmd/github-runner-autoscaler (instance lock, state.Open, security
+// registry, docker.NewProvisioner, one scoped GitHub client and provisioner
+// view per scale set, controller.NewManager, Run).
+//
+// A harness manages one or more scale sets. The fields scaleSetName, api,
+// admin and scaleSetID describe the first (primary) scale set, which is the
+// only one in single-scale-set (legacy environment mode) tests.
 type harness struct {
 	t            *testing.T
 	s            e2eSettings
@@ -75,22 +80,51 @@ type harness struct {
 	stateDir     string
 	docker       *client.Client // test-side Docker client (inspection, exec, fault injection)
 	admin        *gh.Client     // test-side GitHub client (runner status assertions, cleanup)
+	scaleSets    []*harnessScaleSet
 
 	mu         sync.Mutex
-	runIDs     []int64
+	runIDs     []runRef
 	scaleSetID int
 	ctrl       *runningController
 }
 
+// harnessScaleSet is one scale set managed by the controller under test.
+type harnessScaleSet struct {
+	id    string // local scale set ID
+	name  string // remote scale set name and only label
+	url   string
+	api   *actionsAPI // workflow API of the scale set's repository
+	admin *gh.Client  // test-side client scoped to the scale set
+	// expectHealthy is false for a scale set that is deliberately broken.
+	expectHealthy bool
+
+	mu       sync.Mutex
+	remoteID int
+}
+
+func (s *harnessScaleSet) remote() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.remoteID
+}
+
+// runRef identifies a dispatched run in its repository.
+type runRef struct {
+	api *actionsAPI
+	id  int64
+}
+
 // runningController is one in-process controller instance.
 type runningController struct {
-	ctrl   *controller.Controller
-	store  *state.Store
-	prov   *docker.Provisioner
-	cancel context.CancelFunc
-	exited chan struct{}
-	err    error // valid once exited is closed
-	logw   *testLogWriter
+	mgr     *controller.Manager
+	ctrl    *controller.Controller // primary scale set
+	store   *state.Store
+	prov    *docker.Provisioner
+	release func()
+	cancel  context.CancelFunc
+	exited  chan struct{}
+	err     error // valid once exited is closed
+	logw    *testLogWriter
 }
 
 // dispatched identifies one dispatched workflow run.
@@ -98,6 +132,7 @@ type dispatched struct {
 	Marker  string
 	RunID   int64
 	HTMLURL string
+	api     *actionsAPI // workflow API of the run's repository
 }
 
 // newHarness validates prerequisites (skipping when the suite is not opted
@@ -162,30 +197,53 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 		t.Fatalf("%s=%s: Docker daemon not reachable: %v", envDockerHost, s.DockerHost, err)
 	}
 
-	adminRegistry := security.NewSecretRegistry()
-	adminRegistry.Add(s.Token)
-	admin, err := gh.New(context.Background(), cfg, adminRegistry)
-	if err != nil {
-		_ = dcli.Close()
-		t.Fatalf("cannot create GitHub Scale Set client for the test installation: %v", err)
-	}
-
 	h := &harness{
-		t:            t,
-		s:            s,
-		api:          newActionsAPI(s),
-		cfg:          cfg,
-		scaleSetName: name,
-		instance:     instance,
-		stateDir:     stateDir,
-		docker:       dcli,
-		admin:        admin,
+		t:        t,
+		s:        s,
+		cfg:      cfg,
+		instance: instance,
+		stateDir: stateDir,
+		docker:   dcli,
 	}
+	h.addScaleSets(map[string]*actionsAPI{cfg.ScaleSets[0].ID: newActionsAPI(s)}, nil)
 	// Registered after t.TempDir, so it runs first (LIFO): the controller is
 	// stopped before its state directory is removed.
 	t.Cleanup(h.cleanup)
 	t.Logf("E2E harness: scale set %q, instance %q, repository %s/%s", name, instance, s.Owner, s.Repo)
 	return h
+}
+
+// addScaleSets creates the test-side GitHub client and workflow API of every
+// configured scale set. broken lists scale sets expected to stay unhealthy.
+func (h *harness) addScaleSets(apis map[string]*actionsAPI, broken map[string]bool) {
+	t := h.t
+	adminRegistry := security.NewSecretRegistry()
+	adminRegistry.Add(h.s.Token)
+	factory := gh.NewFactory(h.instance, adminRegistry)
+	for _, ss := range h.cfg.ScaleSets {
+		admin, err := factory.Client(h.cfg, ss)
+		if err != nil {
+			_ = h.docker.Close()
+			t.Fatalf("cannot create GitHub Scale Set client for scale set %q: %v", ss.ID, err)
+		}
+		h.scaleSets = append(h.scaleSets, &harnessScaleSet{
+			id: ss.ID, name: ss.Name, url: ss.Scope.URL, api: apis[ss.ID], admin: admin,
+			expectHealthy: !broken[ss.ID],
+		})
+	}
+	primary := h.scaleSets[0]
+	h.scaleSetName, h.api, h.admin = primary.name, primary.api, primary.admin
+}
+
+// scaleSet returns the harness scale set with the given local ID.
+func (h *harness) scaleSet(id string) *harnessScaleSet {
+	for _, s := range h.scaleSets {
+		if s.id == id {
+			return s
+		}
+	}
+	h.t.Fatalf("harness: unknown scale set %q", id)
+	return nil
 }
 
 // startController starts a controller with the harness configuration and
@@ -205,66 +263,111 @@ func (h *harness) startController() *runningController {
 	registry := security.NewSecretRegistry()
 	// Mirrors main.go; the token is registered as well so it can never
 	// appear in controller logs.
-	registry.Add(h.cfg.GitHubAppPrivateKey, h.cfg.PersonalAccessToken, h.s.Token)
+	registry.Add(h.cfg.SecretFiles()...)
+	registry.Add(h.s.Token)
 	logw := &testLogWriter{t: t}
 	logger := security.NewLogger(logw, registry, h.cfg.LogFormat, security.Level(h.cfg.LogLevel))
 
+	release, err := state.AcquireInstanceLock(h.cfg.StateDir)
+	if err != nil {
+		t.Fatalf("state.AcquireInstanceLock: %v", err)
+	}
 	store, err := state.Open(h.cfg.StateDir, h.cfg.ControllerInst)
 	if err != nil {
+		release()
 		t.Fatalf("state.Open: %v", err)
-	}
-	ghClient, err := gh.New(context.Background(), h.cfg, registry)
-	if err != nil {
-		t.Fatalf("gh.New: %v", err)
 	}
 	preflightCtx, cancelPreflight := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancelPreflight()
 	prov, err := docker.NewProvisioner(preflightCtx, h.cfg, registry, logger)
 	if err != nil {
+		release()
 		t.Fatalf("docker.NewProvisioner (rootless daemon preflight at %s): %v", h.cfg.DockerHost, err)
 	}
-	ctrl := controller.New(h.cfg, ghClient, prov, store, registry, logger, telemetry.New())
+	factory := gh.NewFactory(h.cfg.ControllerInst, registry)
+	deps := controller.Deps{Config: h.cfg, Daemon: prov, Store: store, Registry: registry, Logger: logger, Metrics: telemetry.New()}
+	for _, ss := range h.cfg.ScaleSets {
+		client, err := factory.Client(h.cfg, ss)
+		if err != nil {
+			release()
+			t.Fatalf("GitHub client for scale set %q: %v", ss.ID, err)
+		}
+		view := prov.ForScaleSet(docker.Owner{LocalID: ss.ID, GitHubURL: ss.Scope.Key(), AdoptLegacy: ss.AdoptLegacyRunners})
+		deps.ScaleSets = append(deps.ScaleSets, controller.ScaleSetDeps{Config: ss, GitHub: client, Provisioner: view})
+	}
+	mgr, err := controller.NewManager(deps)
+	if err != nil {
+		release()
+		t.Fatalf("controller.NewManager: %v", err)
+	}
+	primary, _ := mgr.ScaleSet(h.scaleSets[0].id)
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	rc := &runningController{
-		ctrl:   ctrl,
-		store:  store,
-		prov:   prov,
-		cancel: cancel,
-		exited: make(chan struct{}),
-		logw:   logw,
+		mgr:     mgr,
+		ctrl:    primary,
+		store:   store,
+		prov:    prov,
+		release: release,
+		cancel:  cancel,
+		exited:  make(chan struct{}),
+		logw:    logw,
 	}
 	go func() {
-		rc.err = ctrl.Run(runCtx)
+		rc.err = mgr.Run(runCtx)
 		close(rc.exited)
 	}()
 	h.mu.Lock()
 	h.ctrl = rc
 	h.mu.Unlock()
 
+	// Ready: startup recovery completed and every scale set expected to be
+	// healthy resolved its remote scale set and polls its session (scale
+	// sets connect asynchronously and independently).
+	ready := func() bool {
+		if !mgr.Ready() {
+			return false
+		}
+		health := mgr.ScaleSetHealth()
+		for _, s := range h.scaleSets {
+			if s.expectHealthy && !health[s.id].Healthy() {
+				return false
+			}
+		}
+		return true
+	}
 	deadline := time.NewTimer(readyTimeout)
 	defer deadline.Stop()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	for !ctrl.Ready() {
+	for !ready() {
 		select {
 		case <-rc.exited:
 			h.mu.Lock()
 			h.ctrl = nil
 			h.mu.Unlock()
 			prov.Close()
+			release()
 			logw.close()
 			t.Fatalf("controller exited before becoming ready: %v", rc.err)
 		case <-deadline.C:
 			h.stopController()
-			t.Fatalf("controller not ready after %s", readyTimeout)
+			t.Fatalf("controller not ready after %s (scale set health %+v)", readyTimeout, mgr.ScaleSetHealth())
 		case <-tick.C:
 		}
 	}
+	for _, s := range h.scaleSets {
+		c, _ := mgr.ScaleSet(s.id)
+		if id := c.ScaleSetID(); id != 0 {
+			s.mu.Lock()
+			s.remoteID = id
+			s.mu.Unlock()
+		}
+		t.Logf("controller ready: scale set %q (%s) remote ID %d", s.id, s.name, c.ScaleSetID())
+	}
 	h.mu.Lock()
-	h.scaleSetID = ctrl.ScaleSetID()
+	h.scaleSetID = primary.ScaleSetID()
 	h.mu.Unlock()
-	t.Logf("controller ready: scale set ID %d", ctrl.ScaleSetID())
 	return rc
 }
 
@@ -292,6 +395,7 @@ func (h *harness) stopController() {
 		t.Errorf("controller did not stop within %s", wait)
 	}
 	rc.prov.Close()
+	rc.release()
 	rc.logw.close()
 }
 
@@ -312,8 +416,15 @@ func (h *harness) controllerFailure() error {
 }
 
 // trackedRunners returns the controller's persisted, non-failed runner
-// records. Failed records hold neither a container nor capacity.
+// records of the primary scale set. Failed records hold neither a container
+// nor capacity.
 func (h *harness) trackedRunners() []state.RunnerRecord {
+	return h.trackedRunnersOf(h.scaleSets[0].id)
+}
+
+// trackedRunnersOf returns the persisted, non-failed runner records of one
+// scale set.
+func (h *harness) trackedRunnersOf(id string) []state.RunnerRecord {
 	h.mu.Lock()
 	rc := h.ctrl
 	h.mu.Unlock()
@@ -321,7 +432,7 @@ func (h *harness) trackedRunners() []state.RunnerRecord {
 		return nil
 	}
 	var out []state.RunnerRecord
-	for _, r := range rc.store.Runners() {
+	for _, r := range rc.store.ScaleSet(id).Runners() {
 		if r.Phase != state.PhaseFailed {
 			out = append(out, r)
 		}
@@ -371,9 +482,16 @@ func (h *harness) waitFor(timeout, interval time.Duration, what string, fn func(
 }
 
 // dispatch triggers examples/workflows/e2e-job.yaml (installed in the test
-// repository) targeting this harness's scale set and returns the run found
-// by its unique marker.
+// repository) targeting the primary scale set and returns the run found by
+// its unique marker.
 func (h *harness) dispatch(sleepSeconds int) dispatched {
+	h.t.Helper()
+	return h.dispatchTo(h.scaleSets[0], sleepSeconds)
+}
+
+// dispatchTo triggers the E2E job workflow in the scale set's repository,
+// targeting that scale set's label.
+func (h *harness) dispatchTo(ss *harnessScaleSet, sleepSeconds int) dispatched {
 	t := h.t
 	t.Helper()
 	marker := "m" + randomHex(8)
@@ -381,20 +499,21 @@ func (h *harness) dispatch(sleepSeconds int) dispatched {
 	// guarantees correctness even with a wide window.
 	since := time.Now().Add(-5 * time.Minute)
 	inputs := map[string]string{
-		"runner_label":  h.scaleSetName,
+		"runner_label":  ss.name,
 		"marker":        marker,
 		"sleep_seconds": strconv.Itoa(sleepSeconds),
 	}
+	api := ss.api
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := h.api.dispatchWorkflow(ctx, h.s.WorkflowFile, h.s.WorkflowRef, inputs); err != nil {
+	if err := api.dispatchWorkflow(ctx, h.s.WorkflowFile, h.s.WorkflowRef, inputs); err != nil {
 		t.Fatalf("workflow dispatch failed (is %s present on ref %q of %s/%s, and does %s have actions:write?): %v",
-			h.s.WorkflowFile, h.s.WorkflowRef, h.s.Owner, h.s.Repo, envGitHubToken, err)
+			h.s.WorkflowFile, h.s.WorkflowRef, api.owner, api.repo, envGitHubToken, err)
 	}
 
 	var run *workflowRun
 	err := h.waitFor(findRunTimeout, pollInterval, "workflow run with marker "+marker, func(ctx context.Context) (bool, error) {
-		runs, err := h.api.listDispatchRuns(ctx, h.s.WorkflowFile, since)
+		runs, err := api.listDispatchRuns(ctx, h.s.WorkflowFile, since)
 		if err != nil {
 			return false, err
 		}
@@ -409,17 +528,17 @@ func (h *harness) dispatch(sleepSeconds int) dispatched {
 		t.Fatalf("dispatched workflow run not found: %v", err)
 	}
 	h.mu.Lock()
-	h.runIDs = append(h.runIDs, run.ID)
+	h.runIDs = append(h.runIDs, runRef{api: api, id: run.ID})
 	h.mu.Unlock()
-	t.Logf("dispatched run %d (%s) marker=%s sleep=%ds", run.ID, run.HTMLURL, marker, sleepSeconds)
-	return dispatched{Marker: marker, RunID: run.ID, HTMLURL: run.HTMLURL}
+	t.Logf("dispatched run %d (%s) to scale set %q marker=%s sleep=%ds", run.ID, run.HTMLURL, ss.id, marker, sleepSeconds)
+	return dispatched{Marker: marker, RunID: run.ID, HTMLURL: run.HTMLURL, api: api}
 }
 
 // waitRunCompleted waits until the run reaches status "completed".
 func (h *harness) waitRunCompleted(d dispatched, timeout time.Duration) (*workflowRun, error) {
 	var run *workflowRun
 	err := h.waitFor(timeout, 10*time.Second, fmt.Sprintf("run %d to complete", d.RunID), func(ctx context.Context) (bool, error) {
-		r, err := h.api.getRun(ctx, d.RunID)
+		r, err := d.api.getRun(ctx, d.RunID)
 		if err != nil {
 			return false, err
 		}
@@ -448,7 +567,7 @@ func (h *harness) requireRunConclusion(d dispatched, timeout time.Duration, want
 func (h *harness) waitJobActive(d dispatched, timeout time.Duration) (*workflowJob, error) {
 	var job *workflowJob
 	err := h.waitFor(timeout, pollInterval, fmt.Sprintf("a job of run %d to be in progress on a runner", d.RunID), func(ctx context.Context) (bool, error) {
-		jobs, err := h.api.listJobs(ctx, d.RunID)
+		jobs, err := d.api.listJobs(ctx, d.RunID)
 		if err != nil {
 			return false, err
 		}
@@ -456,7 +575,7 @@ func (h *harness) waitJobActive(d dispatched, timeout time.Duration) (*workflowJ
 			job = j
 			return true, nil
 		}
-		run, err := h.api.getRun(ctx, d.RunID)
+		run, err := d.api.getRun(ctx, d.RunID)
 		if err != nil {
 			return false, err
 		}
@@ -474,7 +593,7 @@ func (h *harness) runJobs(d dispatched) []workflowJob {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	jobs, err := h.api.listJobs(ctx, d.RunID)
+	jobs, err := d.api.listJobs(ctx, d.RunID)
 	if err != nil {
 		t.Fatalf("listing jobs of run %d: %v", d.RunID, err)
 	}
@@ -561,10 +680,11 @@ func (h *harness) cleanup() {
 	defer cancel()
 
 	h.mu.Lock()
-	runIDs := append([]int64(nil), h.runIDs...)
+	runIDs := append([]runRef(nil), h.runIDs...)
 	h.mu.Unlock()
-	for _, id := range runIDs {
-		run, err := h.api.getRun(ctx, id)
+	for _, ref := range runIDs {
+		id := ref.id
+		run, err := ref.api.getRun(ctx, id)
 		if err != nil {
 			t.Logf("cleanup: cannot read run %d: %v", id, err)
 			continue
@@ -572,7 +692,7 @@ func (h *harness) cleanup() {
 		if run.Status == statusCompleted {
 			continue
 		}
-		if err := h.api.cancelRun(ctx, id); err != nil && !errors.Is(err, errRunNotCancellable) {
+		if err := ref.api.cancelRun(ctx, id); err != nil && !errors.Is(err, errRunNotCancellable) {
 			t.Errorf("cleanup: cancelling run %d (%s): %v", id, run.HTMLURL, err)
 		} else {
 			t.Logf("cleanup: cancelled unfinished run %d", id)
@@ -581,14 +701,18 @@ func (h *harness) cleanup() {
 
 	h.stopController()
 
-	var runnerNames []string
+	runnerNames := map[string][]string{} // local scale set ID -> runner names
 	leftovers, err := h.managedContainers(ctx)
 	if err != nil {
 		t.Errorf("cleanup: listing managed containers for instance %q: %v", h.instance, err)
 	}
 	for _, c := range leftovers {
 		if n := c.Labels[docker.LabelRunner]; n != "" {
-			runnerNames = append(runnerNames, n)
+			local := c.Labels[docker.LabelLocalID]
+			if local == "" {
+				local = config.LegacyScaleSetID
+			}
+			runnerNames[local] = append(runnerNames[local], n)
 		}
 		if err := h.docker.ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
 			t.Errorf("cleanup: removing leftover container %s: %v", shortID(c.ID), err)
@@ -597,50 +721,58 @@ func (h *harness) cleanup() {
 		}
 	}
 
-	h.mu.Lock()
-	id := h.scaleSetID
-	h.mu.Unlock()
-	if id == 0 {
-		id = h.lookupScaleSetID(ctx)
-	}
-	if id != 0 {
-		for _, name := range runnerNames {
-			ref, err := h.admin.Inner().GetRunnerByName(ctx, name)
+	for _, ss := range h.scaleSets {
+		if !ss.expectHealthy {
+			continue // never registered: its credentials are deliberately broken
+		}
+		id := ss.remote()
+		if id == 0 {
+			id = h.lookupScaleSetID(ctx, ss)
+		}
+		if id == 0 {
+			continue
+		}
+		for _, name := range runnerNames[ss.id] {
+			ref, err := ss.admin.Inner().GetRunnerByName(ctx, name)
 			if err != nil || ref == nil || ref.RunnerScaleSetID != id {
 				continue
 			}
-			if err := h.admin.Inner().RemoveRunner(ctx, int64(ref.ID)); err != nil {
+			if err := ss.admin.Inner().RemoveRunner(ctx, int64(ref.ID)); err != nil {
 				t.Logf("cleanup: deregistering runner %q: %v", name, err)
 			}
 		}
-		if err := h.admin.Inner().DeleteRunnerScaleSet(ctx, id); err != nil {
-			t.Errorf("cleanup: deleting test scale set %q (ID %d): %v", h.scaleSetName, id, err)
+		if err := ss.admin.Inner().DeleteRunnerScaleSet(ctx, id); err != nil {
+			t.Errorf("cleanup: deleting test scale set %q (ID %d): %v", ss.name, id, err)
 		} else {
-			t.Logf("cleanup: deleted test scale set %q (ID %d)", h.scaleSetName, id)
+			t.Logf("cleanup: deleted test scale set %q (ID %d)", ss.name, id)
 		}
 	}
 	_ = h.docker.Close()
 }
 
-// lookupScaleSetID finds the test scale set by name when the controller
-// never reported it (for example a failed startup after registration).
-func (h *harness) lookupScaleSetID(ctx context.Context) int {
-	group, err := h.admin.Inner().GetRunnerGroupByName(ctx, h.cfg.RunnerGroup)
-	if err != nil || group == nil {
-		h.t.Logf("cleanup: cannot resolve runner group %q: %v", h.cfg.RunnerGroup, err)
+// lookupScaleSetID finds a test scale set by name when the controller never
+// reported it (for example a failed startup after registration).
+func (h *harness) lookupScaleSetID(ctx context.Context, ss *harnessScaleSet) int {
+	group := "Default"
+	if c, ok := h.cfg.ScaleSet(ss.id); ok {
+		group = c.RunnerGroup
+	}
+	g, err := ss.admin.Inner().GetRunnerGroupByName(ctx, group)
+	if err != nil || g == nil {
+		h.t.Logf("cleanup: cannot resolve runner group %q: %v", group, err)
 		return 0
 	}
-	ss, err := h.admin.Inner().GetRunnerScaleSet(ctx, group.ID, h.scaleSetName)
+	found, err := ss.admin.Inner().GetRunnerScaleSet(ctx, g.ID, ss.name)
 	if err != nil {
 		if !errors.Is(err, scaleset.NotFoundError) {
-			h.t.Logf("cleanup: looking up scale set %q: %v", h.scaleSetName, err)
+			h.t.Logf("cleanup: looking up scale set %q: %v", ss.name, err)
 		}
 		return 0
 	}
-	if ss == nil {
+	if found == nil {
 		return 0
 	}
-	return ss.ID
+	return found.ID
 }
 
 // containerSampler polls the managed container set in the background and
@@ -652,6 +784,11 @@ type containerSampler struct {
 	errs    int
 	lastErr error
 	seen    map[string]string // runner name -> container ID
+	// Per local scale set ID (legacy containers count as "default"): the
+	// maximum concurrent container count, and the scale set of every
+	// runner name observed.
+	maxBy  map[string]int
+	seenBy map[string]string
 
 	stopOnce sync.Once
 	stop     chan struct{}
@@ -659,7 +796,7 @@ type containerSampler struct {
 }
 
 func (h *harness) startSampler(interval time.Duration) *containerSampler {
-	s := &containerSampler{seen: map[string]string{}, stop: make(chan struct{}), done: make(chan struct{})}
+	s := &containerSampler{seen: map[string]string{}, maxBy: map[string]int{}, seenBy: map[string]string{}, stop: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(s.done)
 		tick := time.NewTicker(interval)
@@ -677,9 +814,21 @@ func (h *harness) startSampler(interval time.Duration) *containerSampler {
 				if len(list) > s.max {
 					s.max = len(list)
 				}
+				counts := map[string]int{}
 				for _, c := range list {
+					local := c.Labels[docker.LabelLocalID]
+					if local == "" {
+						local = config.LegacyScaleSetID
+					}
+					counts[local]++
 					if n := c.Labels[docker.LabelRunner]; n != "" {
 						s.seen[n] = c.ID
+						s.seenBy[n] = local
+					}
+				}
+				for local, n := range counts {
+					if n > s.maxBy[local] {
+						s.maxBy[local] = n
 					}
 				}
 			}
@@ -698,6 +847,21 @@ func (h *harness) startSampler(interval time.Duration) *containerSampler {
 func (s *containerSampler) Stop() {
 	s.stopOnce.Do(func() { close(s.stop) })
 	<-s.done
+}
+
+// byScaleSet returns the maximum concurrent container count per local scale
+// set ID and the scale set of every runner name observed.
+func (s *containerSampler) byScaleSet() (maxBy map[string]int, seenBy map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maxBy, seenBy = map[string]int{}, map[string]string{}
+	for k, v := range s.maxBy {
+		maxBy[k] = v
+	}
+	for k, v := range s.seenBy {
+		seenBy[k] = v
+	}
+	return maxBy, seenBy
 }
 
 func (s *containerSampler) snapshot() (maxCount, samples, errs int, seen map[string]string, lastErr error) {

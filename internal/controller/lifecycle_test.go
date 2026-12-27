@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/actions/scaleset"
-	"github.com/actions/scaleset/listener"
 	"github.com/docker/docker/api/types/container"
 	gh "github.com/xmrflipflop/github-runner-autoscaler/internal/github"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/reconcile"
@@ -25,7 +24,7 @@ import (
 // two more containers (four physical runners against a limit of two).
 func TestRecoveredUnknownContainersHoldCapacity(t *testing.T) {
 	c, fake := testController(t)
-	c.cfg.MaxRunners = 2
+	setMaxRunners(c, 2)
 	c.tracker = reconcile.NewTracker(reconcile.CapacityPolicy{MaxRunners: 2}, c.cfg.RunnerResourceLimitMode)
 	// Started long ago (beyond the idle timeout): their state is ambiguous.
 	fake.startedAt = time.Now().Add(-time.Hour)
@@ -48,7 +47,7 @@ func TestRecoveredUnknownContainersHoldCapacity(t *testing.T) {
 	if err := c.handleMessage(ctx, msg); err != nil {
 		t.Fatal(err)
 	}
-	c.tick(ctx)
+	c.mgr.tick(ctx)
 
 	if n := fake.createdCount(); n != 0 {
 		t.Fatalf("MAX_RUNNERS=2 is already filled by two unknown containers, but %d runners were created", n)
@@ -151,7 +150,7 @@ func TestStartFailureRetainsContainerID(t *testing.T) {
 	// Removal keeps failing: reconciliation retries on its bounded schedule
 	// and the record stays.
 	c.cleanupRetry[name] = retryState{attempts: 1, next: time.Time{}}
-	c.tick(ctx)
+	c.mgr.tick(ctx)
 	if _, ok := c.tracker.Get(name); !ok {
 		t.Fatal("record dropped although removal was never confirmed")
 	}
@@ -178,7 +177,7 @@ func TestStartFailureRetainsContainerID(t *testing.T) {
 func TestAmbiguousCreateRecoveredThroughLabels(t *testing.T) {
 	const ambiguousID = "cid-ambiguous"
 	c, fake := testController(t)
-	c.cfg.MaxRunners = 1
+	setMaxRunners(c, 1)
 	c.tracker = reconcile.NewTracker(reconcile.CapacityPolicy{MaxRunners: 1}, c.cfg.RunnerResourceLimitMode)
 	fake.createErr = errors.New("context deadline exceeded")
 
@@ -249,7 +248,7 @@ func TestTickRetriesProvisioningWithoutNewMessages(t *testing.T) {
 	c.mu.Lock()
 	c.lastProvisionFailure = time.Now().Add(-time.Hour)
 	c.mu.Unlock()
-	c.tick(ctx)
+	c.mgr.tick(ctx)
 	if fake.createdCount() != 1 {
 		t.Fatalf("tick must retry provisioning from the last statistics, created = %d", fake.createdCount())
 	}
@@ -282,7 +281,7 @@ func TestTickRetriesCleanupOfRunningContainer(t *testing.T) {
 	if err := c.tracker.Recover("runner-c", "cid-c", reconcile.PhaseCleaning, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	c.tick(context.Background())
+	c.mgr.tick(context.Background())
 	if fake.removedCount() != 1 {
 		t.Fatalf("running container in cleaning must be removed, removed = %v", fake.removed)
 	}
@@ -310,54 +309,46 @@ func TestDrainRetainsUnconfirmedCleanup(t *testing.T) {
 	}
 }
 
-// scriptedListener stands in for listener.Listener: it delivers messages
-// sequentially (the listener never calls Scale concurrently) and then
-// returns.
-type scriptedListener struct {
-	run func(ctx context.Context, s listener.Scaler) error
-}
-
-func (l scriptedListener) Run(ctx context.Context, s listener.Scaler) error { return l.run(ctx, s) }
-
 // TestServeSerialisesConcurrentWork drives the real production goroutines
-// (serve, the event loop with fast reconciliation ticks, and a listener
-// goroutine) while the environment changes underneath: containers crash,
-// jobs start and complete and demand fluctuates. Run under -race it proves
-// no tracker state is shared unsafely, and it asserts MAX_RUNNERS is never
-// exceeded by physically existing containers.
+// (serve, the event loop with fast reconciliation ticks, the session
+// supervisor and the real upstream listener over a scripted session) while
+// the environment changes underneath: containers crash, jobs start and
+// complete and demand fluctuates. Run under -race it proves no tracker state
+// is shared unsafely, and it asserts MAX_RUNNERS is never exceeded by
+// physically existing containers.
 func TestServeSerialisesConcurrentWork(t *testing.T) {
 	c, fake := testController(t)
 	fake.live = true
-	c.reconcileInterval = time.Millisecond
+	c.mgr.reconcileInterval = time.Millisecond
 
 	var crashes atomic.Int32
-	l := scriptedListener{run: func(ctx context.Context, s listener.Scaler) error {
-		rng := rand.New(rand.NewSource(1)) //nolint:gosec // deterministic test data
-		for i := range 300 {
-			msg := &scaleset.RunnerScaleSetMessage{
-				MessageID:  i,
-				Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: rng.Intn(6)},
-			}
-			fake.mu.Lock()
-			for name, id := range fake.created {
-				if _, alive := fake.containers[id]; !alive {
-					continue
-				}
-				switch rng.Intn(4) {
-				case 0:
-					msg.JobStartedMessages = append(msg.JobStartedMessages, &scaleset.JobStarted{RunnerName: name, JobID: "job-" + name})
-				case 1:
-					msg.JobCompletedMessages = append(msg.JobCompletedMessages, &scaleset.JobCompleted{RunnerName: name, JobID: "job-" + name})
-				}
-			}
-			fake.mu.Unlock()
-			if err := s.Scale(ctx, msg); err != nil {
-				return err
-			}
-			time.Sleep(100 * time.Microsecond)
+	rng := rand.New(rand.NewSource(1)) //nolint:gosec // deterministic test data
+	i := 0
+	session := newFakeSession(func(context.Context, int, int) (*scaleset.RunnerScaleSetMessage, error) {
+		if i >= 300 {
+			return nil, errScriptDone
 		}
-		return nil
-	}}
+		msg := &scaleset.RunnerScaleSetMessage{
+			MessageID:  i,
+			Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: rng.Intn(6)},
+		}
+		i++
+		fake.mu.Lock()
+		for name, id := range fake.created {
+			if _, alive := fake.containers[id]; !alive {
+				continue
+			}
+			switch rng.Intn(4) {
+			case 0:
+				msg.JobStartedMessages = append(msg.JobStartedMessages, &scaleset.JobStarted{RunnerName: name, JobMessageBase: scaleset.JobMessageBase{JobID: "job-" + name}})
+			case 1:
+				msg.JobCompletedMessages = append(msg.JobCompletedMessages, &scaleset.JobCompleted{RunnerName: name, JobMessageBase: scaleset.JobMessageBase{JobID: "job-" + name}})
+			}
+		}
+		fake.mu.Unlock()
+		time.Sleep(100 * time.Microsecond)
+		return msg, nil
+	})
 
 	// Environment chaos: containers crash behind the controller's back while
 	// health-style readers poll the controller concurrently.
@@ -384,14 +375,14 @@ func TestServeSerialisesConcurrentWork(t *testing.T) {
 				crashes.Add(1)
 			}
 			_ = c.LastReconciliation()
-			_ = c.Ready()
+			_ = c.mgr.Ready()
+			_ = c.mgr.ReadinessDetails()
+			_ = c.mgr.ScaleSetHealth()
 			time.Sleep(200 * time.Microsecond)
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	err := c.serve(ctx, l)
+	err := serveWith(t, c.mgr, map[string]*fakeSession{c.ss.ID: session}, 30*time.Second)
 	close(stop)
 	wg.Wait()
 	if err != nil {
@@ -400,22 +391,23 @@ func TestServeSerialisesConcurrentWork(t *testing.T) {
 
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	if fake.maxLive > c.cfg.MaxRunners {
-		t.Fatalf("MAX_RUNNERS=%d exceeded: %d containers existed at once", c.cfg.MaxRunners, fake.maxLive)
+	if fake.maxLive > c.ss.MaxRunners {
+		t.Fatalf("MAX_RUNNERS=%d exceeded: %d containers existed at once", c.ss.MaxRunners, fake.maxLive)
 	}
 	if len(fake.created) == 0 || crashes.Load() == 0 {
 		t.Fatalf("test exercised nothing: created=%d crashes=%d", len(fake.created), crashes.Load())
+	}
+	if !session.closed {
+		t.Fatal("message session not closed on shutdown")
 	}
 }
 
 // TestServeJoinsEventLoopBeforeDrain verifies the reconciliation loop is
 // provably stopped before shutdown work begins: no reconciliation pass
-// (ListManaged) may run once drain has started removing runners. The
-// previous Run cancelled its reconcile goroutine only via defer, after drain
-// and the final state write.
+// (ListManaged) may run once drain has started removing runners.
 func TestServeJoinsEventLoopBeforeDrain(t *testing.T) {
 	c, fake := testController(t)
-	c.reconcileInterval = time.Millisecond
+	c.mgr.reconcileInterval = time.Millisecond
 	fake.removeDelay = 20 * time.Millisecond
 	fake.listResult = []container.Summary{
 		{ID: "cid-c", State: stateRunning, Labels: managedLabels("runner-c")},
@@ -427,11 +419,11 @@ func TestServeJoinsEventLoopBeforeDrain(t *testing.T) {
 	// drain performs it.
 	c.cleanupRetry["runner-c"] = retryState{attempts: 1, next: time.Now().Add(time.Hour)}
 
-	l := scriptedListener{run: func(context.Context, listener.Scaler) error {
+	session := newFakeSession(func(context.Context, int, int) (*scaleset.RunnerScaleSetMessage, error) {
 		time.Sleep(15 * time.Millisecond) // let several ticks run
-		return nil
-	}}
-	if err := c.serve(context.Background(), l); err != nil {
+		return nil, errScriptDone
+	})
+	if err := serveWith(t, c.mgr, map[string]*fakeSession{c.ss.ID: session}, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(10 * time.Millisecond)
@@ -464,8 +456,10 @@ func TestServeJoinsEventLoopBeforeDrain(t *testing.T) {
 // once the event loop has exited.
 func TestScaleAfterLoopStoppedFailsFast(t *testing.T) {
 	c, _ := testController(t)
-	l := scriptedListener{run: func(context.Context, listener.Scaler) error { return nil }}
-	if err := c.serve(context.Background(), l); err != nil {
+	session := newFakeSession(func(context.Context, int, int) (*scaleset.RunnerScaleSetMessage, error) {
+		return nil, errScriptDone
+	})
+	if err := serveWith(t, c.mgr, map[string]*fakeSession{c.ss.ID: session}, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Scale(context.Background(), nil); !errors.Is(err, errLoopStopped) {
@@ -599,7 +593,7 @@ func TestNotConnectedRunnerRemovedAndDeregistered(t *testing.T) {
 			if len(fake.removed) != 0 {
 				t.Fatalf("removed before the registration timeout: %v", fake.removed)
 			}
-			c.tracker.AgeNotReady(name, c.cfg.RunnerRegistrationTimeout+time.Minute)
+			c.tracker.AgeNotReady(name, c.ss.RegistrationTimeout+time.Minute)
 			c.reapExpired(context.Background())
 			if len(fake.removed) != 1 || fake.removed[0] != id {
 				t.Fatalf("removed = %v, want [%s]", fake.removed, id)
@@ -624,7 +618,7 @@ func TestLookupFailureNeverRemoves(t *testing.T) {
 	reg := &fakeRegistry{def: offline}
 	c.SetRunnerRegistry(reg)
 	name, id := provisionOne(t, c, fake)
-	c.tracker.AgeNotReady(name, c.cfg.RunnerRegistrationTimeout+time.Minute)
+	c.tracker.AgeNotReady(name, c.ss.RegistrationTimeout+time.Minute)
 
 	reg.mu.Lock()
 	reg.err = errors.New("github api unavailable")
@@ -667,7 +661,7 @@ func TestAPIOutageLongerThanRegistrationTimeout(t *testing.T) {
 	c.SetRunnerRegistry(reg)
 	ctx := context.Background()
 	name, id := provisionOne(t, c, fake) // first lookup: offline, window starts
-	timeout := c.cfg.RunnerRegistrationTimeout
+	timeout := c.ss.RegistrationTimeout
 
 	// The API goes down; reconciliation keeps trying during the outage.
 	reg.mu.Lock()
@@ -753,7 +747,7 @@ func TestNotReadyRemovalRequiresFreshObservation(t *testing.T) {
 			reg := &fakeRegistry{def: offline}
 			c.SetRunnerRegistry(reg)
 			name, _ := provisionOne(t, c, fake)
-			c.tracker.AgeNotReady(name, c.cfg.RunnerRegistrationTimeout+time.Minute)
+			c.tracker.AgeNotReady(name, c.ss.RegistrationTimeout+time.Minute)
 			reg.set(name, tc.now)
 			c.reapExpired(context.Background())
 			if len(fake.removed) != 0 || len(reg.deregs()) != 0 {
@@ -999,7 +993,7 @@ func TestRestartDuringRegistration(t *testing.T) {
 		c.SetRunnerRegistry(reg)
 		recoverOne(t, c, fake, runnerReg, cidReg, state.PhaseProvisioning)
 		observeNow(t, c, fake, map[string]string{runnerReg: cidReg})
-		c.tracker.AgeNotReady(runnerReg, c.cfg.RunnerRegistrationTimeout+time.Minute)
+		c.tracker.AgeNotReady(runnerReg, c.ss.RegistrationTimeout+time.Minute)
 		c.reapExpired(context.Background())
 		if len(fake.removed) != 1 || len(reg.deregs()) != 1 {
 			t.Fatalf("removed=%v deregistered=%v, want the runner removed and deregistered", fake.removed, reg.deregs())
@@ -1048,57 +1042,61 @@ func TestUnknownWithoutStatusSourceIsRetained(t *testing.T) {
 
 // TestReadinessDetails verifies the independent readiness signals: Docker
 // drops on a failed Docker reconciliation and recovers on the next
-// successful Docker operation; the GitHub session drops on a failed or
-// stale poll; the event loop drops when it stops iterating.
+// successful Docker operation; a scale set's GitHub session drops on a
+// failed or stale poll; the event loop drops when it stops iterating.
 func TestReadinessDetails(t *testing.T) {
 	c, fake := testController(t)
-	d := c.ReadinessDetails()
-	if d[ReadyDocker] || d[ReadyGitHubSession] || d[ReadyEventLoop] {
-		t.Fatalf("nothing has run yet, every signal must be false: %v", d)
+	m := c.mgr
+	d := m.ReadinessDetails()
+	if d[ReadyDocker] || d[ReadyScaleSets] || d[ReadyEventLoop] {
+		t.Fatalf("nothing has run yet, these signals must be false: %v", d)
+	}
+	if !d[ReadyState] || !d[ReadyScheduler] {
+		t.Fatalf("state and scheduler start healthy: %v", d)
 	}
 
 	if err := c.reconcileDocker(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !c.ReadinessDetails()[ReadyDocker] {
+	if !m.ReadinessDetails()[ReadyDocker] {
 		t.Fatal("a successful Docker reconciliation must mark Docker ready")
 	}
 	fake.listErr = errors.New("docker daemon unreachable")
 	if err := c.reconcileDocker(context.Background()); err == nil {
 		t.Fatal("expected a reconciliation error")
 	}
-	if c.ReadinessDetails()[ReadyDocker] {
+	if m.ReadinessDetails()[ReadyDocker] {
 		t.Fatal("a failed Docker reconciliation must mark Docker not ready")
 	}
 	fake.listErr = nil
-	if _, _ = provisionOne(t, c, fake); !c.ReadinessDetails()[ReadyDocker] {
+	if _, _ = provisionOne(t, c, fake); !m.ReadinessDetails()[ReadyDocker] {
 		t.Fatal("a successful Docker operation must restore Docker readiness")
 	}
 
 	c.recordSessionPoll(nil)
-	if !c.ReadinessDetails()[ReadyGitHubSession] {
+	if !c.Health().Session || !m.ReadinessDetails()[ReadyScaleSets] || m.Degraded() {
 		t.Fatal("a successful poll must mark the session ready")
 	}
 	c.recordSessionPoll(errors.New("session expired"))
-	if c.ReadinessDetails()[ReadyGitHubSession] {
+	if c.Health().Session || m.ReadinessDetails()[ReadyScaleSets] {
 		t.Fatal("a failed poll must mark the session not ready")
 	}
 	c.recordSessionPoll(nil)
 	c.mu.Lock()
 	c.sessionLastOK = time.Now().Add(-2 * sessionStaleAfter)
 	c.mu.Unlock()
-	if c.ReadinessDetails()[ReadyGitHubSession] {
+	if c.Health().Session {
 		t.Fatal("a stale session must be not ready")
 	}
 
-	c.beat()
-	if !c.ReadinessDetails()[ReadyEventLoop] {
+	m.beat()
+	if !m.ReadinessDetails()[ReadyEventLoop] {
 		t.Fatal("a fresh heartbeat must mark the event loop ready")
 	}
-	c.mu.Lock()
-	c.loopHeartbeat = time.Now().Add(-4 * c.reconcileInterval)
-	c.mu.Unlock()
-	if c.ReadinessDetails()[ReadyEventLoop] {
+	m.mu.Lock()
+	m.loopHeartbeat = time.Now().Add(-4 * m.reconcileInterval)
+	m.mu.Unlock()
+	if m.ReadinessDetails()[ReadyEventLoop] {
 		t.Fatal("a stale event loop must be not ready")
 	}
 }
@@ -1107,36 +1105,37 @@ func TestReadinessDetails(t *testing.T) {
 // feeds the session readiness signal, except shutdown cancellation.
 func TestObservedSessionRecordsPolls(t *testing.T) {
 	c, _ := testController(t)
-	fs := &fakeSession{}
+	fs := &errSession{}
 	s := &observedSession{Client: fs, ctrl: c}
 	if _, err := s.GetMessage(context.Background(), 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	if !c.ReadinessDetails()[ReadyGitHubSession] {
+	if !c.Health().Session {
 		t.Fatal("successful poll must be recorded")
 	}
 	fs.err = errors.New("unauthorized")
 	_, _ = s.GetMessage(context.Background(), 0, 1)
-	if c.ReadinessDetails()[ReadyGitHubSession] {
+	if c.Health().Session {
 		t.Fatal("failed poll must be recorded")
 	}
 	c.recordSessionPoll(nil)
 	fs.err = context.Canceled
 	_, _ = s.GetMessage(context.Background(), 0, 1)
-	if !c.ReadinessDetails()[ReadyGitHubSession] {
+	if !c.Health().Session {
 		t.Fatal("cancellation is not a session failure")
 	}
 }
 
-type fakeSession struct{ err error }
+// errSession is a listener.Client whose polls return err.
+type errSession struct{ err error }
 
-func (f *fakeSession) GetMessage(context.Context, int, int) (*scaleset.RunnerScaleSetMessage, error) {
+func (f *errSession) GetMessage(context.Context, int, int) (*scaleset.RunnerScaleSetMessage, error) {
 	return nil, f.err
 }
-func (f *fakeSession) DeleteMessage(context.Context, int) error { return nil }
-func (f *fakeSession) AcquireJobs(context.Context, []int64) ([]int64, error) {
+func (f *errSession) DeleteMessage(context.Context, int) error { return nil }
+func (f *errSession) AcquireJobs(context.Context, []int64) ([]int64, error) {
 	return nil, nil
 }
-func (f *fakeSession) Session() scaleset.RunnerScaleSetSession {
+func (f *errSession) Session() scaleset.RunnerScaleSetSession {
 	return scaleset.RunnerScaleSetSession{}
 }

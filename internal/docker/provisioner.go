@@ -35,9 +35,19 @@ import (
 )
 
 // Ownership label keys applied to every managed runner container.
+//
+// The full ownership identity of a runner container is: managed=true, the
+// controller instance, the stable local scale set ID (scale_sets[].id), the
+// normalised GitHub registration scope and, once resolved, the remote scale
+// set ID and name. The remote numeric ID alone is never trusted: it is only
+// unique within one GitHub scope. Containers created by 1.x controllers
+// carry no local ID or scope; they are "legacy" containers that only a
+// scale set configured to adopt legacy runners may own.
 const (
 	LabelManaged      = "io.github-runner-autoscaler.managed"
 	LabelInstance     = "io.github-runner-autoscaler.instance"
+	LabelLocalID      = "io.github-runner-autoscaler.scale-set-local-id"
+	LabelGitHubURL    = "io.github-runner-autoscaler.github-url"
 	LabelScaleSet     = "io.github-runner-autoscaler.scale-set-id"
 	LabelScaleSetName = "io.github-runner-autoscaler.scale-set-name"
 	LabelRunner       = "io.github-runner-autoscaler.runner-name"
@@ -82,16 +92,16 @@ type dockerAPI interface {
 	Close() error
 }
 
-// Provisioner creates, starts, inspects and removes hardened runner
-// containers against a dedicated Docker daemon.
+// Provisioner owns the connection to the dedicated Docker daemon shared by
+// all scale sets: daemon verification, the runner image and the hardened
+// runner profile. Runner containers are created, listed and removed through
+// a per-scale-set view (ForScaleSet) that enforces ownership.
 type Provisioner struct {
-	client       dockerAPI
-	cfg          *config.Config
-	registry     *security.SecretRegistry
-	logger       *slog.Logger
-	instance     string
-	scaleSetID   int
-	scaleSetName string
+	client   dockerAPI
+	cfg      *config.Config
+	registry *security.SecretRegistry
+	logger   *slog.Logger
+	instance string
 }
 
 // NewProvisioner connects to the configured Docker daemon, verifies it is
@@ -168,14 +178,6 @@ func newTLSClient(cfg *config.Config) (*client.Client, error) {
 		return nil, err
 	}
 	return cl, nil
-}
-
-// SetScaleSetIdentity records the active scale set so runner containers can
-// carry the full ownership identity (instance + scale set) and deletion can
-// validate it.
-func (p *Provisioner) SetScaleSetIdentity(id int, name string) {
-	p.scaleSetID = id
-	p.scaleSetName = name
 }
 
 func (p *Provisioner) verifyDaemon(ctx context.Context) error {
@@ -561,73 +563,6 @@ func decodePullResponse(reader io.Reader) error {
 // runnerUser is runner:docker in the official actions-runner image.
 const runnerUser = "1001:123"
 
-// CreateRunner provisions a new hardened runner container for one job and
-// starts it. The JIT config is sensitive: it is passed only as the runner's
-// JITCONFIG environment variable, is registered for transient redaction, is
-// never logged and is never mounted as a file.
-//
-// When the container was created but could not be started, the container ID
-// is returned together with the error: the container exists and the caller
-// owns its cleanup (removal is retried until confirmed). An empty ID with an
-// error means the daemon reported no container; if the create response was
-// lost the container is found later through its ownership labels.
-func (p *Provisioner) CreateRunner(ctx context.Context, runnerName, jitConfig, jobID string) (string, error) {
-	// Transient: the JIT config is single-use and expires with the runner,
-	// so it is not retained for the whole process lifetime.
-	p.registry.AddTransient(jitConfig)
-
-	env := []string{
-		"RUNNER_MANUALLY_TRAP_SIG=1",
-		"ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1",
-		"ACTIONS_RUNNER_INPUT_JITCONFIG=" + jitConfig,
-	}
-
-	// Full ownership identity: managed + instance + scale set + runner name.
-	// Deletion validates the complete identity, so containers created by a
-	// different deployment (even with the same instance ID) are never
-	// removed by this controller.
-	labels := map[string]string{
-		LabelManaged:  "true",
-		LabelInstance: p.instance,
-		LabelRunner:   runnerName,
-	}
-	if p.scaleSetID != 0 {
-		labels[LabelScaleSet] = strconv.Itoa(p.scaleSetID)
-	}
-	if p.scaleSetName != "" {
-		labels[LabelScaleSetName] = p.scaleSetName
-	}
-	if jobID != "" {
-		labels[LabelJobID] = jobID
-	}
-
-	resp, err := p.client.ContainerCreate(ctx,
-		&container.Config{
-			Image:      p.cfg.RunnerImage,
-			User:       runnerUser,
-			Entrypoint: []string{"/home/runner/run.sh"},
-			Env:        env,
-			Labels:     labels,
-		},
-		p.runnerHostConfig(), nil, nil, runnerName,
-	)
-	if err != nil {
-		return "", fmt.Errorf("failed to create runner container %q: %w", runnerName, p.registry.RedactError(err))
-	}
-
-	if err := p.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		// The container exists: return its ID so the controller tracks it
-		// and removes it with confirmation instead of losing it.
-		return resp.ID, fmt.Errorf("failed to start runner container %q: %w", runnerName, p.registry.RedactError(err))
-	}
-
-	p.logger.Info("runner container started",
-		slog.String("runner", runnerName),
-		slog.String("container", shortID(resp.ID)),
-	)
-	return resp.ID, nil
-}
-
 // runnerHostConfig builds the hardened HostConfig for runner containers,
 // including bounded log rotation.
 func (p *Provisioner) runnerHostConfig() *container.HostConfig {
@@ -710,124 +645,20 @@ func (p *Provisioner) Inspect(ctx context.Context, containerID string) (containe
 	}, nil
 }
 
-// removeContainer stops and removes a container after verifying ownership
-// labels. Unmanaged containers are never touched. When the provisioner knows
-// the active scale set identity, the container's scale set labels must match
-// it: this prevents removal of containers belonging to a different scale set
-// even when the instance identifier is shared.
-func (p *Provisioner) removeContainer(ctx context.Context, containerID string) error {
-	insp, err := p.client.ContainerInspect(ctx, containerID)
-	if err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil // already gone
-		}
-		return p.registry.RedactError(err)
-	}
-	if !p.ownsContainer(insp) {
-		return fmt.Errorf("refusing to remove container %s: missing %s=true ownership label for instance %q",
-			shortID(containerID), LabelManaged, p.instance)
-	}
-
-	timeout := 10
-	if err := p.client.ContainerStop(ctx, containerID, container.StopOptions{Timeout: &timeout}); err != nil && !errdefs.IsNotFound(err) {
-		p.logger.Warn("failed to stop runner container",
-			slog.String("container", shortID(containerID)),
-			slog.String("error", p.registry.RedactError(err).Error()))
-	}
-	if err := p.client.ContainerRemove(ctx, containerID, container.RemoveOptions{Force: false}); err != nil && !errdefs.IsNotFound(err) {
-		return p.registry.RedactError(err)
-	}
-	p.logger.Info("runner container removed", slog.String("container", shortID(containerID)))
-	return nil
-}
-
-// Remove stops (if running) and removes a managed runner container.
-func (p *Provisioner) Remove(ctx context.Context, containerID string) error {
-	return p.removeContainer(ctx, containerID)
-}
-
-// ownsContainer reports whether the container belongs to this controller
-// instance and (once known) the active scale set. Containers created before
-// the scale set identity was recorded (no scale set labels) are accepted by
-// instance match alone; containers carrying scale set labels must match the
-// active scale set exactly.
-func (p *Provisioner) ownsContainer(insp container.InspectResponse) bool {
-	if insp.Config == nil {
-		return false
-	}
-	labels := insp.Config.Labels
-	if labels[LabelManaged] != "true" || labels[LabelInstance] != p.instance {
-		return false
-	}
-	if p.scaleSetID != 0 {
-		if id := labels[LabelScaleSet]; id != "" && id != strconv.Itoa(p.scaleSetID) {
-			return false
-		}
-	}
-	return true
-}
-
-// ListManaged returns all runner containers owned by this controller
-// instance and (once known) the active scale set, in any state. Containers
-// without ownership labels are never returned and are never deleted.
-func (p *Provisioner) ListManaged(ctx context.Context) ([]container.Summary, error) {
-	filters := filters.NewArgs()
-	filters.Add("label", LabelManaged+"=true")
-	filters.Add("label", LabelInstance+"="+p.instance)
-
-	list, err := p.client.ContainerList(ctx, container.ListOptions{
-		All:     true,
-		Filters: filters,
-	})
+// ListAll returns every runner container labelled managed=true for this
+// controller instance, of every scale set (including legacy 1.x containers
+// and containers of scale sets no longer configured), in any state. It is
+// used for global capacity accounting and startup ownership checks; per
+// scale set operations go through ForScaleSet.
+func (p *Provisioner) ListAll(ctx context.Context) ([]container.Summary, error) {
+	f := filters.NewArgs()
+	f.Add("label", LabelManaged+"=true")
+	f.Add("label", LabelInstance+"="+p.instance)
+	list, err := p.client.ContainerList(ctx, container.ListOptions{All: true, Filters: f})
 	if err != nil {
 		return nil, p.registry.RedactError(err)
 	}
-
-	// Enforce the full ownership identity: containers belonging to a
-	// different scale set are excluded even when the instance label matches.
-	if p.scaleSetID != 0 {
-		want := strconv.Itoa(p.scaleSetID)
-		kept := list[:0]
-		for _, s := range list {
-			if id, ok := s.Labels[LabelScaleSet]; ok && id != want {
-				continue
-			}
-			kept = append(kept, s)
-		}
-		list = kept
-	}
 	return list, nil
-}
-
-// IsRunning reports whether the container is currently running.
-func (p *Provisioner) IsRunning(ctx context.Context, containerID string) (bool, error) {
-	insp, err := p.client.ContainerInspect(ctx, containerID)
-	if err != nil {
-		if errdefs.IsNotFound(err) {
-			return false, nil
-		}
-		return false, p.registry.RedactError(err)
-	}
-	return insp.State != nil && insp.State.Running, nil
-}
-
-// StartedAt returns the container's start time, used for idle and lifetime
-// timeouts.
-func (p *Provisioner) StartedAt(ctx context.Context, containerID string) (time.Time, error) {
-	insp, err := p.client.ContainerInspect(ctx, containerID)
-	if err != nil {
-		return time.Time{}, p.registry.RedactError(err)
-	}
-	if insp.State == nil {
-		return time.Time{}, nil
-	}
-	t, err := time.Parse(time.RFC3339Nano, insp.State.StartedAt)
-	if err != nil {
-		// An unparseable start time is not fatal: callers treat a zero time
-		// as "unknown" and skip timeout-based decisions for this runner.
-		return time.Time{}, nil //nolint:nilerr // intentional: unknown start time degrades gracefully
-	}
-	return t, nil
 }
 
 func shortID(id string) string {
@@ -839,3 +670,6 @@ func shortID(id string) string {
 
 // Close releases the Docker client connection.
 func (p *Provisioner) Close() { _ = p.client.Close() }
+
+// Instance returns the controller instance ID used in ownership labels.
+func (p *Provisioner) Instance() string { return p.instance }

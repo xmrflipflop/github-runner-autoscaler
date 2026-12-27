@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/actions/scaleset"
+	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/state"
 )
 
@@ -105,7 +106,7 @@ func (r *intentRegistry) DeregisterRunner(ctx context.Context, name string, scal
 		r.t.Fatal(err)
 	}
 	pending := false
-	for _, n := range reloaded.PendingDeregistrations() {
+	for _, n := range reloaded.ScaleSet(config.LegacyScaleSetID).PendingDeregistrations() {
 		pending = pending || n == name
 	}
 	if !pending {
@@ -120,7 +121,7 @@ func diskRunners(t *testing.T, dir string) []state.RunnerRecord {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reloaded.Runners()
+	return reloaded.ScaleSet(config.LegacyScaleSetID).Runners()
 }
 
 func diskPhase(t *testing.T, dir, name string) state.Phase {
@@ -144,7 +145,7 @@ func TestIntentsFlushedBeforeSideEffects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.store = store
+	useStore(c, store)
 	jit := &intentJIT{t: t, dir: dir}
 	c.SetJITProvider(jit)
 	c.provision = &intentProvisioner{fakeProvisioner: fake, t: t, dir: dir}
@@ -173,7 +174,7 @@ func TestProvisioningFailsClosedWithoutDurableIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.store = store
+	useStore(c, store)
 	jit := &intentJIT{t: t, dir: dir}
 	c.SetJITProvider(jit)
 	if err := os.RemoveAll(dir); err != nil { // state directory lost
@@ -210,7 +211,7 @@ func (j *crashJIT) GenerateJITConfig(ctx context.Context, _ int, name string) (s
 	if err != nil {
 		j.t.Fatal(err)
 	}
-	c2.store = store
+	useStore(c2, store)
 	c2.SetRunnerRegistry(j.reg)
 	if err := c2.recover(ctx); err != nil {
 		j.t.Fatal(err)
@@ -230,7 +231,7 @@ func TestCrashAfterJITRequestReleasesIdentityOnRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.store = store
+	useStore(c, store)
 	jit := &crashJIT{t: t, dir: dir, reg: &fakeRegistry{def: offline}}
 	c.SetJITProvider(jit)
 

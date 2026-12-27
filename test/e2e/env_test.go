@@ -25,6 +25,12 @@ const (
 	envGitHubToken       = "E2E_GITHUB_TOKEN" //nolint:gosec // G101: variable name, not a credential
 	envWorkflowFile      = "E2E_WORKFLOW_FILE"
 	envWorkflowRef       = "E2E_WORKFLOW_REF"
+	// envSecondGitHubURL optionally names a SECOND dedicated test repository
+	// (same host, covered by the same App installation and token, with the
+	// E2E job workflow installed). Without it the multi-scale-set test runs
+	// two scale sets in the first repository and reports cross-repository
+	// validation as not executed.
+	envSecondGitHubURL = "E2E_SECOND_GITHUB_URL"
 
 	defaultWorkflowFile = "e2e-job.yaml"
 	defaultWorkflowRef  = "main"
@@ -59,6 +65,11 @@ type e2eSettings struct {
 	Owner   string
 	Repo    string
 	APIBase string
+
+	// Optional second test repository (envSecondGitHubURL).
+	SecondGitHubURL string
+	SecondOwner     string
+	SecondRepo      string
 }
 
 var (
@@ -135,6 +146,19 @@ func evaluateEnv(lookup func(string) (string, bool), environ []string) (e2eSetti
 			problems = append(problems, fmt.Sprintf("%s: %v", envGitHubURL, err))
 		} else {
 			s.Owner, s.Repo, s.APIBase = owner, repo, api
+		}
+	}
+	if s.SecondGitHubURL = get(envSecondGitHubURL); s.SecondGitHubURL != "" {
+		owner, repo, api, err := parseRepoURL(s.SecondGitHubURL)
+		switch {
+		case err != nil:
+			problems = append(problems, fmt.Sprintf("%s: %v", envSecondGitHubURL, err))
+		case s.APIBase != "" && api != s.APIBase:
+			problems = append(problems, fmt.Sprintf("%s must be on the same GitHub host as %s", envSecondGitHubURL, envGitHubURL))
+		case strings.EqualFold(owner, s.Owner) && strings.EqualFold(repo, s.Repo):
+			problems = append(problems, fmt.Sprintf("%s must name a different repository than %s", envSecondGitHubURL, envGitHubURL))
+		default:
+			s.SecondOwner, s.SecondRepo = owner, repo
 		}
 	}
 	if s.AppInstallationID != "" {
