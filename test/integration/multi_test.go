@@ -123,11 +123,17 @@ type simGitHub struct {
 	remoteID int
 	demand   int
 
-	mu       sync.Mutex
-	sessions int
-	maxCap   int
-	jit      int
-	dereg    []string
+	// churn makes every poll complete the jobs of all runners issued so
+	// far (they finish, their containers are removed, capacity frees).
+	churn atomic.Bool
+
+	mu        sync.Mutex
+	sessions  int
+	maxCap    int
+	jit       int
+	issued    []string
+	completed map[string]bool
+	dereg     []string
 }
 
 func (s *simGitHub) EnsureScaleSet(context.Context) (*scaleset.RunnerScaleSet, error) {
@@ -146,6 +152,7 @@ func (s *simGitHub) SetScaleSetID(int) {}
 func (s *simGitHub) GenerateJITConfig(_ context.Context, _ int, name string) (string, error) {
 	s.mu.Lock()
 	s.jit++
+	s.issued = append(s.issued, name)
 	s.mu.Unlock()
 	return "simulated-jit-" + name, nil
 }
@@ -179,7 +186,21 @@ func (s *simSession) GetMessage(ctx context.Context, _, maxCapacity int) (*scale
 	case <-time.After(50 * time.Millisecond):
 	}
 	s.n++
-	return &scaleset.RunnerScaleSetMessage{MessageID: s.n, Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: s.gh.demand}}, nil
+	msg := &scaleset.RunnerScaleSetMessage{MessageID: s.n, Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: s.gh.demand}}
+	if s.gh.churn.Load() {
+		s.gh.mu.Lock()
+		if s.gh.completed == nil {
+			s.gh.completed = map[string]bool{}
+		}
+		for _, name := range s.gh.issued {
+			if !s.gh.completed[name] {
+				s.gh.completed[name] = true
+				msg.JobCompletedMessages = append(msg.JobCompletedMessages, &scaleset.JobCompleted{RunnerName: name, Result: "succeeded"})
+			}
+		}
+		s.gh.mu.Unlock()
+	}
+	return msg, nil
 }
 
 func (s *simSession) DeleteMessage(context.Context, int) error { return nil }
@@ -367,20 +388,42 @@ func TestMultiScaleSetControllerOnRealDaemon(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	waitFor("the global limit to be used", func() bool {
+	full := func() bool {
 		_, total, err := instanceContainers(context.Background(), cl, base.ControllerInst)
 		return err == nil && total == 3
+	}
+	waitFor("the global limit to be used", full)
+
+	// Without freed capacity nothing moves (running jobs are never
+	// preempted). Let jobs complete continuously: freed slots rotate
+	// between the scale sets, so every one of them is served.
+	for _, s := range sims {
+		s.churn.Store(true)
+	}
+	waitFor("every scale set to receive runners while jobs complete", func() bool {
+		for id := range limits {
+			if v, ok := maxBy.Load(id); !ok || v.(int) == 0 {
+				return false
+			}
+		}
+		return true
 	})
+	for _, s := range sims {
+		s.churn.Store(false)
+	}
+	waitFor("the global limit to be used again", full)
 	time.Sleep(2 * time.Second) // keep the sessions demanding for a while
 	before, total, err := instanceContainers(context.Background(), cl, base.ControllerInst)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id := range limits {
-		if before[id] == 0 {
-			t.Errorf("scale set %s received no runner (allocation %v)", id, before)
-		}
+	served := 0
+	for _, s := range sims {
+		s.mu.Lock()
+		served += s.jit
+		s.mu.Unlock()
 	}
+	t.Logf("runners provisioned across scale sets: %d; steady allocation %v", served, before)
 	for id, s := range sims {
 		s.mu.Lock()
 		if s.maxCap > limits[id] {
