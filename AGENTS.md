@@ -76,7 +76,9 @@ go mod verify
   single-scale-set tests run in LEGACY env mode; `TestMultiScaleSetLive`
   runs from a CONFIG_FILE. Optional `E2E_SECOND_GITHUB_URL` (var) puts the
   second scale set in another repo; unset -> cross-repo reported NOT
-  EXECUTED. Only one test repo exists (github-runner-autoscaler-e2e-test).
+  EXECUTED. Test repos: github-runner-autoscaler-e2e-test and
+  github-runner-autoscaler-e2e-test-2 (both private; the latter is set as
+  E2E_SECOND_GITHUB_URL in the `e2e` environment).
 - Compose drift: `python3 test/compose/hardening_test.py` (CI lint) keeps
   examples/multi-scale-set identical in hardening to examples/rootless-dind
   (`extends` cannot be used: Compose interpolates the whole base file).
