@@ -90,9 +90,22 @@ type scaleSetResolver interface {
 }
 
 // sessionOpener opens a message session for the remote scale set
-// (*gh.Client.MessageSession).
+// (*gh.Client.OpenSession).
 type sessionOpener interface {
-	MessageSession(ctx context.Context, scaleSetID int, owner string) (*scaleset.MessageSessionClient, error)
+	OpenSession(ctx context.Context, scaleSetID int, owner string) (gh.MessageSession, error)
+}
+
+// GitHubScaleSet is the complete GitHub surface of one scale set, bound to
+// its registration scope and credentials. *gh.Client implements it; tests
+// substitute simulated GitHub sides.
+type GitHubScaleSet interface {
+	JITConfigProvider
+	RunnerRegistry
+	scaleSetResolver
+	sessionOpener
+	// SetScaleSetID records the resolved remote scale set ID in the
+	// client's system info.
+	SetScaleSetID(id int)
 }
 
 // Controller drives the lifecycle of ONE scale set. Its methods that make
@@ -178,23 +191,23 @@ type Controller struct {
 	lastProvisionFailure time.Time
 }
 
-// newController builds the controller of one scale set.
-func newController(m *Manager, ss config.ScaleSet, client *gh.Client, provisioner RunnerProvisioner) *Controller {
+// newController builds the controller of one scale set. client may be nil
+// (tests wire the GitHub side through the setters).
+func newController(m *Manager, ss config.ScaleSet, client GitHubScaleSet, provisioner RunnerProvisioner) *Controller {
 	policy := reconcile.CapacityPolicy{
 		MaxRunners:     ss.MaxRunners,
 		MinIdleRunners: ss.MinIdleRunners,
 	}
 	c := &Controller{
-		cfg:            m.cfg,
-		ss:             ss,
-		mgr:            m,
-		registryLookup: registryLookup(client),
-		provision:      provisioner,
-		tracker:        reconcile.NewTracker(policy, m.cfg.RunnerResourceLimitMode),
-		store:          m.store.ScaleSet(ss.ID),
-		registry:       m.registry,
-		logger:         m.logger.With("component", "controller", "scale_set", ss.ID),
-		metrics:        m.metrics.ScaleSet(ss.ID),
+		cfg:       m.cfg,
+		ss:        ss,
+		mgr:       m,
+		provision: provisioner,
+		tracker:   reconcile.NewTracker(policy, m.cfg.RunnerResourceLimitMode),
+		store:     m.store.ScaleSet(ss.ID),
+		registry:  m.registry,
+		logger:    m.logger.With("component", "controller", "scale_set", ss.ID),
+		metrics:   m.metrics.ScaleSet(ss.ID),
 
 		cleanupRetry:      map[string]retryState{},
 		statusChecks:      map[string]time.Time{},
@@ -203,24 +216,12 @@ func newController(m *Manager, ss config.ScaleSet, client *gh.Client, provisione
 	}
 	if client != nil {
 		c.jit = client
+		c.registryLookup = client
 		c.resolver = client
 		c.sessions = client
 		c.setSystemID = client.SetScaleSetID
 	}
 	return c
-}
-
-// registryLookup returns the authoritative registration lookup for the
-// concrete GitHub client, or nil when it does not provide one. A nil client
-// (test wiring) has no lookup.
-func registryLookup(client *gh.Client) RunnerRegistry {
-	if client == nil {
-		return nil
-	}
-	if r, ok := any(client).(RunnerRegistry); ok {
-		return r
-	}
-	return nil
 }
 
 // SetRunnerRegistry overrides the authoritative runner-registration lookup.

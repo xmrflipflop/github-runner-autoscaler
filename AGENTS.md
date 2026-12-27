@@ -72,29 +72,77 @@ go mod verify
   INTEGRATION_RUNNER_IMAGE is unset; an unavailable daemon is a hard failure,
   never a silent skip.
 - E2E: `go test -tags e2e ./test/e2e/...` (requires a dedicated GitHub test
-  installation; skipped by default when E2E_* env vars are absent).
+  installation; skipped by default when E2E_* env vars are absent). The
+  single-scale-set tests run in LEGACY env mode; `TestMultiScaleSetLive`
+  runs from a CONFIG_FILE. Optional `E2E_SECOND_GITHUB_URL` (var) puts the
+  second scale set in another repo; unset -> cross-repo reported NOT
+  EXECUTED. Only one test repo exists (github-runner-autoscaler-e2e-test).
+- Compose drift: `python3 test/compose/hardening_test.py` (CI lint) keeps
+  examples/multi-scale-set identical in hardening to examples/rootless-dind
+  (`extends` cannot be used: Compose interpolates the whole base file).
 - Lint config: `.golangci.yml` (golangci-lint v2 schema).
 
 ## Architecture notes
 
-- Controller depends on two small interfaces (`RunnerProvisioner`,
-  `JITConfigProvider`) so Docker/GitHub are swappable and unit-testable.
+- Multi-scale-set (docs/multi-scale-set.md): `CONFIG_FILE` selects the
+  versioned YAML (`internal/config/file.go`, strict go.yaml.in/yaml/v3:
+  KnownFields + duplicate keys; pointer fields distinguish omitted from 0);
+  unset -> legacy env translated to ONE scale set with local ID `default`
+  (`adopt_legacy_runners` implied). Legacy scale-set env vars + CONFIG_FILE
+  are rejected. One implementation: `controller.Manager` (manager.go) owns
+  the single event loop, startup recovery/ownership checks, the global
+  scheduling pass, readiness, drain; one `controller.Controller` per scale
+  set keeps the 1.x lifecycle code (tracker, retries, state section, scoped
+  GitHub client); `session.go` runs one supervisor per scale set (resolve
+  remote scale set via EnsureScaleSet, official listener, reconnect with
+  SessionBackoff 1s..5m + jitter). A Scale error ends ONLY that scale set's
+  session now; it no longer stops the controller.
+- Scheduler: pure `reconcile.Schedule` (job demand first, round-robin cursor,
+  warm pools only from unreserved capacity, idle warm runners yield when
+  jobs wait or over capacity) + `reconcile.Advertise`: each session advertises
+  serving runners + a round-robin share of free global capacity, or ONE probe
+  slot (without it a blocked scale set's demand never becomes visible ->
+  starvation; TestScheduleNoStarvation fails without the probe). Applied
+  with `listener.SetMaxRunners` (concurrency-safe, next poll). The
+  provisioning record IS the reservation (no separate counter).
+- Ownership labels add `scale-set-local-id` and `github-url` (normalised
+  scope key). `docker.ScaleSetProvisioner.Owns`: managed+instance+local ID
+  (legacy = no local ID, only for the adopter) + scope + remote ID once
+  resolved. Startup fails closed on containers/state of removed or
+  re-identified scale sets and on 1.x leftovers without an adopter.
+- State v2: per-scale-set sections with Identity (github_url key, name,
+  remote ID); v1 -> `Legacy` section, adopted by the adopter. Newer version
+  refused; foreign instance with records refused. Lock taken BEFORE Open.
+- `controller.GitHubScaleSet` is the per-scale-set GitHub seam (*gh.Client
+  implements it via `OpenSession` returning `gh.MessageSession`);
+  test/integration simulates GitHub through it on the real daemon.
+- Per-scale-set runner networks were evaluated, NOT implemented (runners
+  share the default bridge; documented as a limitation).
+
+- Controller depends on small interfaces (`RunnerProvisioner`,
+  `JITConfigProvider`, `RunnerRegistry`, `GitHubScaleSet`) so Docker/GitHub
+  are swappable and unit-testable.
 - Capacity: `desired = min(max_runners, assigned_jobs + min_idle_runners)`
-  from authoritative GitHub statistics (`TotalAssignedJobs` alone); never
-  count job events. `MAX_RUNNERS` bounds `Tracker.Physical()`: provisioning
+  per scale set from authoritative GitHub statistics (`TotalAssignedJobs`
+  alone); never count job events. `global.max_runners` bounds the sum of
+  `Tracker.Physical()` (+ unattributed containers); per scale set
+  `max_runners` bounds its own `Tracker.Physical()`: provisioning
   records (including ambiguous creations without a container ID), idle and
   running runners, and cleaning/unknown records that still reference a
   container. Only records confirmed to hold no container (failed, or
   cleaning/unknown without an ID) are excluded. Failed records are
   garbage-collected after a retention window; provisioning retries use
   bounded exponential backoff.
-- Concurrency: a single controller event loop (`eventLoop`) owns every
-  lifecycle decision. Listener messages (`Scale` -> `handleMessage`) and
-  reconciliation ticks run strictly one at a time. `Tracker.Get`/`All`
+- Concurrency: a single event loop (`Manager.eventLoop`) owns every
+  lifecycle decision of every scale set. Listener messages (`Scale` ->
+  `Manager.do` -> `handleMessage`) and reconciliation ticks run strictly one
+  at a time. `Tracker.Get`/`All`
   return copies; mutate only through Tracker methods (`Move`,
-  `SetContainer`, `MarkRunning`, ...). `serve` joins the loop before
-  `drain` and the final state write. Unit tests call `handleMessage`
-  directly; `Scale` requires a running loop.
+  `SetContainer`, `MarkRunning`, ...). `Manager.serve` stops
+  provisioning, joins the supervisors and the loop before `drain` and the
+  final state write. Unit tests call `handleMessage`/`schedule` directly
+  (`newTestManager` in controller_test.go); serve tests run the real
+  upstream listener over scripted `fakeSession`s (`serveWith`).
 - Never return recoverable Docker errors from `Scale`: in scaleset v0.5.0
   any `Scale` error stops the listener and the controller. Failed removals
   stay in `cleaning` and the tick retries them.

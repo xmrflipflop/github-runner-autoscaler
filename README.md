@@ -37,6 +37,11 @@ remaining limitations.
   (rootless) Docker daemon over a private Unix socket or mutual TLS.
 - **Deploy with published images.** Consumers need only a Compose file, an
   approved image digest and a GitHub App key. No compilers, no image builds.
+- **Many repositories, one budget.** One controller can serve several
+  repositories, organisations or scale sets from a versioned YAML file, on
+  one dedicated rootless daemon, under a hard global runner limit with
+  work-conserving round-robin scheduling
+  ([multiple scale sets](docs/multi-scale-set.md)).
 
 ## Architecture
 
@@ -146,18 +151,34 @@ services are required.
 
 ## Configuration reference
 
-All configuration is environment-based with safe defaults. See
-[docs/configuration.md](docs/configuration.md) for the complete reference
-and [examples/rootless-dind/.env.example](examples/rootless-dind/.env.example)
-for a commented template.
+Two configuration modes share one implementation:
+
+- **Single scale set** (`CONFIG_FILE` unset): environment variables with safe
+  defaults, as in every release so far. See
+  [docs/configuration.md](docs/configuration.md) and
+  [examples/rootless-dind/.env.example](examples/rootless-dind/.env.example).
+- **Multiple scale sets** (`CONFIG_FILE=/etc/autoscaler/config.yaml`): a
+  versioned YAML file with named GitHub App authentication profiles, global
+  and per-scale-set capacity, and default inheritance; shared infrastructure
+  settings stay in the environment. See
+  [docs/multi-scale-set.md](docs/multi-scale-set.md) and
+  [examples/multi-scale-set/config.example.yaml](examples/multi-scale-set/config.example.yaml).
+
+GitHub has no account-level runner registration for personal accounts: to
+serve several personal repositories, configure one repository-level scale
+set per repository (one GitHub App installation can cover all of them).
+Workflows keep targeting their scale set name, e.g. `runs-on: docker-ci`.
 
 ## Docker Compose deployment
 
-Two supported examples:
+Supported examples:
 
 1. [Rootless DinD](examples/rootless-dind/README.md) — self-contained, the
    default. Requires a privileged DinD container (documented exception).
-2. [External rootless Docker](examples/external-rootless-docker/README.md) —
+2. [Multi-scale-set rootless DinD](examples/multi-scale-set/README.md) — the
+   same architecture and hardening (enforced by a CI drift test) with
+   several scale sets from `config.yaml`.
+3. [External rootless Docker](examples/external-rootless-docker/README.md) —
    connects to an existing dedicated rootless daemon; avoids the privileged
    DinD exception.
 
@@ -332,6 +353,13 @@ validation. Rollback restores the previous approved digest.
   [docs/upgrades.md](docs/upgrades.md).
 - Enterprise-level scale set registration is not validated and therefore not
   supported.
+- Scale sets in one deployment share the daemon, its aggregate resource
+  budget, its default bridge network and the host kernel: they are not
+  isolated from each other as hostile tenants. Use separate deployments for
+  workloads of different trust levels
+  ([multiple scale sets](docs/multi-scale-set.md#security-and-resource-limitations)).
+- Configuration changes require recreating the controller (no live reload);
+  removing a scale set requires draining it first.
 
 ## Threat model
 

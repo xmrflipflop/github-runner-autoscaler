@@ -1,15 +1,30 @@
 # Configuration reference
 
-All configuration is environment-based. The controller validates everything
-before creating any external resource and fails closed on ambiguous or
-unsafe values. There are no configurable switches for disabling basic runner
-hardening.
+The controller validates everything before creating any external resource
+and fails closed on ambiguous or unsafe values. There are no configurable
+switches for disabling basic runner hardening.
+
+Two configuration modes share one implementation:
+
+| `CONFIG_FILE` | Scale sets, authentication, capacity | Shared infrastructure |
+| - | - | - |
+| unset (default) | One scale set from the environment variables in the **GitHub**, **Scale set**, **Capacity** and **Runner lifecycle** sections below (local scale set ID `default`). | Environment |
+| set, e.g. `/etc/autoscaler/config.yaml` | Any number of scale sets from the versioned YAML file: see [multi-scale-set.md](multi-scale-set.md) for the complete schema, default inheritance and validation rules. | Environment |
+
+With `CONFIG_FILE` set, the single-scale-set variables (`GITHUB_URL`,
+`GITHUB_APP_CLIENT_ID`, `GITHUB_APP_INSTALLATION_ID`,
+`GITHUB_APP_PRIVATE_KEY_FILE`, `GITHUB_APP_TOKEN_FILE`, `SCALESET_NAME`,
+`SCALESET_LABELS`, `RUNNER_GROUP`, `MIN_IDLE_RUNNERS`, `MAX_RUNNERS`,
+`MAX_CONCURRENT_PROVISIONING`, `RUNNER_REGISTRATION_TIMEOUT`,
+`RUNNER_IDLE_TIMEOUT`, `RUNNER_MAX_LIFETIME`) and `ALLOW_PAT_AUTH=true` are
+rejected instead of being merged or ignored. Every other variable below is a
+shared infrastructure setting used in both modes.
 
 ## GitHub configuration
 
 | Variable | Default | Description |
 | - | - | - |
-| `GITHUB_URL` | — (required) | Scale set registration URL: `https://github.com/<org>`, `https://github.com/<org>/<repo>`, or a GHES enterprise URL. Must be HTTPS. |
+| `GITHUB_URL` | — (required) | Scale set registration URL: `https://<host>/<org>` or `https://<host>/<owner>/<repo>` (github.com, GHE.com or GitHub Enterprise Server). Must be HTTPS. Enterprise-level (`/enterprises/...`) registration is rejected. |
 | `GITHUB_APP_CLIENT_ID` | — | GitHub App client ID (App ID also works). |
 | `GITHUB_APP_INSTALLATION_ID` | — | GitHub App installation ID (positive integer). |
 | `GITHUB_APP_PRIVATE_KEY_FILE` | — | Path to the mounted PEM private key file. The key is read directly from the file; it is never a CLI argument, never embedded in an environment variable, never written to a temp file, never logged, never passed to runners. |
@@ -23,7 +38,7 @@ hardening.
 | `SCALESET_NAME` | `docker-ci` | Name of the scale set. Created if absent; discovered and reused otherwise. Never deleted automatically. |
 | `SCALESET_LABELS` | (scale set name) | Comma-separated labels for workflow targeting. |
 | `RUNNER_GROUP` | `Default` | Runner group the scale set belongs to. |
-| `CONTROLLER_INSTANCE_ID` | `docker-ci-01` | Stable instance identifier used for ownership labels and reconciliation. Must be unique per scale set; run one active controller per managed scale set. |
+| `CONTROLLER_INSTANCE_ID` | `docker-ci-01` | Stable instance identifier used for ownership labels, state and reconciliation (shared infrastructure setting in both modes). Unique per controller deployment; never run two controllers for the same scale set or with the same instance ID on one daemon, and never change it while runners exist. |
 
 ## Capacity
 

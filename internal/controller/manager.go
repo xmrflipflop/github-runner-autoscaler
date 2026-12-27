@@ -15,7 +15,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/docker"
-	gh "github.com/xmrflipflop/github-runner-autoscaler/internal/github"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/reconcile"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/security"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/state"
@@ -34,8 +33,9 @@ type DockerDaemon interface {
 // ScaleSetDeps wires one configured scale set.
 type ScaleSetDeps struct {
 	Config config.ScaleSet
-	// GitHub is the scale set's scoped client; nil in tests.
-	GitHub *gh.Client
+	// GitHub is the scale set's scoped GitHub side (*gh.Client); nil in
+	// unit tests.
+	GitHub GitHubScaleSet
 	// Provisioner is the scale set's view of the shared daemon.
 	Provisioner RunnerProvisioner
 }

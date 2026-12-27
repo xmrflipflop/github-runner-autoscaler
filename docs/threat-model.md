@@ -60,6 +60,21 @@ architecture reduces blast radius compared with persistent runners; it is
    underlying daemon or host.** If the nested daemon or host is compromised,
    runner ephemerality is irrelevant.
 
+### Multiple scale sets in one deployment
+
+Scale sets of different repositories or organisations managed by one
+controller share the dedicated daemon, its aggregate CPU/memory/PID budget,
+its default bridge network and the host kernel. Ownership labels, scoped
+clients and per-scale-set state keep the controller from ever acting on one
+scale set's runners through another, but they do not isolate the
+workloads: a job of one repository can consume resources another
+repository's jobs need (aggregate mode), and can reach network services that
+a job of another repository exposes on its runner. `global.max_runners`
+bounds the number of runners, not their resource use. Treat all repositories
+of one deployment as one trust domain and use separate deployments (separate
+daemons, ideally separate hosts or VMs) for workloads of materially
+different trust levels.
+
 ## Required external network controls
 
 The supplied Compose files do **not** enforce outbound network restrictions.

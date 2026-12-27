@@ -150,7 +150,7 @@ func (m *Manager) githubSession(ctx context.Context, c *Controller) (messageSess
 	if m.cfg.Source != config.SourceEnvironment {
 		owner = m.cfg.ControllerInst + "-" + c.ss.ID
 	}
-	s, err := c.sessions.MessageSession(ctx, c.ScaleSetID(), owner)
+	s, err := c.sessions.OpenSession(ctx, c.ScaleSetID(), owner)
 	if err != nil {
 		return nil, err
 	}

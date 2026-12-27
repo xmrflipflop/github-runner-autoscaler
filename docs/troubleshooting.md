@@ -111,6 +111,14 @@ switch to `RUNNER_RESOURCE_LIMIT_MODE=strict` with per-runner limits (see
 the `compose.runner-limits.yaml` overlay) if the nested daemon supports
 cgroup enforcement.
 
+## Multi-scale-set deployments
+
+See the troubleshooting table in
+[multi-scale-set.md](multi-scale-set.md#troubleshooting): legacy variables
+combined with `CONFIG_FILE`, startup refused because a removed or
+re-identified scale set still owns runners, degraded readiness of one scale
+set, and over-capacity after a reduced limit.
+
 ## Getting more information
 
 ```bash

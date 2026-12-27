@@ -1,0 +1,100 @@
+# github-runner-autoscaler multi-scale-set configuration (schema version 1).
+#
+# Copy to config.yaml (mounted read-only at /etc/autoscaler/config.yaml) and
+# edit. Validate before (re)starting the controller:
+#
+#   docker compose run --rm --no-deps controller validate-config
+#
+# The full reference is docs/configuration.md. Unknown keys, duplicate keys
+# and unsupported versions are rejected. Changes take effect only when the
+# controller is recreated (docker compose up -d); there is no live reload.
+
+version: 1
+
+global:
+  # Hard limit on runner containers that exist or may exist across ALL scale
+  # sets (provisioning, idle, running, being cleaned up, unknown). The sum of
+  # the per-scale-set limits below may exceed it.
+  max_runners: 4
+  # Limit on unresolved provisioning operations across all scale sets.
+  max_concurrent_provisioning: 2
+  # Work-conserving round-robin (the only supported policy).
+  scheduling: round-robin
+
+# Inherited by every scale set that does not set the value itself. An
+# explicitly configured value, including 0, always wins.
+defaults:
+  authentication: personal-github-app
+  runner_group: Default
+
+  # Warm pool per scale set: a target, not a reservation. Idle warm runners
+  # are withdrawn when other scale sets have queued jobs and the global
+  # limit is reached.
+  min_idle_runners: 0
+  max_runners: 2
+  max_concurrent_provisioning: 2
+
+  registration_timeout: 5m
+  idle_timeout: 10m
+  max_lifetime: 6h
+
+# Named GitHub App authentication profiles. One App installation with access
+# to several repositories is reused by all of them; separate trust
+# boundaries (other organisations) use separate profiles. Every key file must
+# be mounted read-only into the controller (see compose.yaml).
+authentication:
+  personal-github-app:
+    type: github-app
+    client_id: "YOUR_APP_CLIENT_ID"
+    installation_id: 12345678
+    private_key_file: /run/secrets/github-app.pem
+
+  # organisation-github-app:
+  #   type: github-app
+  #   client_id: "YOUR_OTHER_APP_CLIENT_ID"
+  #   installation_id: 87654321
+  #   private_key_file: /run/secrets/organisation-app.pem
+
+# Independently managed scale sets. `id` is the stable local identity used in
+# state, ownership labels, logs and metrics: lower-case letters, digits and
+# hyphens; never change it while the scale set owns runners. Workflows target
+# the scale set NAME (runs-on: docker-ci); identical names in different
+# repositories are independent scale sets.
+scale_sets:
+  - id: repo-a
+    github_url: https://github.com/YOUR_USER/repo-a
+    name: docker-ci
+    labels:
+      - docker-ci
+    max_runners: 3
+
+  - id: repo-b
+    github_url: https://github.com/YOUR_USER/repo-b
+    name: docker-ci
+    labels:
+      - docker-ci
+
+  - id: repo-c
+    github_url: https://github.com/YOUR_USER/repo-c
+    name: docker-ci
+    labels:
+      - docker-ci
+    max_runners: 1
+
+  # An organisation-level scale set with its own App (uncomment the profile
+  # above and its key mount in compose.yaml):
+  # - id: organisation-ci
+  #   github_url: https://github.com/example-organisation
+  #   authentication: organisation-github-app
+  #   name: organisation-ci
+  #   labels:
+  #     - organisation-ci
+  #   max_runners: 2
+
+  # Draining a scale set before removing it: set max_runners: 0 (and
+  # min_idle_runners: 0), restart the controller, wait until it owns no
+  # runners, then delete the entry. See docs/operations.md.
+
+  # Migrating from a single-scale-set (environment variable) deployment:
+  # give the scale set it managed `adopt_legacy_runners: true` (or the id
+  # "default"). See docs/upgrades.md.

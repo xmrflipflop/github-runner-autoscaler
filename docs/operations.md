@@ -24,25 +24,35 @@ the controller's network namespace):
 
 - `GET /healthz` — liveness. Always 200 while the process runs.
 - `GET /readyz` — readiness. 503 until the controller completes its startup
-  sequence: valid configuration, Docker availability, successful GitHub
-  authentication, scale set registration, runner image verification, restart
-  reconciliation and message session establishment. The controller marks
-  itself ready only after all of these succeed; readiness is never reported
-  merely because the process started.
+  sequence (valid configuration, Docker availability, runner image
+  verification, ownership checks and restart reconciliation of every scale
+  set) AND at least one scale set has resolved its remote scale set and
+  established its message session. Readiness is never reported merely
+  because the process started.
 
 Readiness is **dynamic**, not a one-way latch: it is re-evaluated every two
-seconds and is the startup gate AND three independent signals, each shown
-in the response `details` map and each recovering automatically:
+seconds and is the startup gate AND independent signals, each shown in the
+response `details` map and each recovering automatically:
 
 | Detail | Ready when |
 | - | - |
-| `docker` | The latest Docker operation succeeded. It drops when Docker reconciliation (`ListManaged`) fails and recovers on the next successful Docker operation (reconciliation, runner creation or removal), independent of GitHub message handling. |
-| `github_session` | The latest GitHub message-session poll succeeded and one succeeded within the last 3 minutes (a long poll returns within about a minute even without messages). |
+| `docker` | The latest Docker operation succeeded. It drops when Docker reconciliation fails and recovers on the next successful Docker operation (reconciliation, runner creation or removal), independent of GitHub message handling. The daemon is shared by all scale sets. |
 | `event_loop` | The single decision loop completed an iteration within three reconcile intervals (it ticks every 30s), i.e. it is not wedged. |
+| `state` | The latest persistent state write succeeded. |
+| `scheduler` | Global capacity accounting is complete (no managed container belongs to an unknown scale set) and the latest scheduling pass could persist its provisioning intents. |
+| `scale_sets` | At least one scale set is healthy: its remote scale set is resolved and its message session polled successfully within the last 3 minutes. |
+| `github_session` | Legacy environment mode only (the 1.x name): identical to `scale_sets`. |
+
+The response also lists every scale set under `scale_sets` with
+`scale_set_resolved`, `github_session` and the last `error`, and sets
+`degraded: true` when any scale set is unhealthy. A degraded controller is
+still ready: healthy scale sets keep operating, and one unavailable
+repository never makes the controller unready or causes restarts. Each
+scale set's session reconnects independently with bounded exponential
+backoff and jitter.
 
 An idle scale set is **not** unhealthy: readiness does not depend on job
-availability. Temporary GitHub outages do not cause restart loops; the
-listener reconnects with bounded exponential backoff and jitter.
+availability.
 
 To probe from the host without publishing the port:
 
@@ -57,10 +67,21 @@ docker run --rm --network <project>_default curlimages/curl:latest \
 
 When `METRICS_ADDR` is set, Prometheus-format metrics are served at `/metrics`
 on that address. Namespace: `github_runner_autoscaler_`. Metrics cover
-desired/idle/running/provisioning runner counts, failed starts, completed
-jobs, provision latency, reconciliation/API failures and last successful
-reconciliation. Metrics never contain secrets and never use unbounded runner
-names or job IDs as labels. The endpoint is not published by default.
+desired/idle/running/provisioning runner counts (totals), failed starts,
+completed jobs, provision latency, reconciliation/API failures and last
+successful reconciliation, plus global capacity and scheduler metrics and
+per-scale-set metrics labelled `scale_set="<id>"` (see
+[multi-scale-set.md](multi-scale-set.md#observability)). Labels are limited
+to configured scale set IDs and fixed enumerations; metrics never contain
+secrets and never use runner names or job IDs as labels. The endpoint is not
+published by default.
+
+## Scale sets
+
+Adding, draining, removing and re-identifying scale sets, and migrating from
+the environment configuration, are described in
+[multi-scale-set.md](multi-scale-set.md#adding-draining-and-removing-scale-sets).
+Every log entry of a scale set carries `scale_set=<id>`.
 
 ## Runner diagnostics
 

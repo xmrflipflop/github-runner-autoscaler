@@ -93,9 +93,48 @@ docker compose pull controller
 docker compose up -d --no-deps --force-recreate controller
 ```
 
-State written by a newer controller version is ignored safely if the older
-version cannot read it (the state format is versioned and corrupt/foreign
-state is discarded in favour of label-based reconciliation).
+State compatibility:
+
+- **2.x and later reading 1.x state** (version 1, no `version` field): the
+  records are migrated to version 2 and adopted by the scale set that adopts
+  legacy runners (implied in environment mode). Nothing is discarded; without
+  an adopter in file mode, startup fails closed with instructions.
+- **A controller reading state written by a newer schema version** refuses to
+  start instead of overwriting it.
+- **Rolling back from multi-scale-set support to 1.x** is supported for
+  single-scale-set (environment mode) deployments only. A 1.x controller
+  reads no runner records from version 2 state and falls back to Docker
+  ownership-label reconciliation (running containers are recovered as
+  unknown and never removed by inference); pending identity deregistrations
+  recorded in version 2 state are not resumed (GitHub expires offline
+  ephemeral identities on its own). Before rolling back a multi-scale-set
+  deployment, drain every scale set other than the one 1.x will manage
+  (`max_runners: 0`, wait for zero runners), remove `CONFIG_FILE` and
+  restore the environment variables: 1.x knows nothing about local scale
+  set IDs and could otherwise act on another scale set's runners that carry
+  the same numeric remote scale set ID.
+
+## Upgrading to multi-scale-set support
+
+Existing deployments keep working unchanged: with `CONFIG_FILE` unset the
+environment variables configure one scale set (local ID `default`), the
+state file is migrated to version 2 on the first start, and 1.x runner
+containers are adopted with their running jobs preserved. Visible changes:
+
+- `validate-config` prints a structured effective configuration (source,
+  infrastructure, global limits, authentication profiles, scale sets with
+  value origins) instead of a flat map;
+- `/readyz` adds the `state`, `scheduler` and `scale_sets` details, a
+  per-scale-set section and a `degraded` flag (the 1.x `github_session`
+  detail is still reported in environment mode);
+- `/metrics` adds global and per-scale-set metrics (1.x names unchanged);
+- new runner containers carry the `scale-set-local-id` and `github-url`
+  ownership labels;
+- a session failure no longer stops the controller: the scale set's session
+  reconnects with backoff while readiness reports it.
+
+To serve more repositories, move to a configuration file as described in
+[multi-scale-set.md](multi-scale-set.md#migrating-from-environment-configuration).
 
 ## Runner image upgrade
 

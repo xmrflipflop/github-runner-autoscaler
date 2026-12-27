@@ -33,10 +33,16 @@ type actionsAPI struct {
 }
 
 func newActionsAPI(s e2eSettings) *actionsAPI {
+	return newActionsAPIFor(s, s.Owner, s.Repo)
+}
+
+// newActionsAPIFor returns the API helper for another test repository on
+// the same host (the token must cover it).
+func newActionsAPIFor(s e2eSettings, owner, repo string) *actionsAPI {
 	return &actionsAPI{
 		base:           s.APIBase,
-		owner:          s.Owner,
-		repo:           s.Repo,
+		owner:          owner,
+		repo:           repo,
 		token:          s.Token,
 		httpClient:     &http.Client{Timeout: 60 * time.Second},
 		requestTimeout: 30 * time.Second,

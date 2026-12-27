@@ -307,6 +307,26 @@ func (c *Client) runnerGroupID(ctx context.Context, name string) (int, error) {
 	return group.ID, nil
 }
 
+// MessageSession is an open message session (*scaleset.MessageSessionClient):
+// the upstream listener's client plus Close, which deletes the session.
+type MessageSession interface {
+	GetMessage(ctx context.Context, lastMessageID, maxCapacity int) (*scaleset.RunnerScaleSetMessage, error)
+	DeleteMessage(ctx context.Context, messageID int) error
+	AcquireJobs(ctx context.Context, requestIDs []int64) ([]int64, error)
+	Session() scaleset.RunnerScaleSetSession
+	Close(ctx context.Context) error
+}
+
+// OpenSession opens a message session for the scale set (see
+// MessageSession).
+func (c *Client) OpenSession(ctx context.Context, scaleSetID int, owner string) (MessageSession, error) {
+	s, err := c.MessageSession(ctx, scaleSetID, owner)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
 // MessageSession opens a message session for the scale set.
 func (c *Client) MessageSession(ctx context.Context, scaleSetID int, owner string) (*scaleset.MessageSessionClient, error) {
 	session, err := c.inner.MessageSessionClient(ctx, scaleSetID, owner)

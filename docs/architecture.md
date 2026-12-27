@@ -4,13 +4,18 @@
 
 ```text
 cmd/github-runner-autoscaler   CLI entrypoint: run, validate-config, preflight, --version
-internal/config                typed environment configuration + validation (fails closed)
+internal/config                typed configuration: versioned YAML (CONFIG_FILE) or legacy
+                               environment, one unified multi-scale-set model (fails closed)
 internal/security              secret redaction registry + redacting slog handler
-internal/github                Scale Set SDK wrapper: auth, scale set ensure, JIT configs
-internal/docker                hardened runner provisioner (Docker API)
-internal/reconcile             lifecycle state machine, capacity policy, expiry, recovery
-internal/controller            orchestration: listener loop, scaling, draining, metrics
-internal/state                 minimal atomic reconciliation state (no secrets)
+internal/github                Scale Set SDK wrapper: per-scale-set scoped clients, shared
+                               token caches, scale set ensure, JIT configs, deregistration
+internal/docker                hardened runner provisioner (Docker API); scale-set-scoped
+                               views enforcing the ownership identity
+internal/reconcile             lifecycle state machine, capacity policy, expiry, recovery,
+                               global round-robin scheduler (pure)
+internal/controller            Manager (event loop, recovery, scheduling, readiness, drain),
+                               one Controller and session supervisor per scale set
+internal/state                 versioned atomic reconciliation state per scale set (no secrets)
 internal/health                liveness/readiness HTTP endpoints
 internal/telemetry             optional Prometheus-format metrics (stdlib only)
 test/integration               Docker daemon integration tests (build tag: integration)
@@ -54,7 +59,14 @@ desired = min(max_runners, assigned_jobs + min_idle_runners)
 ```
 
 `assigned_jobs` includes queued and running jobs per GitHub's current API
-semantics. `MAX_RUNNERS` bounds the physical runner count
+semantics. With several scale sets the formula applies per scale set and a
+global scheduler shares `global.max_runners` between them (work-conserving
+round-robin, job demand before warm pools); each session advertises its
+runners plus a share of the free global capacity through
+`listener.SetMaxRunners`, never the whole global capacity (see
+[multi-scale-set.md](multi-scale-set.md#capacity)). In single-scale-set mode
+the global limit equals `MAX_RUNNERS` and behaviour is unchanged.
+`MAX_RUNNERS` bounds the physical runner count
 (`Tracker.Physical`): provisioning records, including creations whose
 outcome is ambiguous, idle and running runners, and cleaning or unknown
 records that still reference a container. Only records confirmed to hold no
@@ -65,10 +77,15 @@ the listener's `MaxRunners` configuration.
 
 ## Event loop
 
-A single controller event loop makes every lifecycle decision. Listener
-messages and reconciliation ticks (every 30 seconds) are processed strictly
-one at a time, so provisioning, adoption, cleanup and capacity decisions are
-totally ordered. The runner tracker hands out copies, never live references.
+A single controller event loop (owned by the Manager) makes every lifecycle
+decision for every scale set. Listener messages of all scale sets and
+reconciliation ticks (every 30 seconds) are processed strictly one at a
+time, so provisioning, adoption, cleanup and capacity decisions are totally
+ordered across scale sets, and global capacity reservation is atomic (a
+grant becomes a persisted provisioning record before the next decision).
+GitHub and Docker calls made from the loop are bounded by timeouts, and a
+scale set whose GitHub calls time out has them suspended briefly, so one
+slow scope cannot stall the others. The runner tracker hands out copies, never live references.
 Each tick, independent of GitHub messages:
 
 1. reconciles Docker state: exited and vanished runners, ambiguous creations
@@ -88,9 +105,13 @@ Each tick, independent of GitHub messages:
 5. re-runs capacity reconciliation from the last authoritative statistics,
    so failed provisioning is retried without a new GitHub message.
 
-On shutdown the loop is stopped and joined before drain and the final state
-write. Recoverable Docker failures are never returned to the listener: in
-the Scale Set client an error from `Scale` stops the listener.
+On shutdown, provisioning stops for every scale set, the session
+supervisors close their sessions, and the loop is stopped and joined before
+drain and the final state write. Recoverable Docker failures are never
+returned to the listener: in the Scale Set client an error from `Scale`
+stops the listener. When a listener does stop (a GitHub error, an expired
+session), only that scale set's supervisor reconnects, with bounded
+exponential backoff and jitter; the other scale sets are unaffected.
 
 ## Runner lifecycle
 
@@ -184,20 +205,26 @@ restarts.
 
 ## Persistence
 
-Only minimal non-secret state is persisted (`STATE_DIR`): runner names,
-container IDs, phases and timestamps. Writes are atomic (temp file +
-rename) and synced (file and directory). Intents are flushed before the
+Only minimal non-secret state is persisted (`STATE_DIR`): per scale set
+(keyed by its local ID) the remote identity (normalised scope, scale set
+name, remote ID), runner names, container IDs, job IDs, phases and
+timestamps, and pending identity deregistrations. The file is versioned
+(version 2; version 1 files of single-scale-set controllers are migrated,
+never discarded; files of a newer version are refused, never overwritten).
+Writes are atomic (temp file + rename) and synced (file and directory). Intents are flushed before the
 side effect they announce: a provisioning record before the JIT
 configuration request and container creation (provisioning stops if it
 cannot be written), a cleaning record before container removal, and a
 pending deregistration before the GitHub call. A crash in between leaves a
-record the next start reconciles. Corrupt or foreign state is ignored
-rather than trusted. Without
+record the next start reconciles. Corrupt state is ignored rather than
+trusted; state of another instance is refused while it still references
+runners. Without
 `STATE_DIR` the controller runs ephemeral and relies solely on Docker
 ownership labels plus GitHub state for recovery.
 
 At startup the controller takes an exclusive `flock` on `controller.lock`
-in `STATE_DIR` and fails closed if another process holds it. **Scope:** the
+in `STATE_DIR`, before reading the state file, and fails closed if another
+process holds it. **Scope:** the
 lock only protects against two controller processes on the same host
 sharing the same state directory. It is not distributed scale set
 ownership or leader election: two controllers on different hosts, or with
