@@ -12,9 +12,12 @@
 version: 1
 
 global:
-  # Hard limit on runner containers that exist or may exist across ALL scale
-  # sets (provisioning, idle, running, being cleaned up, unknown). The sum of
-  # the per-scale-set limits below may exceed it.
+  # Limit on runner containers that exist or may exist across ALL scale sets
+  # (provisioning, idle, running, being cleaned up, unknown). Not an
+  # unconditional hard limit: a container the daemon creates after a lost
+  # creation's 4-minute hold exceeds it until retired (see
+  # docs/multi-scale-set.md, "Physical capacity accounting"). The sum of the
+  # per-scale-set limits below may exceed it.
   max_runners: 4
   # Limit on unresolved provisioning operations across all scale sets.
   max_concurrent_provisioning: 2

@@ -39,9 +39,11 @@ remaining limitations.
   approved image digest and a GitHub App key. No compilers, no image builds.
 - **Many repositories, one budget.** One controller can serve several
   repositories, organisations or scale sets from a versioned YAML file, on
-  one dedicated rootless daemon, under a hard global runner limit with
+  one dedicated rootless daemon, under a global runner limit with
   work-conserving round-robin scheduling
-  ([multiple scale sets](docs/multi-scale-set.md)).
+  ([multiple scale sets](docs/multi-scale-set.md); the limit has one
+  documented exception for lost Docker creation responses, see
+  [physical capacity accounting](docs/multi-scale-set.md#physical-capacity-accounting)).
 
 ## Architecture
 

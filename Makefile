@@ -11,7 +11,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.dat
 
 export GOTOOLCHAIN := local
 
-.PHONY: all build fmt vet lint test test-race test-integration test-e2e security govulncheck clean image verify
+.PHONY: all build fmt vet lint tidy-check test test-race test-integration test-e2e security govulncheck clean image verify
 
 all: fmt vet lint test build
 
@@ -26,6 +26,9 @@ vet:
 
 lint:
 	golangci-lint run ./...
+
+tidy-check:
+	go mod tidy -diff
 
 test:
 	go test ./...
@@ -45,7 +48,7 @@ security: govulncheck
 govulncheck:
 	govulncheck ./...
 
-verify: fmt vet test-race govulncheck
+verify: fmt vet tidy-check test-race govulncheck
 	go mod verify
 
 image:

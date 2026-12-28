@@ -84,7 +84,11 @@
         "gomod"
       ],
       "groupName": "go-modules",
-      "commitMessageTopic": "go modules"
+      "commitMessageTopic": "go modules",
+      "postUpdateOptions": [
+        "gomodTidy",
+        "gomodUpdateImportPaths"
+      ]
     },
     {
       "description": "Dockerfile base images (ARG GO_BUILDER / RUNTIME_BASE, tag + digest) are reviewed individually.",
@@ -113,7 +117,21 @@
       ]
     },
     {
-      "description": "Automerge non-major updates once every status check on the PR passes. Renovate merges itself (platformAutomerge false): main has no required checks, so it is Renovate that waits for green CI. Major updates stay manual.",
+      "description": "The controller's own image in the examples (CONTROLLER_IMAGE) follows its releases: docs(examples), a hidden changelog type, so pinning a new release in the examples never cuts another release (chore(deps) would).",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchFileNames": [
+        "examples/**"
+      ],
+      "matchDepNames": [
+        "ghcr.io/xmrflipflop/github-runner-autoscaler"
+      ],
+      "semanticCommitType": "docs",
+      "semanticCommitScope": "examples"
+    },
+    {
+      "description": "Automerge non-major updates once every status check on the PR passes. Renovate merges itself (platformAutomerge false) and waits for green CI; main additionally requires the CI and Security checks (repository ruleset). Major updates stay manual.",
       "matchUpdateTypes": [
         "minor",
         "patch",

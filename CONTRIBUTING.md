@@ -68,8 +68,13 @@ What Renovate tracks:
 
 Automerge: minor, patch, digest and pin updates are merged by Renovate itself
 (`platformAutomerge: false`) once **every** status check on the PR has
-passed; a failing or pending check blocks the merge. `main` has no branch
-protection or required checks, so GitHub native auto-merge is not used.
+passed; a failing or pending check blocks the merge. GitHub native
+auto-merge is not used. `main` is protected by repository rulesets: pull
+requests with one approval, and the CI (*Build and test*, *Lint*, *Build
+controller image (no push)*) and Security (*Dependency vulnerability scan*,
+*Secret scan*, *Shell scripts (ShellCheck + verify.sh tests)*, *Container
+image scan*) checks are required without bypass. Renaming one of these jobs
+requires updating the ruleset.
 Major updates are never automerged. An automerged `chore(deps)` commit
 publishes `edge` and updates the Release Please PR; stable releases still
 need the release PR merged manually and a qualifying E2E run on that tree.
