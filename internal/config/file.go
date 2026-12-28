@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // SupportedVersion is the only supported configuration file schema version.
@@ -103,32 +103,36 @@ type fileScaleSet struct {
 // Bare numbers are rejected: their unit would be ambiguous.
 type duration struct{ d time.Duration }
 
+// The decoder prefixes the error with the line number.
 func (d *duration) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
-		return fmt.Errorf("line %d: duration must be a string such as \"5m\" or \"6h\"", n.Line)
+		return fmt.Errorf("duration must be a string such as \"5m\" or \"6h\"")
 	}
 	v, err := time.ParseDuration(n.Value)
 	if err != nil {
-		return fmt.Errorf("line %d: invalid duration %q", n.Line, n.Value)
+		return fmt.Errorf("invalid duration %q", n.Value)
 	}
 	d.d = v
 	return nil
 }
 
 // decodeFile strictly decodes a configuration document: unknown fields,
-// duplicate keys, multiple documents and type mismatches are errors.
+// duplicate keys, multiple documents and type mismatches are errors. The
+// strict options are explicit rather than relying on yaml v4 defaults.
 func decodeFile(data []byte) (*fileConfig, error) {
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
+	dec, err := yaml.NewLoader(bytes.NewReader(data), yaml.WithKnownFields(), yaml.WithUniqueKeys())
+	if err != nil {
+		return nil, err
+	}
 	var fc fileConfig
-	if err := dec.Decode(&fc); err != nil {
+	if err := dec.Load(&fc); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("configuration file is empty")
 		}
 		return nil, err
 	}
 	var extra yaml.Node
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+	if err := dec.Load(&extra); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("configuration file must contain exactly one YAML document")
 	}
 	return &fc, nil

@@ -16,6 +16,7 @@ import (
 const (
 	personalProfile = "personal-github-app"
 	alreadyDefined  = "already defined"
+	oneDocument     = "exactly one YAML document"
 )
 
 // testKeyPEM returns a freshly generated PKCS#8 private key in PEM form, so
@@ -294,7 +295,7 @@ func TestFileRejections(t *testing.T) {
 		{"duplicate profile name", strings.Replace(minimal, "scale_sets:", "  app:\n    type: github-app\nscale_sets:", 1), nil, alreadyDefined},
 		{"unsupported version", strings.Replace(minimal, "version: 1", "version: 2", 1), nil, "unsupported configuration version 2"},
 		{"missing version", strings.Replace(minimal, "version: 1\n", "", 1), nil, "version is required"},
-		{"two documents", minimal + "---\nversion: 1\n", nil, "exactly one YAML document"},
+		{"two documents", minimal + "---\nversion: 1\n", nil, oneDocument},
 		{"empty file", "", nil, "empty"},
 		{"no scale sets", strings.Split(minimal, "scale_sets:")[0], nil, "at least one scale set"},
 		{"missing global max", strings.Replace(minimal, "global:\n  max_runners: 4\n", "", 1), nil, "global.max_runners is required"},
@@ -430,5 +431,90 @@ func TestParseScopeNormalisation(t *testing.T) {
 		if s.Key() != wantKey {
 			t.Errorf("ParseScope(%q).Key() = %q, want %q", in, s.Key(), wantKey)
 		}
+	}
+}
+
+// TestFileYAMLDecodingSemantics pins how the YAML library decodes the
+// configuration schema, so a parser upgrade cannot silently change accepted
+// values. Every expectation was verified identical under go.yaml.in/yaml v3
+// and v4, except a fractional number for an integer field: v3 truncated
+// "2.5" to 2, v4 rejects it.
+func TestFileYAMLDecodingSemantics(t *testing.T) {
+	intp := func(fc *fileConfig) *int { return fc.Global.MaxRunners }
+	accepted := []struct {
+		name string
+		doc  string
+		get  func(*fileConfig) any
+		want any
+	}{
+		{"decimal", "global:\n  max_runners: 10\n", func(fc *fileConfig) any { return *intp(fc) }, 10},
+		{"leading zero is octal", "global:\n  max_runners: 010\n", func(fc *fileConfig) any { return *intp(fc) }, 8},
+		{"0o octal", "global:\n  max_runners: 0o10\n", func(fc *fileConfig) any { return *intp(fc) }, 8},
+		{"hex", "global:\n  max_runners: 0x10\n", func(fc *fileConfig) any { return *intp(fc) }, 16},
+		{"underscores", "global:\n  max_runners: 1_0\n", func(fc *fileConfig) any { return *intp(fc) }, 10},
+		{"integral float", "global:\n  max_runners: 2.0\n", func(fc *fileConfig) any { return *intp(fc) }, 2},
+		{"explicit zero is set", "global:\n  max_runners: 0\n", func(fc *fileConfig) any { return *intp(fc) }, 0},
+		{"null is omitted", "global:\n  max_runners: null\n", func(fc *fileConfig) any { return intp(fc) == nil }, true},
+		{"tilde is omitted", "global:\n  max_runners: ~\n", func(fc *fileConfig) any { return intp(fc) == nil }, true},
+		{"empty value is omitted", "global:\n  max_runners:\n", func(fc *fileConfig) any { return intp(fc) == nil }, true},
+		{"bool yes", "scale_sets:\n  - id: a\n    adopt_legacy_runners: yes\n", func(fc *fileConfig) any { return *fc.ScaleSets[0].AdoptLegacyRunners }, true},
+		{"bool on", "scale_sets:\n  - id: a\n    adopt_legacy_runners: on\n", func(fc *fileConfig) any { return *fc.ScaleSets[0].AdoptLegacyRunners }, true},
+		{"bool False", "scale_sets:\n  - id: a\n    adopt_legacy_runners: False\n", func(fc *fileConfig) any { return *fc.ScaleSets[0].AdoptLegacyRunners }, false},
+		{"number as string field", "global:\n  scheduling: 5\n", func(fc *fileConfig) any { return *fc.Global.Scheduling }, "5"},
+		{"plain duration", "defaults:\n  max_lifetime: 5m\n", func(fc *fileConfig) any { return fc.Defaults.MaxLifetime.d }, 5 * time.Minute},
+		{"quoted duration", "defaults:\n  max_lifetime: \"6h\"\n", func(fc *fileConfig) any { return fc.Defaults.MaxLifetime.d }, 6 * time.Hour},
+		{"alias", "global:\n  max_runners: &n 3\ndefaults:\n  max_runners: *n\n", func(fc *fileConfig) any { return *fc.Defaults.MaxRunners }, 3},
+		{"merge key", "global: &g\n  max_runners: 3\ndefaults:\n  <<: *g\n", func(fc *fileConfig) any { return *fc.Defaults.MaxRunners }, 3},
+		{"explicit key overrides merge key", "global: &g\n  max_runners: 3\ndefaults:\n  <<: *g\n  max_runners: 4\n", func(fc *fileConfig) any { return *fc.Defaults.MaxRunners }, 4},
+		{"byte order mark", "\ufeffversion: 1\n", func(fc *fileConfig) any { return *fc.Version }, 1},
+		{"explicit document start", "---\nversion: 1\n", func(fc *fileConfig) any { return *fc.Version }, 1},
+		{"labels", "scale_sets:\n  - id: a\n    labels: [gpu, \"x86\"]\n", func(fc *fileConfig) any { return strings.Join(fc.ScaleSets[0].Labels, ",") }, "gpu,x86"},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, err := decodeFile([]byte(tc.doc))
+			if err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			if got := tc.get(fc); got != tc.want {
+				t.Fatalf("decoded %v (%T), want %v (%T)", got, got, tc.want, tc.want)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name, doc, wantErr string
+	}{
+		{"unknown field", "versio: 1\n", "line 1: field versio not found"},
+		{"unknown nested field", "global:\n  max_runner: 1\n", "line 2: field max_runner not found"},
+		{"duplicate key", "version: 1\nversion: 2\n", `line 2: mapping key "version" already defined at line 1`},
+		{"duplicate nested key", "global:\n  max_runners: 1\n  max_runners: 2\n", `line 3: mapping key "max_runners" already defined at line 2`},
+		{"quoted number for int", "global:\n  max_runners: \"4\"\n", "line 2: cannot construct !!str `4` into int"},
+		{"fractional number for int", "global:\n  max_runners: 2.5\n", "line 2: cannot construct !!float `2.5` into int"},
+		{"quoted bool for bool", "scale_sets:\n  - id: a\n    adopt_legacy_runners: \"true\"\n", "line 3:"},
+		{"scalar for list", "scale_sets:\n  - id: a\n    labels: x\n", "line 3:"},
+		{"list for mapping", "global: [1]\n", "line 1:"},
+		{"bare number duration", "defaults:\n  max_lifetime: 300\n", `line 2: duration must be a string such as "5m" or "6h"`},
+		{"tagged number duration", "defaults:\n  max_lifetime: !!str 300\n", `line 2: invalid duration "300"`},
+		{"invalid duration", "defaults:\n  max_lifetime: 5x\n", `line 2: invalid duration "5x"`},
+		{"empty", "", "configuration file is empty"},
+		{"comments only", "# nothing\n", "configuration file is empty"},
+		{"two documents", "version: 1\n---\nversion: 1\n", oneDocument},
+		{"invalid second document", "version: 1\n---\n: : :\n", oneDocument},
+		{"syntax error", "global: {max_runners: 1\n", ""},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decodeFile([]byte(tc.doc))
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err, tc.wantErr)
+			}
+			if strings.Contains(err.Error(), "line 2: line 2") {
+				t.Fatalf("line number repeated: %q", err)
+			}
+		})
 	}
 }

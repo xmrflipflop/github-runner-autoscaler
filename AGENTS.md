@@ -112,8 +112,10 @@ go mod verify
 ## Architecture notes
 
 - Multi-scale-set (docs/multi-scale-set.md): `CONFIG_FILE` selects the
-  versioned YAML (`internal/config/file.go`, strict go.yaml.in/yaml/v3:
-  KnownFields + duplicate keys; pointer fields distinguish omitted from 0);
+  versioned YAML (`internal/config/file.go`, strict go.yaml.in/yaml/v4
+  `NewLoader` with explicit `WithKnownFields`/`WithUniqueKeys`; pointer
+  fields distinguish omitted from 0; `TestFileYAMLDecodingSemantics` pins
+  the decoded values; v3 is only an indirect test dependency of testify);
   unset -> legacy env translated to ONE scale set with local ID `default`
   (`adopt_legacy_runners` implied). Legacy scale-set env vars + CONFIG_FILE
   are rejected. One implementation: `controller.Manager` (manager.go) owns
