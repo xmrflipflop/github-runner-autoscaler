@@ -84,7 +84,11 @@
         "gomod"
       ],
       "groupName": "go-modules",
-      "commitMessageTopic": "go modules"
+      "commitMessageTopic": "go modules",
+      "postUpdateOptions": [
+        "gomodTidy",
+        "gomodUpdateImportPaths"
+      ]
     },
     {
       "description": "Dockerfile base images (ARG GO_BUILDER / RUNTIME_BASE, tag + digest) are reviewed individually.",
