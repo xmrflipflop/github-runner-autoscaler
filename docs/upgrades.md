@@ -131,7 +131,19 @@ containers are adopted with their running jobs preserved. Visible changes:
 - new runner containers carry the `scale-set-local-id` and `github-url`
   ownership labels;
 - a session failure no longer stops the controller: the scale set's session
-  reconnects with backoff while readiness reports it.
+  reconnects with backoff while readiness reports it;
+- ownership is verified strictly: a 1.x container is adopted only when it
+  carries the 1.x `scale-set-id` and `scale-set-name` labels (every container
+  a 1.x controller created does) matching the adopting scale set; until the
+  remote scale set is resolved, exited 1.x containers are kept (counted)
+  rather than removed. A container with incomplete or conflicting labels
+  refuses startup ([quarantined containers](operations.md#quarantined-containers));
+- the capacity advertised to GitHub beyond free runner capacity is bounded
+  by `global.admission.max_probe_slots` (default 1) instead of one probe slot
+  per scale set; a single scale set behaves as before;
+- a container creation that times out holds its slot for up to 4 minutes
+  (instead of being released at the next reconciliation), also across a
+  restart.
 
 To serve more repositories, move to a configuration file as described in
 [multi-scale-set.md](multi-scale-set.md#migrating-from-environment-configuration).

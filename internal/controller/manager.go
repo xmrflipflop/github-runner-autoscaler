@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -49,6 +50,9 @@ type Deps struct {
 	Logger    *slog.Logger
 	Metrics   *telemetry.Metrics
 	ScaleSets []ScaleSetDeps
+	// ReconcileInterval overrides the reconciliation tick interval (0 =
+	// default, 30s). Used by tests.
+	ReconcileInterval time.Duration
 }
 
 // Manager coordinates every configured scale set within one controller
@@ -80,22 +84,63 @@ type Manager struct {
 	// sessionBackoff is the reconnect delay after a session ended.
 	sessionBackoff func(attempt int) time.Duration
 
+	// githubPassBudget bounds the time one scale set's maintenance GitHub
+	// calls (status lookups, deregistrations) may take in one event-loop
+	// operation; the remaining calls are deferred to a later pass so one
+	// slow scope cannot monopolise the shared loop.
+	githubPassBudget time.Duration
+
 	// Owned by the event loop.
-	cursor       int
+	cursor      int
+	probeCursor int
+	tickStart   int
+	leases      reconcile.ProbeLeases
+	// Global physical accounting from the latest complete inventory:
+	// unattributed counts containers no tracker represents (quarantined
+	// plus untracked), untracked those of them attributed to a scale set
+	// (also charged to its own limit), quarantined those whose ownership
+	// cannot be verified.
 	unattributed int
+	quarantined  int
+	untracked    map[string]int
+	// inventoryCurrent reports that accounting was refreshed from a
+	// complete inventory in the current pass; removed holds containers
+	// confirmed removed since that inventory was taken.
+	inventoryCurrent bool
+	removed          map[string]bool
+	quarantineSeen   map[string]bool
+
+	backlog atomic.Int32
 
 	mu            sync.Mutex
 	dockerOK      bool
+	inventoryOK   bool
 	stateOK       bool
 	schedulerOK   bool
 	loopHeartbeat time.Time
 }
 
+// defaultGitHubPassBudget is the default githubPassBudget.
+const defaultGitHubPassBudget = 20 * time.Second
+
+// probeLeaseMax bounds how long a probe lease lasts when its holder does
+// not complete a long poll (a long poll returns within about a minute).
+const probeLeaseMax = 3 * time.Minute
+
+// Event-loop operation kinds (metrics label values).
+const (
+	opMessage = telemetry.OpMessage
+	opTick    = telemetry.OpTick
+	opControl = telemetry.OpControl
+)
+
 // loopRequest carries one unit of work (a listener message, a scale set
 // resolution) into the event loop.
 type loopRequest struct {
-	fn   func() error
-	done chan error
+	kind   string
+	queued time.Time
+	fn     func() error
+	done   chan error
 }
 
 // NewManager builds the coordinator and one Controller per scale set, in
@@ -120,8 +165,15 @@ func NewManager(d Deps) (*Manager, error) {
 		shutdownCh:        make(chan struct{}),
 		readyCh:           make(chan struct{}),
 		sessionBackoff:    SessionBackoff,
+		githubPassBudget:  defaultGitHubPassBudget,
 		stateOK:           true,
 		schedulerOK:       true,
+		untracked:         map[string]int{},
+		removed:           map[string]bool{},
+		quarantineSeen:    map[string]bool{},
+	}
+	if d.ReconcileInterval > 0 {
+		m.reconcileInterval = d.ReconcileInterval
 	}
 	m.openSession = m.githubSession
 	seen := map[string]bool{}
@@ -180,9 +232,9 @@ const (
 //     three reconcile intervals (it ticks every interval), so it is not
 //     wedged.
 //   - state: the latest persistent state write succeeded.
-//   - scheduler: global capacity accounting is complete (no managed
-//     container belongs to an unknown scale set) and the latest scheduling
-//     pass could persist its provisioning intents.
+//   - scheduler: global capacity accounting is complete (the latest Docker
+//     inventory succeeded and no container is quarantined) and the latest
+//     scheduling pass could persist its provisioning intents.
 //   - scale_sets: at least one scale set is healthy (resolved, with a
 //     recently polling message session). Individual scale sets are
 //     reported by ScaleSetHealth; an unhealthy scale set while others are
@@ -240,6 +292,43 @@ func (m *Manager) setStateOK(ok bool) {
 	m.stateOK = ok
 	m.mu.Unlock()
 }
+
+func (m *Manager) stateHealthy() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stateOK
+}
+
+// stateWriteFailed marks persistent state unhealthy immediately: new
+// provisioning is blocked until a write succeeds again.
+func (m *Manager) stateWriteFailed(err error) {
+	m.setStateOK(false)
+	m.metrics.IncStateWriteFailure()
+	m.logger.Error("persistent state write failed; new provisioning is blocked until state is writable again (running jobs are preserved, safe cleanup continues)",
+		slog.String("error", m.registry.RedactError(err).Error()))
+}
+
+func (m *Manager) setInventoryOK(ok bool) {
+	m.mu.Lock()
+	m.inventoryOK = ok
+	m.mu.Unlock()
+	if ok {
+		m.setDockerOK(true)
+	} else {
+		m.setDockerOK(false)
+		m.metrics.IncDockerFailure()
+	}
+}
+
+func (m *Manager) inventoryValid() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.inventoryOK
+}
+
+// noteRemoved records a container confirmed removed since the pass's
+// inventory, so accounting does not count it any more.
+func (m *Manager) noteRemoved(id string) { m.removed[id] = true }
 
 func (m *Manager) setSchedulerOK(ok bool) {
 	m.mu.Lock()
@@ -362,9 +451,14 @@ func (m *Manager) eventLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case req := <-m.requests:
-			req.done <- req.fn()
-		case <-ticker.C:
+			start := time.Now()
+			err := req.fn()
+			m.metrics.ObserveEventLoop(req.kind, start.Sub(req.queued), time.Since(start))
+			req.done <- err
+		case t := <-ticker.C:
+			start := time.Now()
 			m.tick(ctx)
+			m.metrics.ObserveEventLoop(opTick, start.Sub(t), time.Since(start))
 		}
 		m.beat()
 	}
@@ -375,8 +469,14 @@ var errLoopStopped = errors.New("controller event loop stopped")
 
 // do runs fn inside the event loop and waits for its result. It never
 // blocks forever: it returns when ctx is done or the loop has stopped.
-func (m *Manager) do(ctx context.Context, fn func() error) error {
-	req := loopRequest{fn: fn, done: make(chan error, 1)}
+//
+// The number of operations waiting for the loop is exported as the
+// event_loop_backlog metric, and every operation's queue wait and run time
+// as histograms (bounded label: the operation kind).
+func (m *Manager) do(ctx context.Context, kind string, fn func() error) error {
+	req := loopRequest{kind: kind, queued: time.Now(), fn: fn, done: make(chan error, 1)}
+	m.metrics.SetEventLoopBacklog(int(m.backlog.Add(1)))
+	defer func() { m.metrics.SetEventLoopBacklog(int(m.backlog.Add(-1))) }()
 	select {
 	case m.requests <- req:
 	case <-ctx.Done():
@@ -390,61 +490,226 @@ func (m *Manager) do(ctx context.Context, fn func() error) error {
 // Scale hands one poll result of this scale set to the event loop and waits
 // for it to be processed. It must only be called while the Manager serves.
 func (c *Controller) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
-	return c.mgr.do(ctx, func() error { return c.handleMessage(ctx, msg) })
+	return c.mgr.do(ctx, opMessage, func() error { return c.handleMessage(ctx, msg) })
 }
 
-// tick performs one reconciliation pass over every scale set, refreshes
-// global capacity accounting, and runs a global scheduling pass from the
-// last statistics so failed provisioning is retried without new messages.
+// tick performs one reconciliation pass: it takes ONE shared Docker
+// inventory, reconciles every scale set against its share of it (in a
+// rotating order, so no scale set is always served last), restores global
+// physical accounting from the same inventory, and runs a global
+// scheduling pass from the last statistics so failed provisioning is
+// retried without new messages. When the inventory cannot be taken, Docker
+// state is not reconciled, existing runners are preserved, and provisioning
+// and new admission are blocked until an inventory succeeds again.
 func (m *Manager) tick(ctx context.Context) {
 	if m.ShutdownRequested() {
 		return
 	}
-	for _, c := range m.pools {
-		c.tick(ctx)
+	inv, err := m.takeInventory(ctx)
+	if err != nil {
+		m.logger.Warn("Docker inventory failed; provisioning is blocked until it succeeds again (existing runners are preserved)",
+			slog.String("error", m.registry.RedactError(err).Error()))
 	}
-	m.refreshUnattributed(ctx)
+	n := len(m.pools)
+	for k := range n {
+		i := (m.tickStart + k) % n
+		var share []container.Summary
+		if err == nil {
+			share = inv.perPool[i]
+		}
+		m.pools[i].tick(ctx, share, err == nil)
+	}
+	m.tickStart = (m.tickStart + 1) % n
+	if err == nil {
+		m.account(inv)
+		m.inventoryCurrent = true
+	}
 	if err := m.schedule(ctx); err != nil {
 		m.logger.Warn("periodic capacity reconciliation failed",
 			"error", m.registry.RedactError(err).Error())
 	}
+	m.inventoryCurrent = false
 }
 
-// refreshUnattributed counts managed containers of this instance that no
-// configured scale set owns. Startup refuses to run with such containers;
-// one appearing at runtime holds global capacity and blocks provisioning
-// until resolved.
-func (m *Manager) refreshUnattributed(ctx context.Context) {
+// inventory is one complete listing of this instance's managed containers,
+// attributed to scale sets.
+type inventory struct {
+	all []container.Summary
+	// perPool[i] holds the containers attributed to m.pools[i] (owned or
+	// unverified, claimed by no other scale set, conflicting with none).
+	perPool [][]container.Summary
+	// owner maps a container ID to its scale set index (-1: quarantined).
+	owner map[string]int
+	// quarantined lists the containers that cannot be attributed, with the
+	// reason.
+	quarantined []quarantine
+}
+
+type quarantine struct {
+	summary container.Summary
+	reason  string
+}
+
+// takeInventory lists every managed container of this instance once and
+// attributes it. It records inventory validity.
+func (m *Manager) takeInventory(ctx context.Context) (inventory, error) {
 	listCtx, cancel := context.WithTimeout(ctx, dockerListTimeout)
 	all, err := m.daemon.ListAll(listCtx)
 	cancel()
 	if err != nil {
-		m.setDockerOK(false)
-		return
+		m.setInventoryOK(false)
+		return inventory{}, err
 	}
-	n := 0
-	for _, s := range all {
-		if m.owner(s.Labels) == nil {
-			n++
-			m.logger.Error("managed container belongs to no configured scale set; it holds global capacity and provisioning is blocked until it is resolved",
-				slog.String("container", shortID(s.ID)),
-				slog.String("scale_set_label", s.Labels[docker.LabelLocalID]))
-		}
-	}
-	m.unattributed = n
+	m.setInventoryOK(true)
+	m.removed = map[string]bool{}
+	return m.attribute(all), nil
 }
 
-// owner returns the scale set owning a container, or nil.
-func (m *Manager) owner(labels map[string]string) *Controller {
-	for _, c := range m.pools {
-		if c.provision.Owns(labels) {
-			return c
+// attribute classifies every container against every scale set. A
+// container is attributed to a scale set only when exactly one scale set
+// owns it (verified or pending remote verification) and none reports a
+// conflict; everything else is quarantined. Each scale set's quarantined
+// count is the number of quarantined containers claiming it.
+func (m *Manager) attribute(all []container.Summary) inventory {
+	inv := inventory{all: all, perPool: make([][]container.Summary, len(m.pools)), owner: map[string]int{}}
+	claims := make([]int, len(m.pools))
+	for _, s := range all {
+		owners, conflicts := []int{}, []int{}
+		for i, c := range m.pools {
+			switch c.provision.Classify(s.Labels) {
+			case docker.Owned, docker.Unverified:
+				owners = append(owners, i)
+			case docker.Conflict:
+				conflicts = append(conflicts, i)
+			}
+		}
+		if len(owners) == 1 && len(conflicts) == 0 {
+			inv.perPool[owners[0]] = append(inv.perPool[owners[0]], s)
+			inv.owner[s.ID] = owners[0]
+			continue
+		}
+		inv.owner[s.ID] = -1
+		inv.quarantined = append(inv.quarantined, quarantine{summary: s, reason: m.quarantineReason(s, owners, conflicts)})
+		for _, i := range append(owners, conflicts...) {
+			claims[i]++
 		}
 	}
+	for i, c := range m.pools {
+		c.quarantined = claims[i]
+	}
+	return inv
+}
+
+// quarantineReason explains why a container cannot be attributed, with the
+// manual recovery action.
+func (m *Manager) quarantineReason(s container.Summary, owners, conflicts []int) string {
+	local := s.Labels[docker.LabelLocalID]
+	switch {
+	case len(owners) > 1:
+		return "it is claimed by more than one scale set"
+	case len(conflicts) > 0:
+		c := m.pools[conflicts[0]]
+		var missing []string
+		for _, l := range []string{docker.LabelGitHubURL, docker.LabelScaleSet, docker.LabelScaleSetName, docker.LabelRunner} {
+			if s.Labels[l] == "" && (l != docker.LabelGitHubURL || local != "") {
+				missing = append(missing, l)
+			}
+		}
+		detail := fmt.Sprintf("labelled github-url=%q scale-set-id=%q scale-set-name=%q, expected %s, remote id %d, name %q",
+			s.Labels[docker.LabelGitHubURL], s.Labels[docker.LabelScaleSet], s.Labels[docker.LabelScaleSetName],
+			c.ss.Scope.Key(), c.expectedRemoteID(), c.ss.Name)
+		if len(missing) > 0 {
+			detail = "missing " + strings.Join(missing, ", ") + "; " + detail
+		}
+		if local == "" {
+			return fmt.Sprintf("it has no local scale set ID but does not match the legacy (1.x) scale set adopted by %q (%s)", c.ss.ID, detail)
+		}
+		if u := s.Labels[docker.LabelGitHubURL]; u != "" && u != c.ss.Scope.Key() {
+			return fmt.Sprintf("it is labelled for scale set %q at %s, but that scale set is now configured for %s: changing the identity of a local id never transfers ownership; restore the previous github_url and drain it first",
+				c.ss.ID, u, c.ss.Scope.Key())
+		}
+		return fmt.Sprintf("its ownership labels are incomplete or conflict with scale set %q (%s)", c.ss.ID, detail)
+	case local == "":
+		return "it was created by a single-scale-set (1.x) controller and no scale set adopts legacy runners: set adopt_legacy_runners: true on the scale set that the 1.x deployment managed"
+	default:
+		return fmt.Sprintf("it belongs to scale set %q, which is no longer configured: restore its entry with max_runners: 0 to drain it, then remove it once it owns no runners", local)
+	}
+}
+
+// account restores global physical accounting from a complete inventory
+// AFTER the scale sets reconciled against it: every container that no
+// tracker record represents is counted - quarantined containers globally,
+// untracked containers of a scale set globally and against its own limit -
+// so a container that became visible after its scale set's reconciliation
+// (or that its tracker could not adopt) still holds capacity. A container
+// is represented by the record carrying its ID, or by a container-less
+// provisioning record with its runner name (an ambiguous creation), so
+// tracked runners are never counted twice. Containers confirmed removed
+// during the pass are not counted.
+func (m *Manager) account(inv inventory) {
+	unattributed, quarantined := 0, 0
+	untracked := map[string]int{}
+	represented := make([]map[string]bool, len(m.pools))
+	pendingNames := make([]map[string]bool, len(m.pools))
+	for i, c := range m.pools {
+		represented[i] = map[string]bool{}
+		pendingNames[i] = map[string]bool{}
+		for name, r := range c.tracker.All() {
+			switch {
+			case r.ContainerID != "":
+				represented[i][r.ContainerID] = true
+			case r.Phase == reconcile.PhaseProvisioning:
+				pendingNames[i][name] = true
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, q := range inv.quarantined {
+		if m.removed[q.summary.ID] {
+			continue
+		}
+		quarantined++
+		unattributed++
+		seen[q.summary.ID] = true
+		if !m.quarantineSeen[q.summary.ID] {
+			m.logger.Error("container quarantined: ownership cannot be verified; it holds global capacity, is never removed or adopted automatically, and blocks provisioning of the scale set it claims (see docs/operations.md \"Quarantined containers\")",
+				slog.String("container", shortID(q.summary.ID)),
+				slog.String("runner", q.summary.Labels[docker.LabelRunner]),
+				slog.String("scale_set_label", q.summary.Labels[docker.LabelLocalID]),
+				slog.String("reason", q.reason))
+		}
+	}
+	m.quarantineSeen = seen
+	for i, c := range m.pools {
+		for _, s := range inv.perPool[i] {
+			if m.removed[s.ID] || represented[i][s.ID] || pendingNames[i][s.Labels[docker.LabelRunner]] {
+				continue
+			}
+			untracked[c.ss.ID]++
+			unattributed++
+		}
+	}
+	if quarantined > 0 {
+		m.logger.Warn("quarantined containers hold global capacity", slog.Int("quarantined", quarantined))
+	}
+	m.unattributed, m.quarantined, m.untracked = unattributed, quarantined, untracked
+}
+
+// refreshAccounting takes a fresh inventory and restores accounting from it
+// without reconciling (no destructive action). It runs before provisioning
+// in passes that did not take an inventory themselves.
+func (m *Manager) refreshAccounting(ctx context.Context) error {
+	inv, err := m.takeInventory(ctx)
+	if err != nil {
+		return err
+	}
+	m.account(inv)
 	return nil
 }
 
-// poolState returns the scheduler's view of one scale set.
+// poolState returns the scheduler's view of one scale set. Demand is known
+// only from statistics of the scale set's CURRENT session (see setSession);
+// stale demand never drives provisioning, retirement or probes.
 func (m *Manager) poolState(c *Controller) reconcile.PoolState {
 	counts := c.tracker.CountByPhase()
 	stats := c.statistics()
@@ -453,8 +718,13 @@ func (m *Manager) poolState(c *Controller) reconcile.PoolState {
 	resolved := c.scaleSetID != 0
 	sessionDown := c.sessionDown
 	c.mu.Unlock()
+	polling, polled, polls := c.pollState()
 	shutdown := m.ShutdownRequested()
-	physical := c.tracker.Physical()
+	untracked := m.untracked[c.ss.ID]
+	physical := c.tracker.Physical() + untracked
+	// A scale set with quarantined containers claiming it cannot provision,
+	// so it admits nothing beyond its existing runners either.
+	advertisable := resolved && !sessionDown && !shutdown && c.quarantined == 0
 	ps := reconcile.PoolState{
 		ID:                        c.ss.ID,
 		MaxRunners:                c.ss.MaxRunners,
@@ -462,14 +732,21 @@ func (m *Manager) poolState(c *Controller) reconcile.PoolState {
 		MaxConcurrentProvisioning: c.ss.MaxConcurrentProvisioning,
 		Physical:                  physical,
 		InFlight:                  c.tracker.InFlight(),
-		Serving:                   physical - c.tracker.CleaningWithContainer(),
-		Idle:                      counts[reconcile.PhaseIdle],
-		DemandKnown:               stats != nil,
-		Eligible:                  resolved && stats != nil && !sessionDown && !backingOff && !shutdown && m.unattributed == 0,
-		Advertisable:              resolved && !sessionDown && !shutdown,
+		// Untracked containers are counted but cannot serve a job.
+		Serving:     physical - untracked - c.tracker.CleaningWithContainer(),
+		Idle:        counts[reconcile.PhaseIdle],
+		DemandKnown: stats != nil,
+		Eligible: resolved && stats != nil && !sessionDown && !backingOff && !shutdown &&
+			m.inventoryValid() && m.stateHealthy() && c.quarantined == 0,
+		Advertisable:  advertisable,
+		Polling:       polling,
+		Polled:        polled,
+		ProbeEligible: advertisable && stats != nil && !backingOff,
+		ProbeHeld:     m.leases.Held(c.ss.ID, polls, time.Now().UnixNano(), int64(probeLeaseMax)),
 	}
 	if stats != nil {
 		ps.Assigned = stats.TotalAssignedJobs
+		ps.Waiting = stats.TotalAvailableJobs > 0
 	}
 	if backingOff && ps.DemandKnown && c.policyDesired(ps.Assigned) > physical {
 		c.logger.Warn("provisioning backing off after consecutive failures",
@@ -477,6 +754,29 @@ func (m *Manager) poolState(c *Controller) reconcile.PoolState {
 			slog.String("retry_in", backoff.String()))
 	}
 	return ps
+}
+
+// limits returns the global limits for a pass.
+func (m *Manager) limits() reconcile.GlobalLimits {
+	return reconcile.GlobalLimits{
+		MaxRunners:                m.cfg.Global.MaxRunners,
+		MaxConcurrentProvisioning: m.cfg.Global.MaxConcurrentProvisioning,
+		// Untracked containers are already part of their scale set's
+		// Physical; only quarantined ones are global-only.
+		Unattributed:  m.quarantined,
+		MaxProbeSlots: m.cfg.Global.MaxProbeSlots,
+		// Admission beyond existing runners requires complete accounting
+		// and the ability to provision (durable intents).
+		Blocked: !m.inventoryValid() || !m.stateHealthy(),
+	}
+}
+
+func (m *Manager) poolStates() []reconcile.PoolState {
+	states := make([]reconcile.PoolState, len(m.pools))
+	for i, c := range m.pools {
+		states[i] = m.poolState(c)
+	}
+	return states
 }
 
 // schedule runs one global scheduling pass inside the event loop: it
@@ -487,21 +787,36 @@ func (m *Manager) poolState(c *Controller) reconcile.PoolState {
 // Reservation is atomic across scale sets: the pass runs in the single
 // event loop and every grant becomes a provisioning record (counted as
 // physical) before the next decision, so concurrent listener messages can
-// never reserve the same capacity twice.
+// never reserve the same capacity twice. Global and per-scale-set limits
+// are decided in the same pure computation from the same snapshot.
+//
+// Before granting anything, a pass that did not take a Docker inventory
+// itself refreshes global accounting from a fresh one; if that fails,
+// nothing is provisioned (accounting would be uncertain). When persistent
+// state is unhealthy, a write is attempted first and provisioning stays
+// blocked unless it succeeds.
 func (m *Manager) schedule(ctx context.Context) error {
-	states := make([]reconcile.PoolState, len(m.pools))
-	for i, c := range m.pools {
-		states[i] = m.poolState(c)
+	if !m.stateHealthy() {
+		if err := m.store.Flush(); err == nil {
+			m.setStateOK(true)
+			m.logger.Info("persistent state is writable again; provisioning resumes")
+		}
 	}
-	limits := reconcile.GlobalLimits{
-		MaxRunners:                m.cfg.Global.MaxRunners,
-		MaxConcurrentProvisioning: m.cfg.Global.MaxConcurrentProvisioning,
-		Unattributed:              m.unattributed,
+	states := m.poolStates()
+	limits := m.limits()
+	plan := reconcile.ScheduleRotating(states, limits, m.cursor, m.probeCursor)
+	if sumInts(plan.Grants) > 0 && !m.inventoryCurrent {
+		if err := m.refreshAccounting(ctx); err != nil {
+			m.logger.Warn("Docker inventory failed before provisioning; nothing is provisioned until it succeeds",
+				slog.String("error", m.registry.RedactError(err).Error()))
+		}
+		states = m.poolStates()
+		limits = m.limits()
+		plan = reconcile.ScheduleRotating(states, limits, m.cursor, m.probeCursor)
 	}
-	plan := reconcile.Schedule(states, limits, m.cursor)
 	m.cursor = plan.Cursor
 	if plan.OverCapacity > 0 {
-		m.logger.Warn("physical runners exceed the global limit (reduced configuration); provisioning is paused and idle warm-pool runners are withdrawn; running jobs are preserved",
+		m.logger.Warn("physical runners exceed the global limit (reduced configuration or unattributed containers); provisioning and new admission are paused and idle warm-pool runners are withdrawn; running jobs are preserved",
 			slog.Int("physical", plan.TotalPhysical),
 			slog.Int("max_runners", limits.MaxRunners),
 			slog.Int("over_capacity", plan.OverCapacity))
@@ -549,22 +864,32 @@ func (m *Manager) schedule(ctx context.Context) error {
 		m.metrics.IncSchedulerFailure()
 		m.setSchedulerOK(false)
 	} else {
-		m.setSchedulerOK(m.unattributed == 0)
+		m.setSchedulerOK(m.inventoryValid() && m.quarantined == 0)
 	}
 
 	// Advertise from the state after this pass (grants that failed are not
 	// counted).
+	states = m.poolStates()
+	adv := reconcile.AdvertiseRotating(states, m.limits(), m.cursor, m.probeCursor)
+	m.probeCursor = adv.ProbeCursor
+	ids := make([]string, len(m.pools))
+	polls := make([]uint64, len(m.pools))
 	for i, c := range m.pools {
-		states[i] = m.poolState(c)
+		ids[i] = c.ss.ID
+		_, _, polls[i] = c.pollState()
+		c.setAdvertised(adv.Advertise[i])
 	}
-	adv := reconcile.Advertise(states, limits, m.cursor)
-	for i, c := range m.pools {
-		c.setAdvertised(adv[i])
+	m.leases.Update(ids, adv.Probes, polls, time.Now().UnixNano())
+	if adv.Admission.Excess > 0 {
+		m.logger.Warn("job admission commitments exceed free capacity plus the probe budget (capacity was consumed after a long poll was issued, or the limit was reduced); nothing new is admitted until outstanding polls return",
+			slog.Int("committed", adv.Admission.Committed),
+			slog.Int("budget", adv.Admission.Budget),
+			slog.Int("excess", adv.Admission.Excess))
 	}
 	m.updateMetrics(states, adv, plan, grants, yields)
 
 	if err := m.store.Flush(); err != nil {
-		m.setStateOK(false)
+		m.stateWriteFailed(err)
 		if failure == nil {
 			failure = fmt.Errorf("failed to persist state: %w", err)
 		}
@@ -574,12 +899,28 @@ func (m *Manager) schedule(ctx context.Context) error {
 	return failure
 }
 
-func (m *Manager) updateMetrics(states []reconcile.PoolState, adv []int, plan reconcile.Plan, grants, yields int) {
+func sumInts(v []int) int {
+	t := 0
+	for _, x := range v {
+		t += x
+	}
+	return t
+}
+
+func (m *Manager) updateMetrics(states []reconcile.PoolState, adv reconcile.AdvertiseResult, plan reconcile.Plan, grants, yields int) {
 	if m.metrics == nil {
 		return
 	}
-	g := telemetry.GlobalSnapshot{MaxRunners: m.cfg.Global.MaxRunners, Unattributed: m.unattributed, ScaleSets: len(m.pools)}
-	g.Physical = m.unattributed
+	g := telemetry.GlobalSnapshot{
+		MaxRunners: m.cfg.Global.MaxRunners, Unattributed: m.unattributed, Quarantined: m.quarantined,
+		ScaleSets: len(m.pools), InventoryValid: m.inventoryValid(), StateHealthy: m.stateHealthy(),
+		Advertised: adv.Admission.Advertised, OutstandingPolls: adv.Admission.Outstanding,
+		UnservedJobs: adv.Admission.Unserved, AdmissionCommitted: adv.Admission.Committed,
+		AdmissionBudget: adv.Admission.Budget, AdmissionExcess: adv.Admission.Excess,
+		ProbeSlots: adv.Admission.Probes, ProbeSlotsMax: m.cfg.Global.MaxProbeSlots,
+	}
+	// Untracked containers are already in the scale sets' Physical.
+	g.Physical = m.unattributed - sumMap(m.untracked)
 	var desired, idle, running, provisioning int
 	for i, c := range m.pools {
 		counts := c.tracker.CountByPhase()
@@ -595,16 +936,26 @@ func (m *Manager) updateMetrics(states []reconcile.PoolState, adv []int, plan re
 		if h.Healthy() {
 			g.ScaleSetsHealthy++
 		}
+		polling, polled, _ := c.pollState()
+		outstanding := 0
+		if polling {
+			outstanding = polled
+		}
 		c.metrics.Set(telemetry.ScaleSetSnapshot{
 			MaxRunners:             c.ss.MaxRunners,
 			Desired:                d,
 			Physical:               states[i].Physical,
 			Phases:                 phases,
 			AssignedJobs:           states[i].Assigned,
-			Advertised:             adv[i],
+			Advertised:             adv.Advertise[i],
 			SessionHealthy:         h.Session,
 			Resolved:               h.Resolved,
 			PendingDeregistrations: len(c.pendingDeregister),
+			DemandKnown:            states[i].DemandKnown,
+			Probe:                  adv.Probes[i],
+			OutstandingPoll:        outstanding,
+			UnservedJobs:           max(states[i].Assigned-states[i].Serving, 0),
+			Quarantined:            c.quarantined,
 		})
 		g.Physical += states[i].Physical
 		g.Reservations += states[i].InFlight
@@ -624,6 +975,14 @@ func (m *Manager) updateMetrics(states []reconcile.PoolState, adv []int, plan re
 	m.metrics.RecordSchedulerPass(grants, yields, plan.BlockedJobDemand)
 }
 
+func sumMap(v map[string]int) int {
+	t := 0
+	for _, x := range v {
+		t += x
+	}
+	return t
+}
+
 // recover performs startup reconciliation across all scale sets before any
 // listener starts, so global capacity accounting is complete before the
 // first provisioning decision:
@@ -634,9 +993,14 @@ func (m *Manager) updateMetrics(states []reconcile.PoolState, adv []int, plan re
 //   - a local ID whose recorded remote identity (scope or name) changed
 //     while it still owns runners is refused: ownership is never transferred
 //     silently;
-//   - every managed container must belong to exactly one configured scale
-//     set;
-//   - then each scale set reconciles its state against its containers.
+//   - every managed container must be attributable to exactly one
+//     configured scale set with a complete ownership identity (verified
+//     against the remote identity recorded in state; containers of a scale
+//     set without a recorded remote identity are tracked as unverified and
+//     never removed until it is resolved);
+//   - then each scale set reconciles its state against its share of the
+//     SAME inventory, and global physical accounting is restored from it
+//     before the first provisioning decision.
 //
 // Any ownership problem fails startup with actionable instructions; nothing
 // is removed and nothing is provisioned.
@@ -713,37 +1077,20 @@ func (m *Manager) recover(ctx context.Context) error {
 		}
 	}
 
-	for _, s := range all {
-		owners := 0
-		for _, c := range m.pools {
-			if c.provision.Owns(s.Labels) {
-				owners++
-			}
+	// Ownership is verified against the remote identity recorded by the
+	// previous run (the remote scale sets are resolved only later, by the
+	// session supervisors): containers matching it are owned; containers of
+	// a scale set without a recorded remote identity are tracked and counted
+	// but unverified (never removed) until it is resolved.
+	for _, c := range m.pools {
+		if sp, ok := c.provision.(interface{ SetExpectedScaleSetID(int) }); ok {
+			sp.SetExpectedScaleSetID(recorded[c.ss.ID])
 		}
-		if owners == 1 {
-			continue
-		}
-		local := s.Labels[docker.LabelLocalID]
-		runner := s.Labels[docker.LabelRunner]
-		switch {
-		case owners > 1:
-			problems = append(problems, fmt.Sprintf("container %s (runner %q) is claimed by more than one scale set", shortID(s.ID), runner))
-		case local == "":
-			problems = append(problems, fmt.Sprintf(
-				"container %s (runner %q) was created by a single-scale-set (1.x) controller and no scale set adopts legacy runners: "+
-					"set adopt_legacy_runners: true on the scale set that the 1.x deployment managed",
-				shortID(s.ID), runner))
-		case configured[local] != nil:
-			problems = append(problems, fmt.Sprintf(
-				"container %s (runner %q) of scale set %q is labelled for %s, but the scale set is now configured for %s: "+
-					"changing the identity of a local id never transfers ownership; restore the previous github_url and drain it first",
-				shortID(s.ID), runner, local, s.Labels[docker.LabelGitHubURL], configured[local].ss.Scope.Key()))
-		default:
-			problems = append(problems, fmt.Sprintf(
-				"container %s (runner %q) belongs to scale set %q, which is no longer configured: "+
-					"restore its entry with max_runners: 0 to drain it, then remove it once it owns no runners",
-				shortID(s.ID), runner, local))
-		}
+	}
+	inv := m.attribute(all)
+	for _, q := range inv.quarantined {
+		problems = append(problems, fmt.Sprintf("container %s (runner %q) cannot be attributed: %s",
+			shortID(q.summary.ID), q.summary.Labels[docker.LabelRunner], q.reason))
 	}
 	if len(problems) > 0 {
 		sort.Strings(problems)
@@ -755,14 +1102,17 @@ func (m *Manager) recover(ctx context.Context) error {
 	for _, c := range m.pools {
 		m.store.SetIdentity(c.ss.ID, state.Identity{GitHubURL: c.ss.Scope.Key(), Name: c.ss.Name, RemoteID: recorded[c.ss.ID]})
 	}
-	for _, c := range m.pools {
-		if err := c.recover(ctx); err != nil {
+	m.removed = map[string]bool{}
+	for i, c := range m.pools {
+		c.startPass()
+		if err := c.recover(ctx, inv.perPool[i]); err != nil {
 			return fmt.Errorf("scale set %q: %w", c.ss.ID, err)
 		}
 	}
-	m.unattributed = 0
+	m.setInventoryOK(true)
+	m.account(inv)
 	if err := m.store.Flush(); err != nil {
-		m.setStateOK(false)
+		m.stateWriteFailed(err)
 		return err
 	}
 	return nil
@@ -779,8 +1129,17 @@ func (c *Controller) resolve(ctx context.Context, rs *scaleset.RunnerScaleSet) e
 		return errors.New("scale set registration returned no scale set")
 	}
 	sec, _ := c.mgr.store.Section(c.ss.ID)
-	owns := c.tracker.Total() > 0 || len(c.pendingDeregister) > 0
+	owns := c.tracker.Physical() > 0 || len(c.pendingDeregister) > 0
 	if sec.RemoteID != 0 && sec.RemoteID != rs.ID && owns {
+		// The configured scale set now has another ID: the recorded one was
+		// replaced. Its leftover identities are deregistered against it
+		// (GitHub verifies each runner belongs to it) so the scale set can
+		// drain; after a restart nothing else would record it.
+		if c.invalidatedID == 0 {
+			c.mu.Lock()
+			c.invalidatedID = sec.RemoteID
+			c.mu.Unlock()
+		}
 		return fmt.Errorf("remote scale set %q is now id %d, but this scale set still owns runners registered to id %d; "+
 			"the remote scale set was replaced. Drain the runners first (they are preserved and still counted), or remove them manually after confirming no job runs",
 			c.ss.Name, rs.ID, sec.RemoteID)
@@ -794,16 +1153,30 @@ func (c *Controller) resolve(ctx context.Context, rs *scaleset.RunnerScaleSet) e
 	}
 	want := strconv.Itoa(rs.ID)
 	for _, s := range managed {
-		if l := s.Labels[docker.LabelScaleSet]; l != "" && l != want {
-			return fmt.Errorf("container %s (runner %q) is labelled for remote scale set %s, but %q resolved to %d; refusing to adopt it",
+		if l := s.Labels[docker.LabelScaleSet]; l != want {
+			return fmt.Errorf("container %s (runner %q) is labelled for remote scale set %q, but %q resolved to %d; refusing to adopt it",
 				shortID(s.ID), s.Labels[docker.LabelRunner], l, c.ss.Name, rs.ID)
 		}
+		if n := s.Labels[docker.LabelScaleSetName]; !strings.EqualFold(n, rs.Name) {
+			return fmt.Errorf("container %s (runner %q) is labelled for remote scale set name %q, but %q resolved to %q; refusing to adopt it",
+				shortID(s.ID), s.Labels[docker.LabelRunner], n, c.ss.Name, rs.Name)
+		}
 	}
+
+	// The identity is an ownership binding: it must be durable before the
+	// scale set acts on it (fail closed; the supervisor retries).
+	c.mgr.store.SetIdentity(c.ss.ID, state.Identity{GitHubURL: c.ss.Scope.Key(), Name: c.ss.Name, RemoteID: rs.ID})
+	if err := c.store.Flush(); err != nil {
+		c.mgr.stateWriteFailed(err)
+		return fmt.Errorf("cannot persist the remote scale set identity; not using it until it is durable: %w", c.registry.RedactError(err))
+	}
+	c.mgr.setStateOK(true)
 
 	c.mu.Lock()
 	c.scaleSetID = rs.ID
 	c.scaleSetName = rs.Name
 	c.resolveError = ""
+	c.invalidatedID = 0
 	c.mu.Unlock()
 	if c.setSystemID != nil {
 		c.setSystemID(rs.ID)
@@ -811,14 +1184,46 @@ func (c *Controller) resolve(ctx context.Context, rs *scaleset.RunnerScaleSet) e
 	if sp, ok := c.provision.(interface{ SetScaleSetIdentity(int, string) }); ok {
 		sp.SetScaleSetIdentity(rs.ID, rs.Name)
 	}
-	c.mgr.store.SetIdentity(c.ss.ID, state.Identity{GitHubURL: c.ss.Scope.Key(), Name: c.ss.Name, RemoteID: rs.ID})
-	if err := c.store.Flush(); err != nil {
-		c.logger.Warn("failed to persist the scale set identity; continuing",
-			slog.String("error", c.registry.RedactError(err).Error()))
-	}
 	c.logger.Info("scale set ready",
 		slog.Int("scale_set_id", rs.ID),
 		slog.String("name", rs.Name),
 		slog.String("github_url", c.ss.Scope.URL))
 	return nil
+}
+
+// invalidateRemote runs inside the event loop after GitHub definitively
+// reported the remote scale set id deleted or replaced. The scale set
+// becomes unresolved (unhealthy, no provisioning, no admission, its demand
+// and probe lease invalidated) while its physical runners stay tracked and
+// counted. The supervisor then re-resolves the configured scale set; resolve
+// fails closed while runners or pending deregistrations of the old identity
+// remain, and an empty scale set adopts the replacement. Identities left by
+// the old scale set are still deregistered against it (GitHub verifies each
+// runner belongs to it).
+func (c *Controller) invalidateRemote(id int) {
+	c.mu.Lock()
+	if c.scaleSetID != id {
+		c.mu.Unlock()
+		return
+	}
+	c.scaleSetID = 0
+	c.scaleSetName = ""
+	c.invalidatedID = id
+	c.lastStats = nil
+	c.resolveError = fmt.Sprintf("remote scale set %d no longer exists (deleted or replaced); re-resolving %q", id, c.ss.Name)
+	c.mu.Unlock()
+	c.logger.Error("remote scale set no longer exists; provisioning stopped for this scale set, its runners are preserved and counted, re-resolving",
+		slog.Int("scale_set_id", id),
+		slog.Int("physical", c.tracker.Physical()),
+		slog.Int("pending_deregistrations", len(c.pendingDeregister)))
+}
+
+// expectedRemoteID is the remote scale set ID ownership is verified
+// against (resolved, else recorded in state).
+func (c *Controller) expectedRemoteID() int {
+	if id := c.ScaleSetID(); id != 0 {
+		return id
+	}
+	sec, _ := c.mgr.store.Section(c.ss.ID)
+	return sec.RemoteID
 }

@@ -62,9 +62,14 @@ type fileConfig struct {
 }
 
 type fileGlobal struct {
-	MaxRunners                *int    `yaml:"max_runners"`
-	MaxConcurrentProvisioning *int    `yaml:"max_concurrent_provisioning"`
-	Scheduling                *string `yaml:"scheduling"`
+	MaxRunners                *int           `yaml:"max_runners"`
+	MaxConcurrentProvisioning *int           `yaml:"max_concurrent_provisioning"`
+	Scheduling                *string        `yaml:"scheduling"`
+	Admission                 *fileAdmission `yaml:"admission"`
+}
+
+type fileAdmission struct {
+	MaxProbeSlots *int `yaml:"max_probe_slots"`
 }
 
 type fileDefaults struct {
@@ -187,7 +192,7 @@ func (c *Config) applyFile(fc *fileConfig) error {
 	if g == nil {
 		g = &fileGlobal{}
 	}
-	c.Global = Global{MaxConcurrentProvisioning: defaultConcurrentProvision, Scheduling: SchedulingRoundRobin}
+	c.Global = Global{MaxConcurrentProvisioning: defaultConcurrentProvision, Scheduling: SchedulingRoundRobin, MaxProbeSlots: DefaultMaxProbeSlots}
 	if g.MaxRunners == nil {
 		fail("global.max_runners is required (the hard limit on runners across all scale sets)")
 	} else {
@@ -198,6 +203,9 @@ func (c *Config) applyFile(fc *fileConfig) error {
 	}
 	if g.Scheduling != nil {
 		c.Global.Scheduling = *g.Scheduling
+	}
+	if g.Admission != nil && g.Admission.MaxProbeSlots != nil {
+		c.Global.MaxProbeSlots = *g.Admission.MaxProbeSlots
 	}
 
 	c.Authentication = map[string]AuthProfile{}

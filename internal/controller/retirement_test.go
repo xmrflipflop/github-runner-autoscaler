@@ -252,7 +252,7 @@ func TestExternallyDeletedContainerDeregisters(t *testing.T) {
 	c.SetRunnerRegistry(reg)
 	name, _ := provisionOne(t, c, fake)
 	fake.listResult = nil // deleted externally
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := c.tracker.Get(name); ok {
@@ -279,7 +279,7 @@ func TestExternallyDeletedCompletedRunnerIsNotDeregistered(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake.listResult = nil
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if reg.deregCalls != 0 {
@@ -302,7 +302,7 @@ func TestRecoveryReleasesIdentitiesOfMissingAndExitedContainers(t *testing.T) {
 		{ID: "cid-orphan", State: testStateExited, Labels: managedLabels("runner-orphan")},
 		{ID: "cid-nolabel", State: testStateExited, Labels: map[string]string{testLabelManaged: testTrue, testLabelInst: testInstance}},
 	}
-	if err := c.recover(context.Background()); err != nil {
+	if err := recoverFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.removed) != 3 {
@@ -329,11 +329,11 @@ func TestReconcileReleasesIdentityOfUntrackedExitedContainer(t *testing.T) {
 	c, fake := testController(t)
 	reg := &fakeRegistry{def: absent}
 	c.SetRunnerRegistry(reg)
-	fake.listResult = []container.Summary{{ID: cidX, State: testStateExited, Labels: managedLabels("runner-x")}}
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	fake.listResult = []container.Summary{{ID: cidX, State: testStateExited, Labels: managedLabels(runnerX)}}
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := reg.deregs(); len(got) != 1 || got[0] != "runner-x" {
+	if got := reg.deregs(); len(got) != 1 || got[0] != runnerX {
 		t.Fatalf("deregistered = %v, want [runner-x]", got)
 	}
 }
@@ -355,7 +355,7 @@ func TestRestartResumesPendingDeregistration(t *testing.T) {
 	c1.SetRunnerRegistry(reg1)
 	name, id := provisionOne(t, c1, fake1)
 	fake1.listResult = []container.Summary{{ID: id, State: testStateExited, Labels: managedLabels(name)}}
-	if err := c1.reconcileDocker(ctx); err != nil {
+	if err := reconcileFromDocker(c1, ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, pending := c1.pendingDeregister[name]; !pending {
@@ -378,7 +378,7 @@ func TestRestartResumesPendingDeregistration(t *testing.T) {
 	reg2 := &fakeRegistry{def: absent}
 	c2.SetRunnerRegistry(reg2)
 	fake2.listResult = nil
-	if err := c2.recover(ctx); err != nil {
+	if err := recoverFromDocker(c2, ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, pending := c2.pendingDeregister[name]; !pending {
@@ -403,7 +403,7 @@ func TestRestartResumesPendingDeregistration(t *testing.T) {
 	useStore(c3, store3)
 	reg3 := &fakeRegistry{def: absent, notOwned: true}
 	c3.SetRunnerRegistry(reg3)
-	if err := c3.recover(ctx); err != nil {
+	if err := recoverFromDocker(c3, ctx); err != nil {
 		t.Fatal(err)
 	}
 	c3.mgr.tick(ctx)

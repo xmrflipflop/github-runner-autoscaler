@@ -44,7 +44,40 @@ type Metrics struct {
 		passes, grants, yields, failures, blocked int
 	}
 
+	stateWriteFailures int
+	eventLoop          map[string]*histogram // by operation kind (fixed set)
+	eventLoopWait      histogram
+	eventLoopBacklog   int
+	eventLoopMax       map[string]float64 // longest operation per kind, seconds
+
 	scaleSets map[string]*ScaleSetMetrics
+}
+
+// eventLoopBuckets are the histogram buckets (seconds) of event-loop
+// operation durations and queue waits.
+var eventLoopBuckets = []float64{0.01, 0.05, 0.1, 0.5, 1, 5, 15, 30, 60, 120}
+
+// histogram is a fixed-bucket cumulative histogram.
+type histogram struct {
+	counts []int // per bucket, non-cumulative; last is +Inf
+	sum    float64
+	count  int
+}
+
+func (h *histogram) observe(v float64) {
+	if h.counts == nil {
+		h.counts = make([]int, len(eventLoopBuckets)+1)
+	}
+	i := len(eventLoopBuckets)
+	for k, b := range eventLoopBuckets {
+		if v <= b {
+			i = k
+			break
+		}
+	}
+	h.counts[i]++
+	h.sum += v
+	h.count++
 }
 
 // GlobalSnapshot is the global capacity view after a scheduling pass.
@@ -56,13 +89,101 @@ type GlobalSnapshot struct {
 	PendingDemand    int // assigned jobs not yet served by a runner
 	ActiveJobs       int // runners executing jobs
 	OverCapacity     int // physical runners beyond MaxRunners
-	Unattributed     int // managed containers of no configured scale set
+	Unattributed     int // containers no tracker record represents (quarantined + untracked)
+	Quarantined      int // containers whose ownership cannot be verified
+	InventoryValid   bool
+	StateHealthy     bool
 	ScaleSetsHealthy int
 	ScaleSets        int
+
+	// Job admission (see reconcile.Admission).
+	Advertised         int // sum of advertised capacities
+	OutstandingPolls   int // sum of capacities of outstanding long polls
+	UnservedJobs       int // assigned jobs no runner serves yet
+	AdmissionCommitted int // max(outstanding poll, advertisement) beyond base
+	AdmissionBudget    int // free capacity + probe budget
+	AdmissionExcess    int
+	ProbeSlots         int // probes advertised
+	ProbeSlotsMax      int // configured budget
 }
 
 // New returns empty metrics.
-func New() *Metrics { return &Metrics{scaleSets: map[string]*ScaleSetMetrics{}} }
+func New() *Metrics {
+	return &Metrics{
+		scaleSets:    map[string]*ScaleSetMetrics{},
+		eventLoop:    map[string]*histogram{},
+		eventLoopMax: map[string]float64{},
+	}
+}
+
+// Global returns the latest global snapshot (used by tests and the E2E
+// harness to record evidence).
+func (m *Metrics) Global() GlobalSnapshot {
+	if m == nil {
+		return GlobalSnapshot{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.global
+}
+
+// Event-loop operation kinds (the only values of the kind label).
+const (
+	OpMessage = "message"
+	OpTick    = "tick"
+	OpControl = "control"
+)
+
+// ObserveEventLoop records one event-loop operation: how long it waited
+// for the loop and how long it ran.
+func (m *Metrics) ObserveEventLoop(kind string, wait, run time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h, ok := m.eventLoop[kind]
+	if !ok {
+		h = &histogram{}
+		m.eventLoop[kind] = h
+	}
+	h.observe(run.Seconds())
+	m.eventLoopWait.observe(wait.Seconds())
+	if run.Seconds() > m.eventLoopMax[kind] {
+		m.eventLoopMax[kind] = run.Seconds()
+	}
+}
+
+// EventLoopMax returns the longest recorded operation of a kind (seconds).
+func (m *Metrics) EventLoopMax(kind string) float64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.eventLoopMax[kind]
+}
+
+// SetEventLoopBacklog records the number of operations waiting for the
+// event loop.
+func (m *Metrics) SetEventLoopBacklog(n int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.eventLoopBacklog = n
+}
+
+// IncStateWriteFailure records a failed persistent state write.
+func (m *Metrics) IncStateWriteFailure() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stateWriteFailures++
+}
 
 // SetGauges updates the global capacity gauges kept from the
 // single-scale-set release (totals across scale sets).
@@ -214,7 +335,18 @@ type ScaleSetMetrics struct {
 	githubFailures       int
 	reconcileFailures    int
 	completedJobs        int
+	declinedOffers       int
 	lastReconciliation   int64
+}
+
+// AddDeclinedOffers records job offers declined by the admission check.
+func (s *ScaleSetMetrics) AddDeclinedOffers(n int) {
+	if s == nil {
+		return
+	}
+	s.parent.mu.Lock()
+	defer s.parent.mu.Unlock()
+	s.declinedOffers += n
 }
 
 // ScaleSetSnapshot is the gauge view of one scale set.
@@ -228,6 +360,11 @@ type ScaleSetSnapshot struct {
 	SessionHealthy         bool
 	Resolved               bool
 	PendingDeregistrations int
+	DemandKnown            bool
+	Probe                  bool
+	OutstandingPoll        int // capacity of the outstanding long poll (0 if none)
+	UnservedJobs           int
+	Quarantined            int
 }
 
 // Set records the scale set's gauges.
@@ -360,6 +497,46 @@ func (m *Metrics) Render() string {
 	add("global_active_jobs", "gauge", "", float64(g.ActiveJobs))
 	add("global_over_capacity_runners", "gauge", "", float64(g.OverCapacity))
 	add("global_unattributed_containers", "gauge", "", float64(g.Unattributed))
+	add("global_quarantined_containers", "gauge", "", float64(g.Quarantined))
+	add("global_inventory_valid", "gauge", "", b2f(g.InventoryValid))
+	add("state_healthy", "gauge", "", b2f(g.StateHealthy))
+	add("state_write_failures_total", "counter", "", float64(m.stateWriteFailures))
+	add("admission_advertised_capacity", "gauge", "", float64(g.Advertised))
+	add("admission_outstanding_poll_capacity", "gauge", "", float64(g.OutstandingPolls))
+	add("admission_unserved_jobs", "gauge", "", float64(g.UnservedJobs))
+	add("admission_committed", "gauge", "", float64(g.AdmissionCommitted))
+	add("admission_budget", "gauge", "", float64(g.AdmissionBudget))
+	add("admission_excess", "gauge", "", float64(g.AdmissionExcess))
+	add("admission_probe_slots", "gauge", "", float64(g.ProbeSlots))
+	add("admission_probe_slots_max", "gauge", "", float64(g.ProbeSlotsMax))
+	add("event_loop_backlog", "gauge", "", float64(m.eventLoopBacklog))
+	renderHistogram := func(name, labels string, h *histogram) {
+		if h.counts == nil {
+			h.counts = make([]int, len(eventLoopBuckets)+1)
+		}
+		cum := 0
+		sep := ""
+		if labels != "" {
+			sep = ","
+		}
+		for i, b := range eventLoopBuckets {
+			cum += h.counts[i]
+			add(name+"_bucket", "histogram", labels+sep+fmt.Sprintf(`le="%g"`, b), float64(cum))
+		}
+		cum += h.counts[len(eventLoopBuckets)]
+		add(name+"_bucket", "histogram", labels+sep+`le="+Inf"`, float64(cum))
+		add(name+"_sum", "histogram", labels, h.sum)
+		add(name+"_count", "histogram", labels, float64(h.count))
+	}
+	kinds := make([]string, 0, len(m.eventLoop))
+	for k := range m.eventLoop {
+		kinds = append(kinds, k)
+	}
+	sort.Strings(kinds)
+	for _, k := range kinds {
+		renderHistogram("event_loop_operation_seconds", fmt.Sprintf(`kind="%s"`, escapeLabel(k)), m.eventLoop[k])
+	}
+	renderHistogram("event_loop_queue_wait_seconds", "", &m.eventLoopWait)
 	add("scale_sets_configured", "gauge", "", float64(g.ScaleSets))
 	add("scale_sets_healthy", "gauge", "", float64(g.ScaleSetsHealthy))
 	add("scheduler_passes_total", "counter", "", float64(m.scheduler.passes))
@@ -387,6 +564,12 @@ func (m *Metrics) Render() string {
 		add("scale_set_github_session_healthy", "gauge", l, b2f(s.snap.SessionHealthy))
 		add("scale_set_resolved", "gauge", l, b2f(s.snap.Resolved))
 		add("scale_set_pending_deregistrations", "gauge", l, float64(s.snap.PendingDeregistrations))
+		add("scale_set_demand_known", "gauge", l, b2f(s.snap.DemandKnown))
+		add("scale_set_probe", "gauge", l, b2f(s.snap.Probe))
+		add("scale_set_outstanding_poll_capacity", "gauge", l, float64(s.snap.OutstandingPoll))
+		add("scale_set_unserved_jobs", "gauge", l, float64(s.snap.UnservedJobs))
+		add("scale_set_quarantined_containers", "gauge", l, float64(s.snap.Quarantined))
+		add("scale_set_declined_job_offers_total", "counter", l, float64(s.declinedOffers))
 		add("scale_set_provisioning_failures_total", "counter", l, float64(s.provisioningFailures))
 		add("scale_set_cleanup_failures_total", "counter", l, float64(s.cleanupFailures))
 		add("scale_set_github_api_failures_total", "counter", l, float64(s.githubFailures))
@@ -402,9 +585,15 @@ func (m *Metrics) Render() string {
 	var b strings.Builder
 	last := ""
 	for _, s := range out {
-		if s.name != last {
-			fmt.Fprintf(&b, "# TYPE %s_%s %s\n", Namespace, s.name, s.kind)
-			last = s.name
+		typeName := s.name
+		if s.kind == "histogram" {
+			for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+				typeName = strings.TrimSuffix(typeName, suffix)
+			}
+		}
+		if typeName != last {
+			fmt.Fprintf(&b, "# TYPE %s_%s %s\n", Namespace, typeName, s.kind)
+			last = typeName
 		}
 		if s.labels != "" {
 			fmt.Fprintf(&b, "%s_%s{%s} %g\n", Namespace, s.name, s.labels, s.value)

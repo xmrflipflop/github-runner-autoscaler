@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/actions/scaleset"
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/client"
@@ -39,8 +40,8 @@ func TestMultiScaleSetDockerOwnership(t *testing.T) {
 	cfg.ControllerInst = "integration-multi-" + uuid.NewString()[:8]
 	p := newDaemon(t, cfg)
 	ctx := context.Background()
-	a := p.ForScaleSet(docker.Owner{LocalID: "repo-a", GitHubURL: "https://github.com/owner/repo-a"})
-	b := p.ForScaleSet(docker.Owner{LocalID: "repo-b", GitHubURL: "https://github.com/owner/repo-b"})
+	a := p.ForScaleSet(docker.Owner{LocalID: "repo-a", GitHubURL: "https://github.com/owner/repo-a", Name: "docker-ci"})
+	b := p.ForScaleSet(docker.Owner{LocalID: "repo-b", GitHubURL: "https://github.com/owner/repo-b", Name: "docker-ci"})
 	a.SetScaleSetIdentity(7, "docker-ci")
 	b.SetScaleSetIdentity(7, "docker-ci")
 
@@ -98,7 +99,7 @@ func TestMultiScaleSetDockerOwnership(t *testing.T) {
 		Image: cfg.RunnerImage,
 		Labels: map[string]string{
 			docker.LabelManaged: "true", docker.LabelInstance: cfg.ControllerInst,
-			docker.LabelScaleSet: "7", docker.LabelRunner: "runner-legacy",
+			docker.LabelScaleSet: "7", docker.LabelScaleSetName: "docker-ci", docker.LabelRunner: "runner-legacy",
 		},
 	}, nil, nil, nil, "it-multi-legacy-"+uuid.NewString()[:8])
 	if err != nil {
@@ -110,7 +111,7 @@ func TestMultiScaleSetDockerOwnership(t *testing.T) {
 	if err := a.Remove(ctx, resp.ID); err == nil {
 		t.Fatal("a non-adopting scale set removed a legacy container")
 	}
-	adopter := p.ForScaleSet(docker.Owner{LocalID: "default", GitHubURL: "https://github.com/owner/legacy", AdoptLegacy: true})
+	adopter := p.ForScaleSet(docker.Owner{LocalID: "default", GitHubURL: "https://github.com/owner/legacy", Name: "docker-ci", AdoptLegacy: true})
 	if got := listed(adopter); len(got) != 1 || got[0] != resp.ID {
 		t.Fatalf("legacy adopter lists %v, want the legacy container only", got)
 	}
@@ -186,7 +187,10 @@ func (s *simSession) GetMessage(ctx context.Context, _, maxCapacity int) (*scale
 	case <-time.After(50 * time.Millisecond):
 	}
 	s.n++
-	msg := &scaleset.RunnerScaleSetMessage{MessageID: s.n, Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: s.gh.demand}}
+	s.gh.mu.Lock()
+	demand := s.gh.demand
+	s.gh.mu.Unlock()
+	msg := &scaleset.RunnerScaleSetMessage{MessageID: s.n, Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: demand}}
 	if s.gh.churn.Load() {
 		s.gh.mu.Lock()
 		if s.gh.completed == nil {
@@ -208,15 +212,19 @@ func (s *simSession) AcquireJobs(_ context.Context, ids []int64) ([]int64, error
 	return ids, nil
 }
 func (s *simSession) Session() scaleset.RunnerScaleSetSession {
-	return scaleset.RunnerScaleSetSession{SessionID: uuid.New(), Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: s.gh.demand}}
+	s.gh.mu.Lock()
+	demand := s.gh.demand
+	s.gh.mu.Unlock()
+	return scaleset.RunnerScaleSetSession{SessionID: uuid.New(), Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: demand}}
 }
 func (s *simSession) Close(context.Context) error { return nil }
 
 // multiDeployment is one controller incarnation on the real daemon.
 type multiDeployment struct {
-	mgr    *controller.Manager
-	cancel context.CancelFunc
-	done   chan error
+	mgr     *controller.Manager
+	metrics *telemetry.Metrics
+	cancel  context.CancelFunc
+	done    chan error
 }
 
 func multiConfig(t *testing.T, base *config.Config, stateDir string, scaleSets ...config.ScaleSet) *config.Config {
@@ -224,7 +232,7 @@ func multiConfig(t *testing.T, base *config.Config, stateDir string, scaleSets .
 	cfg := *base
 	cfg.Source = config.SourceFile
 	cfg.StateDir = stateDir
-	cfg.Global = config.Global{MaxRunners: 3, MaxConcurrentProvisioning: 3, Scheduling: config.SchedulingRoundRobin}
+	cfg.Global = config.Global{MaxRunners: 3, MaxConcurrentProvisioning: 3, Scheduling: config.SchedulingRoundRobin, MaxProbeSlots: config.DefaultMaxProbeSlots}
 	cfg.ScaleSets = scaleSets
 	return &cfg
 }
@@ -244,7 +252,9 @@ func scaleSetCfg(t *testing.T, id string, maxRunners int) config.ScaleSet {
 
 // startDeployment wires the real controller exactly like main.go, with the
 // real Docker provisioner and a simulated GitHub side per scale set.
-func startDeployment(t *testing.T, cfg *config.Config, sims map[string]*simGitHub) (*multiDeployment, error) {
+// startDeployment starts one controller incarnation; an optional duration
+// overrides the reconciliation interval.
+func startDeployment(t *testing.T, cfg *config.Config, sims map[string]*simGitHub, interval ...time.Duration) (*multiDeployment, error) {
 	t.Helper()
 	registry := security.NewSecretRegistry()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -261,11 +271,14 @@ func startDeployment(t *testing.T, cfg *config.Config, sims map[string]*simGitHu
 	}
 	t.Cleanup(p.Close)
 	deps := controller.Deps{Config: cfg, Daemon: p, Store: store, Registry: registry, Logger: logger, Metrics: telemetry.New()}
+	if len(interval) > 0 {
+		deps.ReconcileInterval = interval[0]
+	}
 	for _, ss := range cfg.ScaleSets {
 		deps.ScaleSets = append(deps.ScaleSets, controller.ScaleSetDeps{
 			Config:      ss,
 			GitHub:      sims[ss.ID],
-			Provisioner: p.ForScaleSet(docker.Owner{LocalID: ss.ID, GitHubURL: ss.Scope.Key(), AdoptLegacy: ss.AdoptLegacyRunners}),
+			Provisioner: p.ForScaleSet(docker.Owner{LocalID: ss.ID, GitHubURL: ss.Scope.Key(), Name: ss.Name, AdoptLegacy: ss.AdoptLegacyRunners}),
 		})
 	}
 	mgr, err := controller.NewManager(deps)
@@ -273,7 +286,7 @@ func startDeployment(t *testing.T, cfg *config.Config, sims map[string]*simGitHu
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	d := &multiDeployment{mgr: mgr, cancel: cancel, done: make(chan error, 1)}
+	d := &multiDeployment{mgr: mgr, metrics: deps.Metrics, cancel: cancel, done: make(chan error, 1)}
 	go func() { d.done <- mgr.Run(ctx) }()
 	return d, nil
 }
@@ -306,6 +319,33 @@ func instanceContainers(ctx context.Context, cl *client.Client, instance string)
 		by[c.Labels[docker.LabelLocalID]]++
 	}
 	return by, len(list), nil
+}
+
+// instanceContainerIDs maps every managed container of the instance to its
+// local scale set ID.
+func instanceContainerIDs(ctx context.Context, cl *client.Client, instance string) (map[string]string, error) {
+	f := filters.NewArgs()
+	f.Add("label", docker.LabelManaged+"=true")
+	f.Add("label", docker.LabelInstance+"="+instance)
+	list, err := cl.ContainerList(ctx, container.ListOptions{All: true, Filters: f})
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, c := range list {
+		out[c.ID] = c.Labels[docker.LabelLocalID]
+	}
+	return out, nil
+}
+
+// stillExists reports whether a container exists (gone=true when the
+// daemon reports it absent).
+func stillExists(ctx context.Context, cl *client.Client, id string) (exists, gone bool) {
+	_, err := cl.ContainerInspect(ctx, id)
+	if err != nil {
+		return false, cerrdefs.IsNotFound(err)
+	}
+	return true, false
 }
 
 // TestMultiScaleSetControllerOnRealDaemon runs the real controller with
@@ -413,17 +453,12 @@ func TestMultiScaleSetControllerOnRealDaemon(t *testing.T) {
 	}
 	waitFor("the global limit to be used again", full)
 	time.Sleep(2 * time.Second) // keep the sessions demanding for a while
-	before, total, err := instanceContainers(context.Background(), cl, base.ControllerInst)
-	if err != nil {
-		t.Fatal(err)
-	}
 	served := 0
 	for _, s := range sims {
 		s.mu.Lock()
 		served += s.jit
 		s.mu.Unlock()
 	}
-	t.Logf("runners provisioned across scale sets: %d; steady allocation %v", served, before)
 	for id, s := range sims {
 		s.mu.Lock()
 		if s.maxCap > limits[id] {
@@ -433,31 +468,46 @@ func TestMultiScaleSetControllerOnRealDaemon(t *testing.T) {
 	}
 	d.stop(t)
 
-	// Restart on the same state directory and daemon: every container is
-	// recovered into its own scale set and nothing more is provisioned.
+	// Snapshot AFTER the controller stopped: a job completion delivered
+	// while it was stopping may legitimately have removed a container
+	// (drain completes pending cleanup), freeing capacity. Taking the
+	// snapshot earlier made this test flaky (main run 52188538089).
+	before, err := instanceContainerIDs(context.Background(), cl, base.ControllerInst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("runners provisioned across scale sets: %d; containers after stop %v", served, before)
+
+	// Restart on the same state directory and daemon: every container that
+	// existed is recovered into its own scale set (and only there); capacity
+	// freed during the stop may be reused, never beyond the limits (the
+	// sampler checks the daemon throughout).
 	d, err = startDeployment(t, cfg, sims)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitFor("recovery", d.mgr.Ready)
 	time.Sleep(2 * time.Second)
+	tracked := map[string]string{}
 	for _, c := range d.mgr.ScaleSets() {
-		n := 0
 		for _, r := range c.Tracked() {
 			if r.ContainerID != "" {
-				n++
+				tracked[r.ContainerID] = c.ID()
 			}
 		}
-		if n != before[c.ID()] {
-			t.Errorf("after restart scale set %s tracks %d containers, want %d", c.ID(), n, before[c.ID()])
+	}
+	for id, local := range before {
+		got, ok := tracked[id]
+		if !ok {
+			if _, gone := stillExists(context.Background(), cl, id); gone {
+				continue // completed and removed after the restart
+			}
+			t.Errorf("after restart container %s of %s is not tracked", id[:12], local)
+			continue
 		}
-	}
-	after, total2, err := instanceContainers(context.Background(), cl, base.ControllerInst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if total2 != total || fmt.Sprint(after) != fmt.Sprint(before) {
-		t.Errorf("allocation changed across the restart: %v -> %v", before, after)
+		if got != local {
+			t.Errorf("after restart container %s of %s is tracked by %s", id[:12], local, got)
+		}
 	}
 	d.stop(t)
 	close(stop)
@@ -475,7 +525,21 @@ func TestMultiScaleSetControllerOnRealDaemon(t *testing.T) {
 
 	// Removing repo-c from the configuration while it still owns a
 	// container refuses startup with actionable instructions and touches
-	// nothing.
+	// nothing. Make sure repo-c owns one (the allocation after the restart
+	// depends on which scale set reused freed capacity).
+	if by, _, err := instanceContainers(context.Background(), cl, base.ControllerInst); err != nil {
+		t.Fatal(err)
+	} else if by["repo-c"] == 0 {
+		v := newDaemon(t, cfg).ForScaleSet(docker.Owner{LocalID: "repo-c", GitHubURL: scaleSets[2].Scope.Key(), Name: scaleSets[2].Name})
+		v.SetScaleSetIdentity(7, "docker-ci")
+		if _, err := v.CreateRunner(context.Background(), "it-repo-c-"+uuid.NewString()[:8], "jit", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforeRefusal, _, err := instanceContainers(context.Background(), cl, base.ControllerInst)
+	if err != nil {
+		t.Fatal(err)
+	}
 	reduced := multiConfig(t, base, stateDir, scaleSets[0], scaleSets[1])
 	d, err = startDeployment(t, reduced, sims)
 	if err != nil {
@@ -495,7 +559,7 @@ func TestMultiScaleSetControllerOnRealDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(final) != fmt.Sprint(before) {
-		t.Fatalf("refused startup changed containers: %v -> %v", before, final)
+	if fmt.Sprint(final) != fmt.Sprint(beforeRefusal) {
+		t.Fatalf("refused startup changed containers: %v -> %v", beforeRefusal, final)
 	}
 }

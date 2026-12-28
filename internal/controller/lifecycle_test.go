@@ -34,10 +34,10 @@ func TestRecoveredUnknownContainersHoldCapacity(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	if err := c.recover(ctx); err != nil {
+	if err := recoverFromDocker(c, ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.reconcileDocker(ctx); err != nil {
+	if err := reconcileFromDocker(c, ctx); err != nil {
 		t.Fatal(err)
 	}
 	msg := &scaleset.RunnerScaleSetMessage{
@@ -71,10 +71,10 @@ func TestReconcileNeverResolvesUnknownFromStartTime(t *testing.T) {
 		{ID: "cid-u", State: stateRunning, Labels: managedLabels("runner-u")},
 	}
 	ctx := context.Background()
-	if err := c.recover(ctx); err != nil {
+	if err := recoverFromDocker(c, ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.reconcileDocker(ctx); err != nil {
+	if err := reconcileFromDocker(c, ctx); err != nil {
 		t.Fatal(err)
 	}
 	r, _ := c.tracker.Get("runner-u")
@@ -212,7 +212,7 @@ func TestAmbiguousCreateRecoveredThroughLabels(t *testing.T) {
 		t.Fatalf("ambiguous creation must hold capacity; %d additional runners created", n)
 	}
 
-	if err := c.reconcileDocker(ctx); err != nil {
+	if err := reconcileFromDocker(c, ctx); err != nil {
 		t.Fatal(err)
 	}
 	r, ok := c.tracker.Get(name)
@@ -496,7 +496,7 @@ func observeNow(t *testing.T, c *Controller, fake *fakeProvisioner, running map[
 	for name, id := range running {
 		fake.listResult = append(fake.listResult, container.Summary{ID: id, State: stateRunning, Labels: managedLabels(name)})
 	}
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -827,7 +827,7 @@ func TestUnexpectedTerminationDeregisters(t *testing.T) {
 		t.Fatalf("phase = %s, want idle", r.Phase)
 	}
 	fake.listResult = []container.Summary{{ID: id, State: "exited", Labels: managedLabels(name)}}
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.removed) != 1 {
@@ -848,7 +848,7 @@ func TestDeregistrationRetriesAndOwnership(t *testing.T) {
 	name, id := provisionOne(t, c, fake)
 	// The container exits without a job event: removed, identity pending.
 	fake.listResult = []container.Summary{{ID: id, State: testStateExited, Labels: managedLabels(name)}}
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, pending := c.pendingDeregister[name]; !pending {
@@ -876,7 +876,7 @@ func TestDeregistrationRetriesAndOwnership(t *testing.T) {
 	c2.SetRunnerRegistry(reg2)
 	name2, id2 := provisionOne(t, c2, fake2)
 	fake2.listResult = []container.Summary{{ID: id2, State: testStateExited, Labels: managedLabels(name2)}}
-	if err := c2.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c2, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, pending := c2.pendingDeregister[name2]; pending {
@@ -901,7 +901,7 @@ func TestPersistedIdleRecoversAsUnknown(t *testing.T) {
 		{ID: "cid-idle", State: stateRunning, Labels: managedLabels("runner-idle")},
 	}
 
-	if err := c.recover(context.Background()); err != nil {
+	if err := recoverFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	r, ok := c.tracker.Get("runner-idle")
@@ -925,7 +925,7 @@ func recoverOne(t *testing.T, c *Controller, fake *fakeProvisioner, name, id str
 		StartedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
 	})
 	fake.listResult = []container.Summary{{ID: id, State: stateRunning, Labels: managedLabels(name)}}
-	if err := c.recover(context.Background()); err != nil {
+	if err := recoverFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if r, _ := c.tracker.Get(name); r.Phase != reconcile.PhaseUnknown {
@@ -1007,8 +1007,8 @@ func TestRestartDuringRegistration(t *testing.T) {
 func TestUnknownBusyRunnerIsPreserved(t *testing.T) {
 	c, fake := testController(t)
 	c.SetRunnerRegistry(&fakeRegistry{def: onlineBusy})
-	recoverOne(t, c, fake, "runner-busy", "cid-busy", state.PhaseIdle)
-	observeNow(t, c, fake, map[string]string{"runner-busy": "cid-busy"})
+	recoverOne(t, c, fake, "runner-busy", cidBusy, state.PhaseIdle)
+	observeNow(t, c, fake, map[string]string{"runner-busy": cidBusy})
 	if r, _ := c.tracker.Get("runner-busy"); r.Phase != reconcile.PhaseRunning {
 		t.Fatalf("phase = %s, want running", r.Phase)
 	}
@@ -1055,14 +1055,14 @@ func TestReadinessDetails(t *testing.T) {
 		t.Fatalf("state and scheduler start healthy: %v", d)
 	}
 
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if !m.ReadinessDetails()[ReadyDocker] {
 		t.Fatal("a successful Docker reconciliation must mark Docker ready")
 	}
 	fake.listErr = errors.New("docker daemon unreachable")
-	if err := c.reconcileDocker(context.Background()); err == nil {
+	if err := reconcileFromDocker(c, context.Background()); err == nil {
 		t.Fatal("expected a reconciliation error")
 	}
 	if m.ReadinessDetails()[ReadyDocker] {

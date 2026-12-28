@@ -45,6 +45,13 @@ func SessionBackoff(attempt int) time.Duration {
 	return d + jitter
 }
 
+// scaleSetVerifier checks whether a cached remote scale set still exists
+// (*gh.Client.VerifyScaleSet). (false, nil) is a definitive "deleted or
+// replaced"; an error proves nothing.
+type scaleSetVerifier interface {
+	VerifyScaleSet(ctx context.Context, id int) (bool, error)
+}
+
 // supervise keeps one scale set connected to GitHub until ctx is canceled.
 // A failed registration, a failed session or a listener that stopped (any
 // Scale error stops the upstream listener) only affects this scale set: its
@@ -66,6 +73,9 @@ func (m *Manager) supervise(ctx context.Context, c *Controller) {
 		attempt++
 		delay := m.sessionBackoff(attempt)
 		c.markSessionDown(err)
+		if err != nil {
+			m.verifyRemote(ctx, c)
+		}
 		msg := "<nil>"
 		if err != nil {
 			msg = c.registry.RedactError(err).Error()
@@ -84,6 +94,31 @@ func (m *Manager) supervise(ctx context.Context, c *Controller) {
 	}
 }
 
+// verifyRemote runs after a session of a resolved scale set failed: when
+// GitHub definitively reports the cached remote scale set deleted or
+// replaced, the identity is invalidated (inside the event loop) so the next
+// attempt re-resolves it instead of reconnecting to an obsolete ID forever.
+// Transient failures (network, authentication, rate limits) never
+// invalidate anything.
+func (m *Manager) verifyRemote(ctx context.Context, c *Controller) {
+	id := c.ScaleSetID()
+	if id == 0 || c.verifier == nil {
+		return
+	}
+	vctx, cancel := context.WithTimeout(ctx, githubCallTimeout)
+	exists, err := c.verifier.VerifyScaleSet(vctx, id)
+	cancel()
+	if err != nil {
+		c.logger.Warn("could not verify the remote scale set after the session ended; keeping its identity",
+			slog.Int("scale_set_id", id), slog.String("error", c.registry.RedactError(err).Error()))
+		return
+	}
+	if exists {
+		return
+	}
+	_ = m.do(ctx, opControl, func() error { c.invalidateRemote(id); return nil })
+}
+
 // runSession resolves the remote scale set (once), opens a message session
 // and runs the official listener until it returns.
 func (m *Manager) runSession(ctx context.Context, c *Controller) error {
@@ -100,7 +135,7 @@ func (m *Manager) runSession(ctx context.Context, c *Controller) error {
 			c.setResolveError(err)
 			return err
 		}
-		if err := m.do(ctx, func() error { return c.resolve(ctx, rs) }); err != nil {
+		if err := m.do(ctx, opControl, func() error { return c.resolve(ctx, rs) }); err != nil {
 			c.setResolveError(err)
 			return err
 		}
@@ -118,10 +153,10 @@ func (m *Manager) runSession(ctx context.Context, c *Controller) error {
 			c.logger.Warn("failed to close message session", slog.String("error", c.registry.RedactError(err).Error()))
 		}
 	}()
-	c.setSession(session)
+	gen := c.setSession(session)
 	defer c.setSession(nil)
 
-	l, err := listener.New(&observedSession{Client: session, ctrl: c}, listener.Config{
+	l, err := listener.New(&observedSession{Client: session, ctrl: c, gen: gen}, listener.Config{
 		ScaleSetID: c.ScaleSetID(),
 		MaxRunners: c.Advertised(),
 		Logger:     c.logger.With("component", "listener"),
@@ -131,7 +166,7 @@ func (m *Manager) runSession(ctx context.Context, c *Controller) error {
 	}
 	c.setAdvertiser(l)
 	defer c.setAdvertiser(nil)
-	err = l.Run(ctx, &scaler{c: c})
+	err = l.Run(ctx, &scaler{c: c, gen: gen})
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		return nil
 	}
@@ -158,36 +193,114 @@ func (m *Manager) githubSession(ctx context.Context, c *Controller) (messageSess
 }
 
 // scaler adapts a scale set's Controller to listener.Scaler: every message
-// is processed by the shared event loop.
+// is processed by the shared event loop, tagged with the generation of the
+// session that delivered it.
 type scaler struct {
-	c *Controller
+	c   *Controller
+	gen uint64
 }
 
 func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
-	return s.c.Scale(ctx, msg)
+	return s.c.mgr.do(ctx, opMessage, func() error { return s.c.handleMessageGen(ctx, s.gen, msg) })
 }
 
-func (c *Controller) setSession(s listener.Client) {
+// setSession installs (or, with nil, removes) the scale set's message
+// session. Every new session starts a new generation and invalidates the
+// cached demand: statistics of the previous session must not drive
+// provisioning or retirement, so demand is unknown until the new session's
+// initial statistics were processed by the event loop. Physical runner
+// accounting and provisioning records are untouched. The session is
+// reported healthy only once those initial statistics were processed.
+func (c *Controller) setSession(s listener.Client) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.session = s
+	c.polling = false
+	c.delivering = false
+	// Demand of the previous (or ended) session is never used again.
+	c.lastStats = nil
 	if s != nil {
-		// A newly established session is healthy.
+		c.sessionGen++
 		c.sessionDown = false
-		c.sessionOK = true
-		c.sessionLastOK = time.Now()
+		c.sessionOK = false
 		c.sessionError = ""
+	} else {
+		// The listener returned: no session until the supervisor opened a
+		// new one (Close may still take a while).
+		c.sessionDown = true
 	}
+	return c.sessionGen
 }
 
+// markSessionDown records that the scale set has no usable session. Its
+// cached demand is invalidated (no new scheduling decision may use it);
+// existing runners and reservations are preserved.
 func (c *Controller) markSessionDown(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sessionDown = true
 	c.sessionOK = false
+	c.lastStats = nil
+	c.polling = false
+	c.delivering = false
 	if err != nil {
 		c.sessionError = c.registry.RedactError(err).Error()
 	}
+}
+
+// beginPoll is called when a long poll is issued: it returns the capacity
+// to advertise (the scheduler's latest decision) and records it as the
+// outstanding poll's commitment, atomically, so the scheduler never misses
+// a poll that is being issued with an older advertisement.
+func (c *Controller) beginPoll() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.polling = true
+	c.polled = c.advertised
+	return c.polled
+}
+
+// endPoll records that the outstanding long poll returned without a
+// message: its commitment ends.
+func (c *Controller) endPoll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.polling {
+		c.lastPolled = c.polled
+	}
+	c.polling = false
+	c.polls++
+}
+
+// pollDelivered records that the long poll returned a message. Its capacity
+// stays committed until the event loop processed the message (whose
+// statistics then account the jobs GitHub assigned against it); until then
+// another scale set's pass must not reuse that capacity.
+func (c *Controller) pollDelivered() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.polling {
+		c.lastPolled = c.polled
+		c.delivering = true
+	}
+	c.polls++
+}
+
+// messageProcessed ends the commitment of a delivered poll. Callers hold
+// c.mu.
+func (c *Controller) messageProcessedLocked() {
+	if c.delivering {
+		c.delivering = false
+		c.polling = false
+	}
+}
+
+// pollState returns the outstanding poll (if any), its capacity, and the
+// number of polls completed.
+func (c *Controller) pollState() (bool, int, uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.polling, c.polled, c.polls
 }
 
 func (c *Controller) setResolveError(err error) {

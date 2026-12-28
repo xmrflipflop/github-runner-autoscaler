@@ -126,7 +126,7 @@ func TestFileSpecExample(t *testing.T) {
 	if cfg.Source != SourceFile {
 		t.Fatalf("source = %q", cfg.Source)
 	}
-	if cfg.Global != (Global{MaxRunners: 4, MaxConcurrentProvisioning: 2, Scheduling: SchedulingRoundRobin}) {
+	if cfg.Global != (Global{MaxRunners: 4, MaxConcurrentProvisioning: 2, Scheduling: SchedulingRoundRobin, MaxProbeSlots: DefaultMaxProbeSlots}) {
 		t.Fatalf("global = %+v", cfg.Global)
 	}
 	want := map[string]struct {
@@ -167,6 +167,25 @@ func TestFileSpecExample(t *testing.T) {
 	}
 	if used != 3 {
 		t.Fatalf("profile reuse: %d scale sets use personal-github-app, want 3", used)
+	}
+}
+
+// TestFileAdmissionProbeBudget verifies global.admission.max_probe_slots:
+// default 1, explicit 0 (strict) honoured.
+func TestFileAdmissionProbeBudget(t *testing.T) {
+	cfg, err := loadYAML(t, minimal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Global.MaxProbeSlots != DefaultMaxProbeSlots {
+		t.Fatalf("default max_probe_slots = %d", cfg.Global.MaxProbeSlots)
+	}
+	cfg, err = loadYAML(t, strings.Replace(minimal, "  max_runners: 4\n", "  max_runners: 4\n  admission:\n    max_probe_slots: 0\n", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Global.MaxProbeSlots != 0 {
+		t.Fatalf("explicit max_probe_slots 0 = %d", cfg.Global.MaxProbeSlots)
 	}
 }
 
@@ -280,6 +299,9 @@ func TestFileRejections(t *testing.T) {
 		{"no scale sets", strings.Split(minimal, "scale_sets:")[0], nil, "at least one scale set"},
 		{"missing global max", strings.Replace(minimal, "global:\n  max_runners: 4\n", "", 1), nil, "global.max_runners is required"},
 		{"zero global max", strings.Replace(minimal, "max_runners: 4", "max_runners: 0", 1), nil, "global.max_runners must be > 0"},
+		{"negative probe budget", strings.Replace(minimal, "  max_runners: 4\n", "  max_runners: 4\n  admission:\n    max_probe_slots: -1\n", 1), nil, "max_probe_slots must be >= 0"},
+		{"probe budget above global", strings.Replace(minimal, "  max_runners: 4\n", "  max_runners: 4\n  admission:\n    max_probe_slots: 5\n", 1), nil, "must not exceed global.max_runners"},
+		{"unknown admission field", strings.Replace(minimal, "  max_runners: 4\n", "  max_runners: 4\n  admission:\n    probes: 1\n", 1), nil, "field probes not found"},
 		{"unsupported scheduling", strings.Replace(minimal, "  max_runners: 4\n", "  max_runners: 4\n  scheduling: weighted\n", 1), nil, "global.scheduling"},
 		{"duplicate id", strings.Replace(minimal, "id: b", "id: a", 1), nil, `duplicate scale set id "a"`},
 		{"invalid id", strings.Replace(minimal, "id: b", "id: Repo_B", 1), nil, "id must be"},

@@ -51,6 +51,13 @@ shared infrastructure setting used in both modes.
 Desired capacity: `min(MAX_RUNNERS, assigned_jobs + MIN_IDLE_RUNNERS)`,
 computed from GitHub's authoritative statistics.
 
+Job admission (what GitHub may assign) is bounded separately: the capacity
+advertised to GitHub never exceeds free physical capacity plus the global
+probe budget, `global.admission.max_probe_slots` in the configuration file
+(default `1`, `0` = nothing beyond free capacity, at most
+`global.max_runners`); legacy environment mode uses the default. See
+[multi-scale-set.md](multi-scale-set.md#job-admission-and-advertised-capacity).
+
 `MAX_RUNNERS` bounds the *physical* runner count: runners being provisioned
 (including creations whose Docker response was lost), idle and running
 runners, and runners being cleaned up or in an unknown state whose container

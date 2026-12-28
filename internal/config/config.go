@@ -95,7 +95,16 @@ type Global struct {
 	MaxConcurrentProvisioning int
 	// Scheduling is the capacity scheduling policy (round-robin).
 	Scheduling string
+	// MaxProbeSlots (global.admission.max_probe_slots) is the global
+	// demand-discovery probe budget: the maximum number of jobs admitted
+	// (advertised to GitHub) beyond free physical capacity, across all
+	// scale sets. 0 admits nothing beyond free capacity (a scale set whose
+	// demand is invisible may then wait until capacity is shared with it).
+	MaxProbeSlots int
 }
+
+// DefaultMaxProbeSlots is the default global probe budget.
+const DefaultMaxProbeSlots = 1
 
 // ScaleSet is the effective configuration of one independently managed
 // runner scale set, with defaults already applied.
@@ -541,6 +550,7 @@ func (c *Config) loadLegacy(env Env) error {
 		MaxRunners:                maxRunners,
 		MaxConcurrentProvisioning: maxConc,
 		Scheduling:                SchedulingRoundRobin,
+		MaxProbeSlots:             DefaultMaxProbeSlots,
 	}
 	c.ScaleSets = []ScaleSet{{
 		ID:                        LegacyScaleSetID,
@@ -687,6 +697,11 @@ func (c *Config) validateModel() []string {
 	}
 	if c.Global.Scheduling != SchedulingRoundRobin {
 		fail("global.scheduling must be %q, got %q", SchedulingRoundRobin, c.Global.Scheduling)
+	}
+	if c.Global.MaxProbeSlots < 0 {
+		fail("global.admission.max_probe_slots must be >= 0")
+	} else if c.Global.MaxProbeSlots > c.Global.MaxRunners && c.Global.MaxRunners > 0 {
+		fail("global.admission.max_probe_slots (%d) must not exceed global.max_runners (%d)", c.Global.MaxProbeSlots, c.Global.MaxRunners)
 	}
 
 	ids := map[string]bool{}

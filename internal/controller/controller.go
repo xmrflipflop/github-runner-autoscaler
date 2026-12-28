@@ -37,9 +37,12 @@ import (
 // interface keeps the controller unit-testable with fakes while the real
 // implementation enforces the hardened container profile.
 type RunnerProvisioner interface {
-	// Owns reports whether a container with these labels belongs to the
-	// scale set (see docker.ScaleSetProvisioner.Owns).
+	// Owns reports whether a container with these labels is attributed to
+	// the scale set (see docker.ScaleSetProvisioner.Owns).
 	Owns(labels map[string]string) bool
+	// Classify classifies a container against the scale set's ownership
+	// identity (see docker.ScaleSetProvisioner.Classify).
+	Classify(labels map[string]string) docker.Ownership
 	EnsureImage(ctx context.Context) error
 	CreateRunner(ctx context.Context, runnerName, jitConfig, jobID string) (string, error)
 	Remove(ctx context.Context, containerID string) error
@@ -124,6 +127,7 @@ type Controller struct {
 	registryLookup RunnerRegistry
 	resolver       scaleSetResolver
 	sessions       sessionOpener
+	verifier       scaleSetVerifier
 	setSystemID    func(int)
 	provision      RunnerProvisioner
 	tracker        *reconcile.Tracker
@@ -138,10 +142,33 @@ type Controller struct {
 	scaleSetID   int
 	scaleSetName string
 
-	mu           sync.Mutex
+	mu sync.Mutex
+	// lastStats are the statistics of the CURRENT session generation (nil
+	// while demand is unknown: before a session's initial statistics were
+	// processed, and after it ended). sessionGen counts sessions.
 	lastStats    *scaleset.RunnerScaleSetStatistic
+	sessionGen   uint64
 	lastReconcil time.Time
 	session      listener.Client
+	// Outstanding long poll (see beginPoll): whether one is in flight, the
+	// capacity it was issued with, the capacity of the last completed poll,
+	// and the number of completed polls.
+	polling    bool
+	polled     int
+	lastPolled int
+	polls      uint64
+	// delivering: the poll returned a message not yet processed by the
+	// event loop; its capacity stays committed (polling stays true).
+	delivering bool
+	// invalidatedID is the remote scale set ID GitHub definitively reported
+	// deleted or replaced while this scale set still referenced it (0 =
+	// none). Identities of runners registered to it are still deregistered
+	// against it (GitHub verifies the runner belongs to it).
+	invalidatedID int
+	// quarantined counts containers claiming this scale set whose ownership
+	// conflicts with its identity; provisioning of this scale set is blocked
+	// while any exists (its per-scale-set accounting is uncertain).
+	quarantined int
 	// advertiser is the running listener whose advertised capacity the
 	// scheduler adjusts; advertised is the latest value.
 	advertiser interface{ SetMaxRunners(int) }
@@ -172,6 +199,12 @@ type Controller struct {
 	// timed out, so one slow GitHub scope cannot stall the shared event loop
 	// for every scale set. Owned by the event loop.
 	githubDegradedUntil time.Time
+
+	// passSpent is the time this scale set's maintenance GitHub calls
+	// (status lookups, deregistrations) took in the current event-loop
+	// operation; once it reaches the manager's githubPassBudget the
+	// remaining calls are deferred to a later pass. Owned by the event loop.
+	passSpent time.Duration
 
 	// Session health (guarded by mu): the latest message-session poll, and
 	// whether the session supervisor currently has no usable session.
@@ -220,6 +253,9 @@ func newController(m *Manager, ss config.ScaleSet, client GitHubScaleSet, provis
 		c.resolver = client
 		c.sessions = client
 		c.setSystemID = client.SetScaleSetID
+		if v, ok := client.(scaleSetVerifier); ok {
+			c.verifier = v
+		}
 	}
 	return c
 }
@@ -292,13 +328,26 @@ func (c *Controller) recordSessionPoll(err error) {
 // observedSession records the outcome of every message-session poll for the
 // github_session readiness signal. Cancellation during shutdown is not a
 // session failure.
+//
+// It also makes the advertised capacity of every poll a fresh admission
+// decision: the capacity sent (X-ScaleSetMaxCapacity) is the scheduler's
+// latest advertisement, read and recorded as the outstanding poll's
+// commitment atomically (beginPoll), instead of the value the listener
+// loaded earlier.
 type observedSession struct {
 	listener.Client
 	ctrl *Controller
+	gen  uint64
 }
 
-func (s *observedSession) GetMessage(ctx context.Context, lastMessageID, maxCapacity int) (*scaleset.RunnerScaleSetMessage, error) {
-	msg, err := s.Client.GetMessage(ctx, lastMessageID, maxCapacity)
+func (s *observedSession) GetMessage(ctx context.Context, lastMessageID, _ int) (*scaleset.RunnerScaleSetMessage, error) {
+	capacity := s.ctrl.beginPoll()
+	msg, err := s.Client.GetMessage(ctx, lastMessageID, capacity)
+	if err == nil && msg != nil {
+		s.ctrl.pollDelivered()
+	} else {
+		s.ctrl.endPoll()
+	}
 	if err == nil || !errors.Is(err, context.Canceled) {
 		s.ctrl.recordSessionPoll(err)
 	}
@@ -363,9 +412,38 @@ const (
 	dockerRemoveTimeout = time.Minute
 )
 
+// ambiguousCreateHold is how long the reservation of an ambiguous container
+// creation is held when no container carrying its runner name is found.
+// The Docker client cancels the HTTP request when its deadline expires, but
+// the daemon does not abort or roll back a creation already in progress
+// (moby continues the handler after the client disconnected), so a
+// container can appear after the failed call returned - and after a
+// controller restart. Definitive absence cannot be established from the
+// client side: the reservation is released only after this window AND at
+// least minAbsentObservations consecutive complete inventories without the
+// container. A container appearing later is still adopted through its
+// labels and counted.
+const ambiguousCreateHold = 2 * dockerCreateTimeout
+
+// minAbsentObservations is the number of consecutive complete Docker
+// inventories that must not contain an ambiguous creation's container.
+const minAbsentObservations = 2
+
 // githubDegraded reports whether this scale set's GitHub calls are
-// suspended after a recent timeout.
-func (c *Controller) githubDegraded() bool { return time.Now().Before(c.githubDegradedUntil) }
+// suspended after a recent timeout, or its maintenance budget for the
+// current event-loop operation is spent.
+func (c *Controller) githubDegraded() bool {
+	if time.Now().Before(c.githubDegradedUntil) {
+		return true
+	}
+	return c.mgr.githubPassBudget > 0 && c.passSpent >= c.mgr.githubPassBudget
+}
+
+// startPass resets the per-operation GitHub budget.
+func (c *Controller) startPass() { c.passSpent = 0 }
+
+// spend charges a maintenance GitHub call to the pass budget.
+func (c *Controller) spend(start time.Time) { c.passSpent += time.Since(start) }
 
 // noteGitHubError suspends further GitHub calls of this scale set for
 // githubDegradedFor when err is a timeout.
@@ -388,11 +466,19 @@ func (c *Controller) noteGitHubError(err error) {
 //
 // Scale-up is decided afterwards by the Manager's global scheduler, so
 // failed provisioning is retried without waiting for a new GitHub message.
-func (c *Controller) tick(ctx context.Context) {
+//
+// managed is this scale set's share of the pass's shared Docker inventory;
+// inventoryOK=false means the inventory could not be taken, in which case
+// Docker state is not reconciled (nothing is inferred from a missing
+// listing; existing runners are preserved).
+func (c *Controller) tick(ctx context.Context, managed []container.Summary, inventoryOK bool) {
 	if c.ShutdownRequested() {
 		return
 	}
-	if err := c.reconcileDocker(ctx); err != nil {
+	c.startPass()
+	if !inventoryOK {
+		c.metrics.IncReconcileFailure()
+	} else if err := c.reconcileDocker(ctx, managed); err != nil {
 		c.metrics.IncReconcileFailure()
 		c.logger.Warn("periodic reconciliation failed",
 			"error", c.registry.RedactError(err).Error())
@@ -420,16 +506,7 @@ func (c *Controller) tick(ctx context.Context) {
 // Unknown runners are never resolved from container age or start time: only
 // GitHub's authoritative runner status (observeRunner), job events or a
 // confirmed container exit change their phase.
-func (c *Controller) reconcileDocker(ctx context.Context) error {
-	listCtx, cancel := context.WithTimeout(ctx, dockerListTimeout)
-	managed, err := c.provision.ListManaged(listCtx)
-	cancel()
-	if err != nil {
-		c.setDockerOK(false)
-		return err
-	}
-	c.setDockerOK(true)
-
+func (c *Controller) reconcileDocker(ctx context.Context, managed []container.Summary) error {
 	byID := make(map[string]container.Summary, len(managed))
 	byName := make(map[string]container.Summary, len(managed))
 	for _, summary := range managed {
@@ -520,7 +597,7 @@ func (c *Controller) reconcileDocker(ctx context.Context) error {
 		if summary.State != stateRunning {
 			c.logger.Info("reconciliation: removing untracked stale container",
 				slog.String("container", shortID(summary.ID)))
-			if err := c.provision.Remove(ctx, summary.ID); err != nil {
+			if err := c.removeContainer(ctx, summary.ID); err != nil {
 				c.logger.Error("reconciliation: failed to remove stale container; retaining for retry",
 					slog.String("container", shortID(summary.ID)),
 					slog.String("error", c.registry.RedactError(err).Error()))
@@ -558,8 +635,17 @@ func (c *Controller) reconcileContainerless(ctx context.Context, r reconcile.Run
 	summary, found := byName[r.Name]
 	if !found {
 		if r.Phase == reconcile.PhaseProvisioning {
+			// One immediate listing without the container is not proof of
+			// absence (see ambiguousCreateHold): hold the reservation.
+			now := time.Now()
+			absent := c.tracker.ObserveAbsent(r.Name, now)
+			if absent < minAbsentObservations || now.Sub(c.tracker.AmbiguousSince(r.Name)) < ambiguousCreateHold {
+				c.logger.Info("reconciliation: ambiguous creation not visible yet; holding its capacity",
+					slog.String("runner", r.Name), slog.Int("absent_observations", absent))
+				return
+			}
 			c.logger.Info("reconciliation: ambiguous creation confirmed absent; releasing capacity",
-				slog.String("runner", r.Name))
+				slog.String("runner", r.Name), slog.Int("absent_observations", absent))
 			if err := c.tracker.Move(r.Name, reconcile.PhaseFailed); err == nil {
 				c.persist(r.Name)
 			}
@@ -625,18 +711,44 @@ func (c *Controller) retryCleanup(ctx context.Context) {
 // affected), so recoverable Docker failures are retried by reconciliation
 // instead.
 func (c *Controller) handleMessage(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
+	c.mu.Lock()
+	gen := c.sessionGen
+	c.mu.Unlock()
+	return c.handleMessageGen(ctx, gen, msg)
+}
+
+// handleMessageGen is handleMessage for a message delivered by the session
+// of generation gen. Messages of a superseded session never update demand
+// and never acquire jobs (its session is closed); their job started and
+// completed events are still facts about runners and are processed.
+func (c *Controller) handleMessageGen(ctx context.Context, gen uint64, msg *scaleset.RunnerScaleSetMessage) error {
 	if c.ShutdownRequested() {
 		// Stop acquiring new work; redelivered messages will be requeued by
 		// GitHub after the session closes.
 		return nil
 	}
+	c.startPass()
 
 	c.mu.Lock()
-	if msg != nil && msg.Statistics != nil {
+	current := gen == c.sessionGen
+	if current {
+		// The message's statistics now account the jobs GitHub assigned
+		// against the delivering poll.
+		c.messageProcessedLocked()
+	}
+	if current && msg != nil && msg.Statistics != nil {
 		c.lastStats = msg.Statistics
+		// The session is healthy once its (initial) statistics were
+		// processed by the event loop.
+		c.sessionOK = true
+		c.sessionLastOK = time.Now()
 	}
 	stats := c.lastStats
+	allowance := max(c.lastPolled, c.advertised)
 	c.mu.Unlock()
+	if !current && msg != nil && msg.Statistics != nil {
+		c.logger.Info("ignoring statistics of a superseded message session")
+	}
 
 	if msg == nil {
 		// Long poll timeout with no activity: nothing to do beyond timers.
@@ -648,14 +760,13 @@ func (c *Controller) handleMessage(ctx context.Context, msg *scaleset.RunnerScal
 	// Acquire jobs first so they are assigned as early as possible. If a
 	// later step fails, the message is redelivered and AcquireJobs runs
 	// again, which is safe: acquiring an already acquired job is a no-op.
-	if len(msg.JobAvailableMessages) > 0 {
-		requestIDs := make([]int64, 0, len(msg.JobAvailableMessages))
-		for _, job := range msg.JobAvailableMessages {
-			requestIDs = append(requestIDs, job.RunnerRequestID)
-		}
-		if _, err := c.sessionAcquire(ctx, requestIDs); err != nil {
-			c.metrics.IncGitHubFailure()
-			return fmt.Errorf("failed to acquire jobs: %w", err)
+	if len(msg.JobAvailableMessages) > 0 && current {
+		requestIDs := c.admitOffers(msg, stats, allowance)
+		if len(requestIDs) > 0 {
+			if _, err := c.sessionAcquire(ctx, requestIDs); err != nil {
+				c.metrics.IncGitHubFailure()
+				return fmt.Errorf("failed to acquire jobs: %w", err)
+			}
 		}
 	}
 
@@ -666,7 +777,7 @@ func (c *Controller) handleMessage(ctx context.Context, msg *scaleset.RunnerScal
 		c.handleJobCompleted(ctx, completed)
 	}
 
-	if stats != nil {
+	if current && stats != nil {
 		// TotalAssignedJobs is the authoritative demand statistic: per the
 		// Scale Set SDK semantics it already includes jobs waiting for a
 		// runner AND jobs already running (TotalAssignedJobs >=
@@ -680,6 +791,39 @@ func (c *Controller) handleMessage(ctx context.Context, msg *scaleset.RunnerScal
 	c.reapExpired(ctx)
 	c.markReconciled()
 	return c.store.Flush()
+}
+
+// admitOffers is the fresh admission decision taken before acquiring the
+// jobs a message offers. GitHub assigns jobs against the advertised capacity
+// and counts an offered job in TotalAssignedJobs before it is acquired
+// (verified live), so offers normally lie within the capacity the
+// delivering poll advertised. Offers beyond the scale set's current
+// allowance (the larger of the poll's capacity and the latest
+// advertisement) mean GitHub exceeded the advertised capacity; those are not
+// acquired: declining leaves the job to GitHub, which cancels the
+// assignment and requeues the job (README "Job Reassignment"), instead of
+// holding an acquired job no runner slot was admitted for. The scale set
+// must also still be admissible (resolved, not shutting down).
+func (c *Controller) admitOffers(msg *scaleset.RunnerScaleSetMessage, stats *scaleset.RunnerScaleSetStatistic, allowance int) []int64 {
+	offers := msg.JobAvailableMessages
+	admit := len(offers)
+	if c.scaleSetID == 0 {
+		admit = 0
+	} else if stats != nil && msg.Statistics != nil && stats.TotalAssignedJobs > allowance {
+		admit = max(len(offers)-(stats.TotalAssignedJobs-allowance), 0)
+	}
+	if declined := len(offers) - admit; declined > 0 {
+		c.metrics.AddDeclinedOffers(declined)
+		c.logger.Warn("declining job offers beyond the admitted capacity; GitHub requeues them",
+			slog.Int("offered", len(offers)),
+			slog.Int("declined", declined),
+			slog.Int("allowance", allowance))
+	}
+	ids := make([]int64, 0, admit)
+	for _, job := range offers[:admit] {
+		ids = append(ids, job.RunnerRequestID)
+	}
+	return ids
 }
 
 // statistics returns the last authoritative statistics.
@@ -740,7 +884,9 @@ func (c *Controller) observeRunner(ctx context.Context, name string) {
 		return
 	}
 
+	start := time.Now()
 	st, err := c.registryLookup.RunnerStatus(ctx, name)
+	c.spend(start)
 	if err != nil {
 		c.noteGitHubError(err)
 		c.tracker.RecordLookup(name, false, true, now)
@@ -841,12 +987,21 @@ func (c *Controller) scaleTo(ctx context.Context, assignedJobs int) error {
 // retired here.
 func (c *Controller) retireSurplus(ctx context.Context, assignedJobs int) {
 	desired := c.policyDesired(assignedJobs)
-	c.logger.Info("capacity check",
+	attrs := []any{
 		slog.Int("assigned_jobs", assignedJobs),
 		slog.Int("desired", desired),
 		slog.Int("physical", c.tracker.Physical()),
 		slog.Int("in_flight", c.tracker.InFlight()),
-	)
+		slog.Int("advertised", c.Advertised()),
+	}
+	if st := c.statistics(); st != nil {
+		// Recorded as evidence of the service's admission semantics.
+		attrs = append(attrs,
+			slog.Int("available_jobs", st.TotalAvailableJobs),
+			slog.Int("acquired_jobs", st.TotalAcquiredJobs),
+			slog.Int("running_jobs", st.TotalRunningJobs))
+	}
+	c.logger.Info("capacity check", attrs...)
 	for _, name := range c.tracker.SurplusIdle(desired) {
 		if c.ShutdownRequested() {
 			break
@@ -909,6 +1064,7 @@ func (c *Controller) provisionOne(ctx context.Context) (bool, error) {
 	// Without a durable intent provisioning stops (fail closed).
 	if err := c.store.Flush(); err != nil {
 		c.forget(name)
+		c.mgr.stateWriteFailed(err)
 		return false, fmt.Errorf("failed to persist provisioning intent: %w", err)
 	}
 
@@ -926,7 +1082,10 @@ func (c *Controller) provisionOne(ctx context.Context) (bool, error) {
 	containerID, err := c.provision.CreateRunner(createCtx, name, jit, "")
 	cancel()
 	if err != nil {
-		c.failProvisioning(ctx, name, containerID, true, err)
+		// A definitive daemon rejection created nothing; anything else may
+		// still produce a container (see ambiguousCreateHold).
+		attempted := containerID != "" || !errors.Is(err, docker.ErrCreateRejected)
+		c.failProvisioning(ctx, name, containerID, attempted, err)
 		return false, nil
 	}
 	c.provisionSucceeded()
@@ -981,7 +1140,8 @@ func (c *Controller) failProvisioning(ctx context.Context, name, containerID str
 		c.attemptRemoval(ctx, name)
 	case createAttempted:
 		c.logger.Warn("runner creation outcome ambiguous; holding capacity until reconciliation confirms whether a container exists",
-			slog.String("runner", name))
+			slog.String("runner", name), slog.String("hold", ambiguousCreateHold.String()))
+		c.tracker.MarkAmbiguous(name, time.Now())
 		c.persist(name)
 	default:
 		if mvErr := c.tracker.Move(name, reconcile.PhaseFailed); mvErr != nil {
@@ -1090,7 +1250,7 @@ func (c *Controller) attemptRemoval(ctx context.Context, name string) bool {
 	}
 	if r.ContainerID != "" {
 		removeCtx, cancel := context.WithTimeout(ctx, dockerRemoveTimeout)
-		err := c.provision.Remove(removeCtx, r.ContainerID)
+		err := c.removeContainer(removeCtx, r.ContainerID)
 		cancel()
 		if err != nil {
 			c.metrics.IncCleanupFailure()
@@ -1143,6 +1303,7 @@ func (c *Controller) retireIdle(ctx context.Context, name, reason string) bool {
 	}
 	now := time.Now()
 	st, err := c.registryLookup.RunnerStatus(ctx, name)
+	c.spend(now)
 	if err != nil {
 		c.noteGitHubError(err)
 		c.tracker.RecordLookup(name, false, true, now)
@@ -1208,8 +1369,16 @@ func (c *Controller) withdrawAndRemove(ctx context.Context, name string) bool {
 	if !ok || c.githubDegraded() {
 		return false
 	}
+	scaleSetID := c.deregistrationScaleSetID()
+	if scaleSetID == 0 {
+		// The ownership context is uncertain (remote scale set not
+		// resolved): never withdraw an identity; preserve the runner.
+		return false
+	}
 	deregCtx, cancel := context.WithTimeout(ctx, githubCallTimeout)
-	_, err := c.registryLookup.DeregisterRunner(deregCtx, name, c.scaleSetID)
+	start := time.Now()
+	_, err := c.registryLookup.DeregisterRunner(deregCtx, name, scaleSetID)
+	c.spend(start)
 	cancel()
 	switch {
 	case err == nil:
@@ -1260,10 +1429,22 @@ func (c *Controller) releaseIdentity(ctx context.Context, name string) {
 	}
 	c.store.AddPendingDeregistration(name)
 	c.flushIntent(name, "identity deregistration")
-	if c.scaleSetID == 0 {
+	if c.deregistrationScaleSetID() == 0 {
 		return
 	}
 	c.deregister(ctx, name)
+}
+
+// deregistrationScaleSetID is the remote scale set identities are
+// deregistered against: the resolved one, else one GitHub definitively
+// reported deleted or replaced (its leftover identities are verified by
+// GitHub to belong to it before removal). 0 while the ownership context is
+// uncertain (not resolved yet at startup): deregistrations stay pending.
+func (c *Controller) deregistrationScaleSetID() int {
+	if c.scaleSetID != 0 {
+		return c.scaleSetID
+	}
+	return c.invalidatedID
 }
 
 // deregister removes the GitHub identity of a runner whose container is
@@ -1274,7 +1455,9 @@ func (c *Controller) deregister(ctx context.Context, name string) {
 		return
 	}
 	deregCtx, cancel := context.WithTimeout(ctx, githubCallTimeout)
-	removed, err := c.registryLookup.DeregisterRunner(deregCtx, name, c.scaleSetID)
+	start := time.Now()
+	removed, err := c.registryLookup.DeregisterRunner(deregCtx, name, c.deregistrationScaleSetID())
+	c.spend(start)
 	cancel()
 	switch {
 	case err == nil:
@@ -1314,7 +1497,7 @@ func (c *Controller) endDeregistration(name string) {
 // retryDeregistrations retries pending identity deregistrations whose retry
 // time has come.
 func (c *Controller) retryDeregistrations(ctx context.Context) {
-	if c.registryLookup == nil || c.scaleSetID == 0 {
+	if c.registryLookup == nil || c.deregistrationScaleSetID() == 0 {
 		return
 	}
 	now := time.Now()
@@ -1347,16 +1530,33 @@ func (c *Controller) forget(name string) {
 }
 
 // flushIntent writes a cleanup intent to disk before the side effect it
-// announces. Cleanup proceeds when the write fails: it only removes
-// resources, and the record last written to disk still references the
-// runner, so recover() resumes the cleanup after a crash.
+// announces. Cleanup is classified safe to proceed when the write fails
+// (see docs/architecture.md "State persistence failure policy"): it only
+// removes resources, removal and deregistration are idempotent and
+// ownership-checked, and the record last written to disk still references
+// the runner, so recover() re-derives the cleanup from Docker inventory
+// after a crash. The failure marks persistent state unhealthy at once,
+// which blocks new provisioning until a write succeeds again.
 func (c *Controller) flushIntent(name, intent string) {
 	if err := c.store.Flush(); err != nil {
-		c.logger.Warn("failed to persist intent before acting; proceeding",
+		c.mgr.stateWriteFailed(err)
+		c.logger.Warn("failed to persist intent before acting; proceeding with this cleanup (classified safe) and blocking provisioning until state is writable",
 			slog.String("runner", name),
 			slog.String("intent", intent),
 			slog.String("error", c.registry.RedactError(err).Error()))
+		return
 	}
+	c.mgr.setStateOK(true)
+}
+
+// removeContainer removes a container of this scale set and records the
+// confirmed removal for the pass's capacity accounting.
+func (c *Controller) removeContainer(ctx context.Context, id string) error {
+	if err := c.provision.Remove(ctx, id); err != nil {
+		return err
+	}
+	c.mgr.noteRemoved(id)
+	return nil
 }
 
 // persist writes the tracker's current view of a runner to the state store.
@@ -1398,16 +1598,16 @@ func (c *Controller) persist(name string) {
 //     if removal fails the record is retained for retry on the next pass.
 //   - Where the container state cannot be determined, the container is
 //     retained in the unknown phase and retried on the next pass.
-func (c *Controller) recover(ctx context.Context) error {
-	listCtx, cancel := context.WithTimeout(ctx, dockerListTimeout)
-	managed, err := c.provision.ListManaged(listCtx)
-	cancel()
-	if err != nil {
-		c.setDockerOK(false)
-		return err
-	}
-	c.setDockerOK(true)
-
+//
+// managed is this scale set's share of the startup Docker inventory. An
+// unresolved provisioning record (an intent whose container creation may be
+// in flight in the daemon, or whose response was lost before the restart)
+// is NOT dropped because no container carries its name yet: it keeps its
+// reservation as an ambiguous creation (see ambiguousCreateHold). Removal
+// of exited containers requires verified ownership (docker.Owned); a
+// container whose remote identity is not established yet stays tracked in
+// cleaning and is removed once it is.
+func (c *Controller) recover(ctx context.Context, managed []container.Summary) error {
 	// Resume identity deregistrations left pending by the previous
 	// incarnation; the first reconciliation tick retries them.
 	for _, name := range c.store.PendingDeregistrations() {
@@ -1441,6 +1641,17 @@ func (c *Controller) recover(ctx context.Context) error {
 				rec.ContainerID = s.ID
 			}
 		}
+		if !found && rec.ContainerID == "" && phaseFromState(rec.Phase) == reconcile.PhaseProvisioning {
+			// Provisioning intent without a container: the creation outcome
+			// is ambiguous across the restart. Hold its capacity.
+			now := time.Now()
+			if err := c.tracker.Add(&reconcile.Runner{Name: rec.Name, Phase: reconcile.PhaseProvisioning, CreatedAt: now}); err == nil {
+				c.tracker.MarkAmbiguous(rec.Name, now)
+			}
+			c.logger.Info("unresolved provisioning intent found; holding its capacity until its creation is confirmed or definitively absent",
+				slog.String("runner", rec.Name), slog.String("hold", ambiguousCreateHold.String()))
+			continue
+		}
 		if !found {
 			// The container is gone: drop the stale record and release the
 			// identity it may have left registered.
@@ -1462,7 +1673,7 @@ func (c *Controller) recover(ctx context.Context) error {
 			c.logger.Info("persisted runner container is not running; cleaning up",
 				slog.String("runner", rec.Name),
 				slog.String("state", string(summary.State))) //nolint:unconvert // SDK string type
-			if err := c.provision.Remove(ctx, rec.ContainerID); err != nil {
+			if err := c.removeContainer(ctx, rec.ContainerID); err != nil {
 				c.logger.Error("failed to remove non-running container; retaining for retry",
 					slog.String("container", shortID(rec.ContainerID)),
 					slog.String("error", c.registry.RedactError(err).Error()))
@@ -1524,7 +1735,7 @@ func (c *Controller) recover(ctx context.Context) error {
 			c.logger.Info("removing stale runner container",
 				slog.String("container", shortID(containerID)),
 				slog.String("state", string(summary.State))) //nolint:unconvert // SDK string type
-			if err := c.provision.Remove(ctx, containerID); err != nil {
+			if err := c.removeContainer(ctx, containerID); err != nil {
 				// Removal failed: retain the record so the next pass retries
 				// instead of silently discarding it.
 				c.logger.Error("failed to remove stale container; retaining for retry",

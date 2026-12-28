@@ -78,9 +78,12 @@ With `CONFIG_FILE`, GitHub App credentials are named profiles under
 repositories serves all of their scale sets; separate organisations or trust
 boundaries use separate profiles (and, ideally, separate Apps). Each profile
 is bound to one GitHub host: using a profile for scale sets on different
-hosts is rejected. Every scale set gets its own scoped Scale Set client;
-installation-token caches are shared only between scale sets with the same
-API endpoint, App and installation. Every key file needs its own read-only
+hosts is rejected. Every scale set gets its own scoped Scale Set SDK client
+instance, so the SDK's internal token handling is never shared between scale
+sets. Only the controller's own REST installation-token cache (used for
+runner status lookups) is shared, and only between scale sets with the same
+API endpoint, App and installation (keyed by all three; covered by
+`TestFactorySharesTokenCachesOnlyForTheSameInstallation`). Every key file needs its own read-only
 mount and must be readable by uid 1000 only. Permissions are the same as
 above. PAT authentication is not available in file mode. See
 [multi-scale-set.md](multi-scale-set.md#authentication-profiles).

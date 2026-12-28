@@ -16,6 +16,7 @@ import (
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/controller"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/docker"
+	"github.com/xmrflipflop/github-runner-autoscaler/internal/telemetry"
 )
 
 // multiScaleSet describes one scale set of a multi-scale-set harness.
@@ -113,6 +114,48 @@ func newMultiHarness(t *testing.T, opts multiOptions) *harness {
 	return h
 }
 
+// announceCrossRepository logs where the scale sets live. Without a second
+// repository the tests run two scale sets in one repository; in required
+// mode evaluateEnv already failed before this point.
+func (h *harness) announceCrossRepository() {
+	if h.s.SecondGitHubURL == "" {
+		h.t.Logf("NOT EXECUTED: cross-repository validation: %s is not set; scale sets a and b are two scale sets in %s. "+
+			"Every scenario below still runs with two independent scale sets, sessions and clients.", envSecondGitHubURL, h.s.GitHubURL)
+		return
+	}
+	h.t.Logf("cross-repository validation: scale set a in %s, scale set b in %s", h.s.GitHubURL, h.s.SecondGitHubURL)
+}
+
+// recordCrossRepository verifies and records that jobs executed in both
+// repositories. The CROSS-REPOSITORY marker line is copied into the
+// workflow summary; in required mode a missing execution fails the test.
+func (h *harness) recordCrossRepository(t *testing.T, test string, executedIn map[string]int) {
+	t.Helper()
+	first, second := executedIn[h.s.GitHubURL], 0
+	if h.s.SecondGitHubURL != "" {
+		second = executedIn[h.s.SecondGitHubURL]
+	}
+	if h.s.SecondGitHubURL != "" && first > 0 && second > 0 {
+		t.Logf("CROSS-REPOSITORY VALIDATION: EXECUTED test=%s first=%s runs=%d second=%s runs=%d", test, h.s.GitHubURL, first, h.s.SecondGitHubURL, second)
+		return
+	}
+	if h.s.RequireCrossRepo {
+		t.Errorf("CROSS-REPOSITORY VALIDATION: FAILED test=%s: successful runs first=%d second=%d (%s=true requires jobs executed in both repositories)", test, first, second, envRequireCrossRepo)
+		return
+	}
+	t.Logf("CROSS-REPOSITORY VALIDATION: NOT EXECUTED test=%s (successful runs first=%d second=%d)", test, first, second)
+}
+
+// metrics returns the running controller's metrics.
+func (h *harness) metrics() *telemetry.Metrics {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ctrl == nil {
+		h.t.Fatal("harness: controller not running")
+	}
+	return h.ctrl.metrics
+}
+
 // manager returns the running controller's Manager.
 func (h *harness) manager() *controller.Manager {
 	h.mu.Lock()
@@ -173,13 +216,9 @@ func TestMultiScaleSetLive(t *testing.T) {
 			{key: "broken", maxRunners: 1, broken: true},
 		},
 	})
-	if h.s.SecondGitHubURL == "" {
-		t.Logf("NOT EXECUTED: cross-repository validation: %s is not set; scale sets a and b are two scale sets in %s. "+
-			"Every scenario below still runs with two independent scale sets, sessions and clients.", envSecondGitHubURL, h.s.GitHubURL)
-	} else {
-		t.Logf("cross-repository validation: scale set a in %s, scale set b in %s", h.s.GitHubURL, h.s.SecondGitHubURL)
-	}
+	h.announceCrossRepository()
 	a, b := h.scaleSet("a"), h.scaleSet("b")
+	executedIn := map[string]int{} // successful runs per repository URL
 	h.startController()
 	sampler := h.startSampler(2 * time.Second)
 	defer sampler.Stop()
@@ -217,6 +256,7 @@ func TestMultiScaleSetLive(t *testing.T) {
 		}
 		for _, r := range runs {
 			h.requireRunConclusion(r.d, runCompleteTimeout, conclusionSuccess)
+			executedIn[r.ss.url]++
 			_, seenBy := sampler.byScaleSet()
 			for _, j := range h.runJobs(r.d) {
 				if !containsString(j.Labels, r.ss.name) {
@@ -351,4 +391,5 @@ func TestMultiScaleSetLive(t *testing.T) {
 	if maxBy["b"] < 1 {
 		t.Error("scale set b never received a runner")
 	}
+	h.recordCrossRepository(t, "TestMultiScaleSetLive", executedIn)
 }

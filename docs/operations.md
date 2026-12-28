@@ -139,7 +139,11 @@ observing that log line.
 | Failure | Behaviour |
 | - | - |
 | Container start failure | Container ID retained; runner moved to cleaning and removed; capacity held until removal is confirmed; provisioning retried with backoff |
-| Container creation failure / lost API response | Capacity held; next reconcile finds the container by its runner-name label (tracked as unknown) or confirms it absent (capacity released) |
+| Container creation failure / lost API response / timeout | Capacity held (also across a restart); reconcile re-attaches the container by its runner-name label (tracked as unknown), or releases the reservation only after 4 minutes AND two consecutive complete inventories without it. A definitive daemon rejection (invalid request, missing image) releases at once |
+| Docker inventory fails | Nothing reconciled or inferred; running runners preserved; provisioning and new admission blocked (`docker`, `scheduler` readiness false); resumes after the next successful inventory |
+| State directory unwritable | Provisioning blocked (no durable intent); confirmed-safe cleanup proceeds; `state` readiness false; resumes automatically after the next successful write |
+| Remote scale set deleted or recreated while running | After the session fails, GitHub is asked whether the scale set still exists; a definitive "absent" makes the scale set unhealthy (no provisioning), keeps its runners counted and re-resolves it; a replacement is adopted only once the old runners and pending deregistrations drained (fails closed meanwhile). Transient GitHub errors change nothing |
+| Session reconnect | Cached demand invalidated; no provisioning or retirement for that scale set until the new session's initial statistics were processed |
 | JIT configuration failure | No container exists; runner marked failed; capacity reconciliation retries from the last statistics on every tick (30s) with backoff |
 | Runner never connects (failed registration, expired JIT configuration) | GitHub reports the identity offline or absent; the runner is never idle; after `RUNNER_REGISTRATION_TIMEOUT` of continuous authoritative not-connected reports, re-confirmed by a fresh lookup, the identity is deregistered and the container removed. Lookup failures restart the window and never remove. |
 | Unknown runner after a restart | Resolved from GitHub's runner status: online+idle -> idle (then normal scale-down/timers), busy -> running (preserved), not connected beyond the timeout -> removed and deregistered |
@@ -155,6 +159,56 @@ observing that log line.
 | Duplicate/out-of-order messages | Lifecycle transitions validated; duplicates are idempotent |
 | Image pull failure | Provisioning fails closed; error logged; retried later |
 | Partial cleanup failure | Logged; retried on next reconcile; never deletes unmanaged resources |
+
+## Quarantined containers
+
+A container is quarantined when its ownership cannot be verified: a label of
+the complete identity is missing or contradicts the configured scale set
+(scope, remote scale set ID or name, runner name), it carries a scope label
+but no local ID, several scale sets claim it, or it is labelled for a scale
+set that is no longer configured. At startup such containers refuse startup
+with the list and the reason; at runtime they are quarantined. A quarantined
+container:
+
+- counts against `global.max_runners` (`global_quarantined_containers`,
+  `scale_set_quarantined_containers{scale_set}`), and `scheduler` readiness
+  drops;
+- blocks provisioning of the scale set it claims (if any); other scale sets
+  continue within the remaining capacity;
+- is never removed, stopped or adopted automatically; its error log line
+  names the container, its runner label, and the exact mismatch.
+
+Manual recovery (on the daemon that runs the runners; for the default
+deployment `docker compose exec -T docker docker -H unix:///run/ci-docker/docker.sock ...`):
+
+1. Inspect it: `docker inspect <id> --format '{{json .Config.Labels}} {{.State.Status}}'`.
+2. Decide who owns it. If a job may still be running on it, wait for the job
+   to finish (or cancel the run in GitHub) before touching it.
+3. If it belongs to a scale set you still run elsewhere (another instance,
+   a previous configuration), restore that configuration and let it drain.
+4. Otherwise stop and remove it: `docker rm -f <id>`. If its runner name
+   (label `io.github-runner-autoscaler.runner-name`) is still registered in
+   the repository's or organisation's runner list, remove that runner in
+   GitHub (Settings -> Actions -> Runners) as well.
+5. The next reconciliation pass (30 s) releases the capacity and restores
+   readiness.
+
+A container is *unverified* (not quarantined) when its labels are complete
+but its scale set's remote identity is not known yet (first start without
+recorded state): it is tracked and counted, and removed (if exited) only
+after the session supervisor resolved the remote scale set and it matched.
+
+## Live E2E release qualification
+
+v1.1.0 and later releases require a successful live E2E run with
+cross-repository validation: dispatch `.github/workflows/e2e.yaml` (trusted
+`e2e` environment) with `require_cross_repository=true` (the default). The
+run fails when `E2E_SECOND_GITHUB_URL` is missing or names the same
+repository, when any test skips, or when no test executed jobs in both
+repositories; its summary records the `CROSS-REPOSITORY VALIDATION: EXECUTED`
+lines and the `SATURATION RESULT` of the bounded-admission scenario.
+`require_cross_repository=false` is for development runs only. The workflow
+is dispatch-only and never runs on pull request code.
 
 ## Release recovery and drills
 

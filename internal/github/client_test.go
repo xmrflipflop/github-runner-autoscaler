@@ -57,3 +57,31 @@ func TestDeregisterErrorClassification(t *testing.T) {
 		t.Fatalf("other errors must be returned unclassified, got %v", err)
 	}
 }
+
+// TestVerifyResult verifies only definitive answers invalidate a cached
+// remote scale set identity; transient failures never do.
+func TestVerifyResult(t *testing.T) {
+	ok := &scaleset.RunnerScaleSet{ID: 7, Name: "ci"}
+	cases := []struct {
+		name    string
+		rs      *scaleset.RunnerScaleSet
+		err     error
+		exists  bool
+		wantErr bool
+	}{
+		{"exists", ok, nil, true, false},
+		{"name differs only in case", &scaleset.RunnerScaleSet{ID: 7, Name: "CI"}, nil, true, false},
+		{"not found", nil, fmt.Errorf("request failed: %w", scaleset.NotFoundError), false, false},
+		{"empty response", nil, nil, false, false},
+		{"replaced under the id by another name", &scaleset.RunnerScaleSet{ID: 7, Name: "other"}, nil, false, false},
+		{"network error", nil, errors.New("connection reset"), false, true},
+		{"unauthorized", nil, fmt.Errorf("x: %w", scaleset.UnauthorizedError), false, true},
+		{"rate limited", nil, &scaleset.RateLimitError{StatusCode: 429}, false, true},
+	}
+	for _, tc := range cases {
+		exists, err := verifyResult(tc.rs, tc.err, 7, "ci")
+		if exists != tc.exists || (err != nil) != tc.wantErr {
+			t.Errorf("%s: exists=%v err=%v, want exists=%v err=%v", tc.name, exists, err, tc.exists, tc.wantErr)
+		}
+	}
+}

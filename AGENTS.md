@@ -54,6 +54,18 @@ with rootless DinD (default) or an external rootless daemon.
   examples/dockerscaleset): `TotalAssignedJobs` ALREADY includes running
   jobs (`TotalAssignedJobs >= TotalRunningJobs`). Use it ALONE for capacity;
   adding `TotalRunningJobs` double-counts demand.
+- Admission semantics (verified live, E2E run 52183388844): the message
+  carrying a `JobAvailable` already counts that job in `TotalAssignedJobs`
+  (assigned against `X-ScaleSetMaxCapacity` BEFORE acquisition). The
+  capacity header (read by the listener when it issues each `GetMessage`;
+  `SetMaxRunners` affects only the NEXT poll) is the admission gate;
+  declining an offer does not reduce admission (GitHub requeues it).
+  `TotalAvailableJobs`/`TotalAcquiredJobs` are undocumented: logged, used
+  only to order demand discovery.
+- Docker create semantics: the client cancels on deadline but the daemon
+  does not abort/roll back an in-progress creation; a container can appear
+  after the failed call (and after a restart). Only 400/404 rejections
+  (`docker.ErrCreateRejected`) prove nothing was created.
 - Latest runner release at implementation time: v2.339.1.
 
 ## Build / test
@@ -74,9 +86,13 @@ go mod verify
 - E2E: `go test -tags e2e ./test/e2e/...` (requires a dedicated GitHub test
   installation; skipped by default when E2E_* env vars are absent). The
   single-scale-set tests run in LEGACY env mode; `TestMultiScaleSetLive`
-  runs from a CONFIG_FILE. Optional `E2E_SECOND_GITHUB_URL` (var) puts the
-  second scale set in another repo; unset -> cross-repo reported NOT
-  EXECUTED. Test repos: github-runner-autoscaler-e2e-test and
+  and `TestAdmissionSaturationLive` run from a CONFIG_FILE.
+  `E2E_SECOND_GITHUB_URL` (var) puts the second scale set in another repo;
+  `E2E_REQUIRE_CROSS_REPOSITORY=true` (the workflow default,
+  `require_cross_repository` input) makes it mandatory and fails without
+  executed jobs in both repos (`CROSS-REPOSITORY VALIDATION: EXECUTED`
+  marker, checked by the summary step). Release qualification requires it.
+  Test repos: github-runner-autoscaler-e2e-test and
   github-runner-autoscaler-e2e-test-2 (both private; the latter is set as
   E2E_SECOND_GITHUB_URL in the `e2e` environment).
 - Compose drift: `python3 test/compose/hardening_test.py` (CI lint) keeps
@@ -99,19 +115,30 @@ go mod verify
   remote scale set via EnsureScaleSet, official listener, reconnect with
   SessionBackoff 1s..5m + jitter). A Scale error ends ONLY that scale set's
   session now; it no longer stops the controller.
-- Scheduler: pure `reconcile.Schedule` (job demand first, round-robin cursor,
-  warm pools only from unreserved capacity, idle warm runners yield when
-  jobs wait or over capacity) + `reconcile.Advertise`: each session advertises
-  serving runners + a round-robin share of free global capacity, or ONE probe
-  slot (without it a blocked scale set's demand never becomes visible ->
-  starvation; TestScheduleNoStarvation fails without the probe). Applied
-  with `listener.SetMaxRunners` (concurrency-safe, next poll). The
-  provisioning record IS the reservation (no separate counter).
+- Scheduler: pure `reconcile.ScheduleRotating` (job demand first,
+  round-robin cursor, warm pools only from capacity not reserved for job
+  demand nor committed to outstanding polls, idle warm runners yield when
+  jobs wait or over capacity) + `reconcile.AdvertiseRotating` (admission):
+  base (serving runners) + unserved assigned jobs + free shares (waiting
+  scale sets first) + probes from ONE global budget
+  (`global.admission.max_probe_slots`, default 1; NOT one per scale set:
+  that over-admitted N jobs). Invariant: Σ max(outstanding poll, advertised)
+  - base <= free + probe budget; when earlier commitments exceed it nothing
+  new is admitted. `observedSession.GetMessage` sends `c.advertised` read and
+  recorded atomically (`beginPoll`/`endPoll`), ignoring the listener's value.
+  Probe leases (`reconcile.ProbeLeases`) expire after the holder completed a
+  poll carrying it (or 3 min). `admitOffers` declines offers beyond
+  max(lastPolled, advertised). The provisioning record IS the reservation.
 - Ownership labels add `scale-set-local-id` and `github-url` (normalised
-  scope key). `docker.ScaleSetProvisioner.Owns`: managed+instance+local ID
-  (legacy = no local ID, only for the adopter) + scope + remote ID once
-  resolved. Startup fails closed on containers/state of removed or
-  re-identified scale sets and on 1.x leftovers without an adopter.
+  scope key). `docker.ClassifyLabels` -> Owned / Unverified / Conflict /
+  NotOwned: current format needs ALL of scope, remote ID (== resolved, else
+  persisted `SetExpectedScaleSetID`), name (EqualFold), runner name; legacy
+  (adopter only) = no local ID AND no scope label + 1.x remote ID/name.
+  Unverified (identity unknown) = tracked+counted, `Remove` refuses
+  (`ErrOwnershipUnverified`). `Owns` = Owned||Unverified. CreateRunner
+  refuses without a resolved identity. Startup refuses anything not
+  attributable to exactly one scale set; at runtime it is quarantined
+  (counted globally, blocks the claimed scale set, never touched).
 - State v2: per-scale-set sections with Identity (github_url key, name,
   remote ID); v1 -> `Legacy` section, adopted by the adopter. Newer version
   refused; foreign instance with records refused. Lock taken BEFORE Open.
@@ -124,6 +151,35 @@ go mod verify
 - Controller depends on small interfaces (`RunnerProvisioner`,
   `JITConfigProvider`, `RunnerRegistry`, `GitHubScaleSet`) so Docker/GitHub
   are swappable and unit-testable.
+- Shared inventory: `Manager.tick` -> ONE `ListAll` -> `attribute` ->
+  `Controller.tick(ctx, share, ok)` per scale set (rotating order) ->
+  `account` (unattributed = quarantined + untracked; untracked also charged
+  to its scale set; represented = record with the container ID or a
+  container-less provisioning record with its runner name; `m.removed`
+  excludes confirmed removals). A pass with grants not following a tick
+  calls `refreshAccounting` first. Failed inventory -> `inventoryOK=false`
+  -> no grants, `Blocked` admission. `newTestManager` sets
+  `inventoryOK=true` (as after `recover`).
+- Ambiguous creations: held until `ambiguousCreateHold` (4m) AND
+  `minAbsentObservations` (2) complete inventories without the container
+  (`Tracker.MarkAmbiguous/ObserveAbsent/AgeAmbiguous`); container-less
+  provisioning intents in state are held from the restart.
+- Session generations: `setSession` increments `sessionGen` and clears
+  `lastStats`; `markSessionDown` clears it too; `scaler` carries the gen;
+  `handleMessageGen` ignores stats/acquisition of superseded sessions;
+  health is true only after the initial statistics were processed.
+- Remote replacement: after a failed session, `verifyRemote` ->
+  `VerifyScaleSet` (404/empty/other name = definitive) -> `invalidateRemote`
+  (scaleSetID 0, `invalidatedID` kept for deregistration); `resolve` refuses
+  a different ID while `Physical()>0` or pending deregistrations; identity
+  must be durable before use.
+- Persistence policy: provisioning/identity/migration fail closed;
+  `flushIntent` (cleanup, deregistration) proceeds but calls
+  `stateWriteFailed` (state unhealthy -> Eligible false); `schedule`
+  retries the flush first.
+- Failure isolation: per-operation GitHub budget
+  (`Manager.githubPassBudget`, 20s; `Controller.passSpent`, `startPass`);
+  event-loop metrics via `do(ctx, kind, fn)` (kinds message/tick/control).
 - Capacity: `desired = min(max_runners, assigned_jobs + min_idle_runners)`
   per scale set from authoritative GitHub statistics (`TotalAssignedJobs`
   alone); never count job events. `global.max_runners` bounds the sum of
@@ -145,6 +201,9 @@ go mod verify
   final state write. Unit tests call `handleMessage`/`schedule` directly
   (`newTestManager` in controller_test.go); serve tests run the real
   upstream listener over scripted `fakeSession`s (`serveWith`).
+- Integration `TestMultiScaleSetControllerOnRealDaemon` snapshots
+  containers AFTER `d.stop` (a completion drained during stop frees a slot;
+  the earlier snapshot made main run 52188538089 fail).
 - Never return recoverable Docker errors from `Scale`: in scaleset v0.5.0
   any `Scale` error stops the listener and the controller. Failed removals
   stay in `cleaning` and the tick retries them.

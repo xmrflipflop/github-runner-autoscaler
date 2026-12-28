@@ -394,3 +394,47 @@ func TestUnitRequireSettingsSkipsWhenNotOptedIn(t *testing.T) {
 		t.Fatal("requireSettings must skip when no E2E_* variable is set")
 	}
 }
+
+// TestUnitEvaluateEnvRequireCrossRepository verifies the mandatory
+// cross-repository mode: the second repository must be configured and
+// distinct after normalisation; otherwise the suite fails (never skips).
+func TestUnitEvaluateEnvRequireCrossRepository(t *testing.T) {
+	cases := map[string]struct {
+		second string
+		want   string // "" = no problem
+	}{
+		"configured":          {"https://github.com/acme/e2e-test-2", ""},
+		"missing":             {"", envSecondGitHubURL},
+		"same repository":     {"https://github.com/acme/e2e-test", envSecondGitHubURL},
+		"same after normalis": {"https://WWW.GitHub.com/ACME/e2e-test/", envSecondGitHubURL},
+		"other host":          {"https://ghe.example.com/acme/e2e-test-2", envSecondGitHubURL},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			env := completeEnv()
+			env[envRequireCrossRepo] = "true"
+			if tc.second != "" {
+				env[envSecondGitHubURL] = tc.second
+			}
+			lookup, environ := lookupFrom(env)
+			s, optedIn, problems := evaluateEnv(lookup, environ)
+			if !optedIn || !s.RequireCrossRepo {
+				t.Fatalf("optedIn=%v require=%v", optedIn, s.RequireCrossRepo)
+			}
+			if tc.want == "" {
+				if len(problems) != 0 {
+					t.Fatalf("problems = %v", problems)
+				}
+				return
+			}
+			if len(problems) == 0 || !strings.Contains(strings.Join(problems, "\n"), tc.want) {
+				t.Fatalf("problems = %v, want one naming %s", problems, tc.want)
+			}
+		})
+	}
+	// Not required: a missing second repository is not a problem.
+	lookup, environ := lookupFrom(completeEnv())
+	if _, _, problems := evaluateEnv(lookup, environ); len(problems) != 0 {
+		t.Fatalf("problems = %v without the requirement", problems)
+	}
+}

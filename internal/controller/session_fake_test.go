@@ -25,6 +25,7 @@ type fakeSession struct {
 	next       func(ctx context.Context, lastID, maxCapacity int) (*scaleset.RunnerScaleSetMessage, error)
 	capacities []int
 	acquired   []int64
+	acquireErr error
 	deleted    []int
 	closed     bool
 	done       chan struct{} // closed when the script ended
@@ -61,6 +62,9 @@ func (f *fakeSession) DeleteMessage(_ context.Context, id int) error {
 func (f *fakeSession) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.acquireErr != nil {
+		return nil, f.acquireErr
+	}
 	f.acquired = append(f.acquired, ids...)
 	return ids, nil
 }
@@ -117,4 +121,10 @@ func serveWith(t *testing.T, m *Manager, sessions map[string]*fakeSession, timeo
 		t.Fatal("serve did not return after cancellation")
 		return nil
 	}
+}
+
+func (f *fakeSession) acquiredIDs() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.acquired...)
 }
