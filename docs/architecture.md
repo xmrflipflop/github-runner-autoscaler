@@ -121,6 +121,16 @@ shared by all scale sets (one daemon), so a slow daemon still delays every
 scale set; a bounded asynchronous worker model was not needed by these
 measurements and is not implemented.
 
+**Deferred: asynchronous workers.** Moving GitHub and Docker calls out of the
+event loop is deliberately deferred to pilot deployment measurements; the
+maintenance budgets and latency metrics above stay as they are. Decide with
+production data: sustained `event_loop_queue_wait_seconds` in the
+multi-second buckets, a growing `event_loop_backlog`, or a
+`event_loop_operation_seconds{kind="message"}` tail approaching the long
+poll's message handling time would justify bounded workers; short waits
+with occasional slow ticks would not. The admission coordinator is
+independent of this choice: it guards in-memory bookkeeping only.
+
 Each tick, independent of GitHub messages:
 
 1. takes ONE Docker inventory of the instance, attributes every container
