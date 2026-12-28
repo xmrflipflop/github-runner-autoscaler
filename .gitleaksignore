@@ -1,0 +1,5 @@
+# Throwaway ED25519 test fixture committed in the initial implementation
+# (internal/config/config_test.go). It never authenticated anything; tests
+# now generate keys at runtime (testKeyPEM). Scheduled scans cover the full
+# history, so the historical commit must be ignored by fingerprint.
+2fb2473f8cd1298a938da8d3a8fbeead3a6392a5:internal/config/config_test.go:private-key:15
