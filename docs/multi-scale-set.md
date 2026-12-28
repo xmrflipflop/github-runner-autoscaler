@@ -229,9 +229,10 @@ value's origin (`scale_set`, `defaults`, `built-in`).
 - One profile per App installation and GitHub host. Scale sets that use the
   same profile share it; one installation with access to three personal
   repositories serves all three scale sets.
-- Each scale set gets its own scoped Scale Set SDK client (the SDK binds a
-  client to one configuration URL). Installation-token caches used for runner
-  status lookups are shared only between scale sets with the same API
+- Each scale set gets its own scoped Scale Set SDK client instance (the SDK
+  binds a client to one configuration URL), so SDK-managed tokens are never
+  shared between scale sets. The controller's REST installation-token cache
+  (runner status lookups) is shared only between scale sets with the same API
   endpoint, App and installation, never across hosts or installations.
 - Keys are read from mounted files, registered for redaction, and never
   exposed to runners. Every profile's key needs its own read-only mount.
