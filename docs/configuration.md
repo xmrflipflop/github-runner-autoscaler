@@ -45,7 +45,7 @@ shared infrastructure setting used in both modes.
 | Variable | Default | Description |
 | - | - | - |
 | `MIN_IDLE_RUNNERS` | `0` | Warm pool size. Default scales to zero when idle. |
-| `MAX_RUNNERS` | `2` | Hard limit on runner containers that exist or may exist (see below). |
+| `MAX_RUNNERS` | `2` | Limit on runner containers that exist or may exist (see below for the one documented exception). |
 | `MAX_CONCURRENT_PROVISIONING` | `2` | Maximum runners provisioned per scaling pass, including unresolved (ambiguous) creations. |
 
 Desired capacity: `min(MAX_RUNNERS, assigned_jobs + MIN_IDLE_RUNNERS)`,

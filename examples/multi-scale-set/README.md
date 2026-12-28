@@ -101,9 +101,15 @@ different hosts is rejected.
 
 ## Capacity
 
-- `global.max_runners` is the hard limit on runner containers that exist or
-  may exist, across all scale sets. It counts provisioning, idle, running,
-  unknown and cleanup-pending runners and ambiguous creations.
+- `global.max_runners` limits runner containers that exist or may exist,
+  across all scale sets. It counts provisioning, idle, running, unknown and
+  cleanup-pending runners and ambiguous creations.
+- It is not an unconditional hard limit. A creation whose Docker response was
+  lost holds its slot for a bounded window (4 minutes and two complete
+  inventories without the container). If the daemon creates that container
+  after the window, it is adopted and counted but the limit is exceeded until
+  the runner is retired after the registration timeout. See
+  [physical capacity accounting](../../docs/multi-scale-set.md#physical-capacity-accounting).
 - `max_runners` per scale set is its own limit. The sum may exceed the global
   limit; the scheduler shares the global budget round-robin, job demand
   first, warm pools last.
