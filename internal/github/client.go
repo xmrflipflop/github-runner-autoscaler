@@ -307,6 +307,32 @@ func (c *Client) runnerGroupID(ctx context.Context, name string) (int, error) {
 	return group.ID, nil
 }
 
+// VerifyScaleSet reports whether the remote scale set id still exists with
+// the configured name. A definitive "absent" (HTTP 404, an empty response,
+// or a scale set of another name under that id) returns (false, nil): the
+// remote scale set was deleted or replaced. Any other failure (network,
+// authentication, rate limit, server error) is returned as an error and
+// proves nothing: callers keep the cached identity.
+func (c *Client) VerifyScaleSet(ctx context.Context, id int) (bool, error) {
+	rs, err := c.inner.GetRunnerScaleSetByID(ctx, id)
+	return verifyResult(rs, err, id, c.scaleSet.Name)
+}
+
+// verifyResult classifies a GetRunnerScaleSetByID result (see
+// VerifyScaleSet).
+func verifyResult(rs *scaleset.RunnerScaleSet, err error, id int, name string) (bool, error) {
+	if err != nil {
+		if errors.Is(err, scaleset.NotFoundError) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to verify scale set %d: %w", id, err)
+	}
+	if rs == nil || rs.ID != id || !strings.EqualFold(rs.Name, name) {
+		return false, nil
+	}
+	return true, nil
+}
+
 // MessageSession is an open message session (*scaleset.MessageSessionClient):
 // the upstream listener's client plus Close, which deletes the session.
 type MessageSession interface {

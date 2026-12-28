@@ -126,6 +126,15 @@ type Runner struct {
 	// identity from scheduling before removing its container, so removal
 	// does not deregister it again.
 	Deregistered bool
+	// AmbiguousSince records when a container creation for this
+	// provisioning record became ambiguous (the create call failed without
+	// a definitive answer, or the intent was found unresolved after a
+	// restart). AbsentObservations counts consecutive complete Docker
+	// inventories since then that did not contain its container. The
+	// reservation is held until both bounds are met (see the controller's
+	// ambiguousCreateHold).
+	AmbiguousSince     time.Time
+	AbsentObservations int
 }
 
 // CapacityPolicy computes desired runner capacity from authoritative GitHub
@@ -250,6 +259,61 @@ func (t *Tracker) SetContainer(name, containerID string, startedAt time.Time) er
 		r.StartedAt = startedAt
 	}
 	return nil
+}
+
+// MarkAmbiguous records that the container creation of a provisioning
+// record became ambiguous at t (idempotent: the first time wins).
+func (t *Tracker) MarkAmbiguous(name string, at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.runners[name]; ok && r.AmbiguousSince.IsZero() {
+		r.AmbiguousSince = at
+		r.AbsentObservations = 0
+	}
+}
+
+// AmbiguousSince returns when the record's creation became ambiguous; for a
+// record never marked it returns its creation time (zero if unknown).
+func (t *Tracker) AmbiguousSince(name string) time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.runners[name]
+	if !ok {
+		return time.Time{}
+	}
+	if r.AmbiguousSince.IsZero() {
+		return r.CreatedAt
+	}
+	return r.AmbiguousSince
+}
+
+// ObserveAbsent records one complete Docker inventory that did not contain
+// the record's container and returns the consecutive count. A record never
+// marked ambiguous is marked now.
+func (t *Tracker) ObserveAbsent(name string, now time.Time) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.runners[name]
+	if !ok {
+		return 0
+	}
+	if r.AmbiguousSince.IsZero() {
+		r.AmbiguousSince = now
+	}
+	r.AbsentObservations++
+	return r.AbsentObservations
+}
+
+// AgeAmbiguous moves a record's ambiguity start into the past (tests).
+func (t *Tracker) AgeAmbiguous(name string, d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.runners[name]; ok {
+		if r.AmbiguousSince.IsZero() {
+			r.AmbiguousSince = time.Now()
+		}
+		r.AmbiguousSince = r.AmbiguousSince.Add(-d)
+	}
 }
 
 // MarkRunning transitions a runner to running and records the job it

@@ -202,6 +202,8 @@ type crashJIT struct {
 	t        *testing.T
 	dir      string
 	reg      *fakeRegistry
+	held     int      // physical capacity held by the restarted controller
+	early    []string // identities released before the hold elapsed
 	released []string
 }
 
@@ -213,7 +215,19 @@ func (j *crashJIT) GenerateJITConfig(ctx context.Context, _ int, name string) (s
 	}
 	useStore(c2, store)
 	c2.SetRunnerRegistry(j.reg)
-	if err := c2.recover(ctx); err != nil {
+	if err := recoverFromDocker(c2, ctx); err != nil {
+		j.t.Fatal(err)
+	}
+	// The intent's container creation may still be in flight in the
+	// daemon: the restarted controller holds the reservation...
+	j.held = c2.tracker.Physical()
+	if err := reconcileFromDocker(c2, ctx); err != nil {
+		j.t.Fatal(err)
+	}
+	j.early = j.reg.deregs()
+	// ...until the hold elapsed with repeated inventories without it.
+	c2.tracker.AgeAmbiguous(name, ambiguousCreateHold)
+	if err := reconcileFromDocker(c2, ctx); err != nil {
 		j.t.Fatal(err)
 	}
 	j.released = j.reg.deregs()
@@ -222,8 +236,10 @@ func (j *crashJIT) GenerateJITConfig(ctx context.Context, _ int, name string) (s
 
 // TestCrashAfterJITRequestReleasesIdentityOnRestart verifies the recovery
 // the durable provisioning intent enables: a crash between the JIT request
-// and container creation leaves a container-less provisioning record, and
-// the next start releases the identity GitHub created for it.
+// and container creation leaves a container-less provisioning record. The
+// next start holds its capacity (the creation may still complete in the
+// daemon) and, once the creation is confirmed absent, releases the identity
+// GitHub created for it.
 func TestCrashAfterJITRequestReleasesIdentityOnRestart(t *testing.T) {
 	dir := t.TempDir()
 	c, fake := testController(t)
@@ -236,6 +252,9 @@ func TestCrashAfterJITRequestReleasesIdentityOnRestart(t *testing.T) {
 	c.SetJITProvider(jit)
 
 	name, _ := provisionOne(t, c, fake)
+	if jit.held != 1 || len(jit.early) != 0 {
+		t.Fatalf("restarted controller held %d slot(s) and released %v early, want the ambiguous intent held", jit.held, jit.early)
+	}
 	if len(jit.released) != 1 || jit.released[0] != name {
 		t.Fatalf("identities released by the restarted controller = %v, want [%s]", jit.released, name)
 	}

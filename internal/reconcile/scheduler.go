@@ -35,9 +35,30 @@ type PoolState struct {
 	// after provisioning failures, and the controller is not shutting down.
 	Eligible bool
 	// Advertisable reports whether the scale set may advertise free global
-	// capacity to GitHub (its remote scale set is resolved and the
-	// controller is not shutting down).
+	// capacity to GitHub (its remote scale set is resolved, its message
+	// session is current and the controller is not shutting down).
 	Advertisable bool
+
+	// Polling reports that a message-session long poll is outstanding;
+	// Polled is the capacity (X-ScaleSetMaxCapacity) it was issued with.
+	// GitHub may assign jobs against Polled until the poll returns, so that
+	// capacity stays committed even if the scheduler has since lowered the
+	// advertisement (listener.SetMaxRunners only affects the next poll).
+	Polling bool
+	Polled  int
+	// Waiting reports that GitHub's statistics show jobs matching the scale
+	// set that are not assigned to it yet (TotalAvailableJobs > 0). It only
+	// orders demand discovery (free shares and probes); it never creates a
+	// provisioning grant, which requires assigned demand.
+	Waiting bool
+	// ProbeEligible reports whether the scale set may receive a
+	// demand-discovery probe: it is Advertisable, its statistics of the
+	// current session are known, and it is not backing off after
+	// provisioning failures.
+	ProbeEligible bool
+	// ProbeHeld reports that the scale set holds a probe lease granted by an
+	// earlier pass (the caller expires leases so probes rotate).
+	ProbeHeld bool
 }
 
 // cap returns the effective per-scale-set limit.
@@ -71,9 +92,45 @@ func (p PoolState) desired() int {
 type GlobalLimits struct {
 	MaxRunners                int
 	MaxConcurrentProvisioning int
-	// Unattributed counts managed containers that belong to no configured
-	// scale set. They hold global capacity until resolved.
+	// Unattributed counts physical containers of this controller instance
+	// that no tracker record represents: quarantined containers (ownership
+	// cannot be verified, or no configured scale set owns them) and owned
+	// containers not yet adopted by their scale set's tracker. They hold
+	// global capacity until resolved.
 	Unattributed int
+	// MaxProbeSlots is the global demand-discovery probe budget: the
+	// maximum number of jobs that may be admitted (advertised to GitHub)
+	// beyond free physical capacity, across all scale sets.
+	MaxProbeSlots int
+	// Blocked suspends every new commitment: no provisioning grant, no free
+	// share and no probe is advertised. Set when global capacity accounting
+	// is uncertain (Docker inventory unavailable, persistent state
+	// unwritable). Existing runners are preserved and still advertised.
+	Blocked bool
+}
+
+// Admission summarises the job-admission commitments after a pass. All
+// counts are beyond the runners that exist or are being created ("base").
+type Admission struct {
+	// Advertised is the sum of the advertised capacities.
+	Advertised int
+	// Outstanding is the sum of the capacities of outstanding long polls.
+	Outstanding int
+	// Unserved counts jobs GitHub assigned that no runner serves yet
+	// (acquired-but-unserved), from the latest statistics.
+	Unserved int
+	// Committed is the sum over scale sets of max(outstanding poll,
+	// advertised) beyond base: the jobs GitHub may assign without a runner.
+	Committed int
+	// Budget is free physical capacity plus the probe budget.
+	Budget int
+	// Excess is how far commitments made before this pass exceeded Budget
+	// (capacity consumed elsewhere after a poll was issued, a reduced limit,
+	// newly discovered containers). No new commitment is made while
+	// positive; it drains as outstanding polls return.
+	Excess int
+	// Probes is the number of probe slots advertised.
+	Probes int
 }
 
 // Plan is the outcome of one scheduling pass.
@@ -108,6 +165,13 @@ type Plan struct {
 	BlockedJobDemand int
 	// OverCapacity is how far physical capacity exceeds the global limit.
 	OverCapacity int
+
+	// Probes marks the scale sets advertising a demand-discovery probe.
+	Probes []bool
+	// ProbeCursor is the rotating probe cursor for the next pass.
+	ProbeCursor int
+	// Admission summarises admission commitments after this pass.
+	Admission Admission
 }
 
 // Schedule computes one global scheduling pass. It is a pure function: the
@@ -137,12 +201,19 @@ type Plan struct {
 //     reduced limit), idle warm-pool runners of other scale sets are
 //     selected for withdrawal. Running jobs are never preempted.
 func Schedule(pools []PoolState, lim GlobalLimits, cursor int) Plan {
+	return ScheduleRotating(pools, lim, cursor, cursor)
+}
+
+// ScheduleRotating is Schedule with an explicit probe cursor (see
+// AdvertiseRotating).
+func ScheduleRotating(pools []PoolState, lim GlobalLimits, cursor, probeCursor int) Plan {
 	n := len(pools)
 	plan := Plan{
 		Grants:    make([]int, n),
 		JobGrants: make([]int, n),
 		Yield:     make([]int, n),
 		Advertise: make([]int, n),
+		Probes:    make([]bool, n),
 	}
 	if n == 0 {
 		return plan
@@ -161,6 +232,9 @@ func Schedule(pools []PoolState, lim GlobalLimits, cursor int) Plan {
 		plan.OverCapacity = -plan.Available
 	}
 	free := maxInt(plan.Available, 0)
+	if lim.Blocked {
+		free = 0
+	}
 	concFree := maxInt(lim.MaxConcurrentProvisioning-totalInFlight, 0)
 
 	jobGap := make([]int, n)
@@ -210,11 +284,17 @@ func Schedule(pools []PoolState, lim GlobalLimits, cursor int) Plan {
 		plan.Cursor = (last + 1) % n
 	}
 
-	// 2. Warm pools, from capacity not reserved for remaining job demand.
+	// 2. Warm pools, from capacity not reserved for remaining job demand
+	// nor committed to outstanding long polls (GitHub may still assign jobs
+	// against those, and they must find capacity).
 	reserved := 0
 	for i, p := range pools {
 		if p.Eligible {
 			reserved += remaining[i]
+		}
+		if p.Polling {
+			served := minInt(p.cap(), maxInt(p.Serving, 0)+plan.JobGrants[i])
+			reserved += maxInt(p.Polled-served-remaining[i], 0)
 		}
 	}
 	if free-granted-reserved > 0 {
@@ -255,7 +335,8 @@ func Schedule(pools []PoolState, lim GlobalLimits, cursor int) Plan {
 		}
 	}
 
-	plan.Advertise = advertise(pools, lim, plan.Cursor, plan.Grants)
+	adm := advertise(pools, lim, plan.Cursor, probeCursor, plan.Grants)
+	plan.Advertise, plan.Probes, plan.ProbeCursor, plan.Admission = adm.out, adm.probes, adm.probeCursor, adm.Admission
 	return plan
 }
 
@@ -263,63 +344,257 @@ func Schedule(pools []PoolState, lim GlobalLimits, cursor int) Plan {
 // advertise for the current state, with no further grants (used after a
 // pass was applied, so grants that failed are not advertised).
 func Advertise(pools []PoolState, lim GlobalLimits, cursor int) []int {
-	if len(pools) == 0 {
-		return nil
-	}
-	cursor = ((cursor % len(pools)) + len(pools)) % len(pools)
-	return advertise(pools, lim, cursor, make([]int, len(pools)))
+	return AdvertiseRotating(pools, lim, cursor, cursor).Advertise
 }
 
-// advertise computes the capacity advertisement. Each session advertises the
-// runners that can serve its jobs plus a round-robin share of the free
-// global capacity, so the shares never sum to more than the free capacity.
-// A scale set with room but no share advertises one probe slot so that
-// GitHub assigns it a waiting job and its demand becomes visible; without
-// it, a scale set blocked behind a busy one would never show demand and
-// could starve. Over-advertisement is therefore bounded by one job per such
-// scale set.
-func advertise(pools []PoolState, lim GlobalLimits, cursor int, grants []int) []int {
+// AdvertiseResult is the outcome of AdvertiseRotating.
+type AdvertiseResult struct {
+	Advertise   []int
+	Probes      []bool
+	ProbeCursor int
+	Admission   Admission
+}
+
+// AdvertiseRotating is Advertise with an explicit probe cursor, returning
+// the probes and the admission summary as well.
+func AdvertiseRotating(pools []PoolState, lim GlobalLimits, cursor, probeCursor int) AdvertiseResult {
 	n := len(pools)
-	out := make([]int, n)
+	if n == 0 {
+		return AdvertiseResult{}
+	}
+	cursor = ((cursor % n) + n) % n
+	adm := advertise(pools, lim, cursor, probeCursor, make([]int, n))
+	return AdvertiseResult{Advertise: adm.out, Probes: adm.probes, ProbeCursor: adm.probeCursor, Admission: adm.Admission}
+}
+
+type advertisement struct {
+	out         []int
+	probes      []bool
+	probeCursor int
+	Admission
+}
+
+// advertise computes the job-admission policy: the capacity each scale
+// set's message session advertises to GitHub (X-ScaleSetMaxCapacity).
+//
+// GitHub assigns a scale set jobs up to its advertised capacity; an
+// assigned job is counted in TotalAssignedJobs before it is offered for
+// acquisition (verified live), so the advertisement - not the acquisition -
+// is the admission decision. Every scale set advertises its base (runners
+// that exist or are being created for it, which serve its admitted jobs)
+// plus admission beyond base drawn from one global budget:
+//
+//	budget = free physical capacity + max_probe_slots
+//
+// Commitments are accounted per scale set as max(outstanding poll,
+// advertisement) beyond base, because a long poll issued with an older,
+// higher advertisement can still receive assignments until it returns, and
+// jobs already assigned without a runner (unserved) stay admitted. The pass
+// keeps the sum of commitments within the budget:
+//
+//  1. Unserved assigned jobs keep their admission (they are advertised, so
+//     the advertisement never undercuts GitHub's own count).
+//  2. Free shares: free physical capacity is advertised round-robin from the
+//     cursor, scale sets whose statistics show unassigned waiting jobs
+//     first, so every share is backed by a free runner slot.
+//  3. Probes: up to max_probe_slots scale sets that have room but no share
+//     and no unserved job advertise one extra slot so GitHub assigns them a
+//     waiting job and their demand becomes visible (without it a scale set
+//     blocked behind a busy one would never show demand and could starve).
+//     Lease holders keep their probe; new probes rotate from the probe
+//     cursor, waiting scale sets first. A probe is the only admission not
+//     backed by free capacity, so at most max_probe_slots jobs are admitted
+//     beyond physical capacity.
+//
+// When earlier commitments already exceed the budget (capacity was consumed
+// by another scale set after a poll was issued, the limit was reduced, or
+// unattributed containers appeared), no new commitment is made at all; the
+// excess drains as the outstanding polls return. When the global limit is
+// exceeded or accounting is uncertain (Blocked) no share and no probe is
+// advertised. Existing runners are always advertised: lowering an
+// advertisement never preempts work.
+func advertise(pools []PoolState, lim GlobalLimits, cursor, probeCursor int, grants []int) advertisement {
+	n := len(pools)
+	a := advertisement{out: make([]int, n), probes: make([]bool, n)}
+	probeCursor = ((probeCursor % n) + n) % n
+	a.probeCursor = probeCursor
+
 	total := maxInt(lim.Unattributed, 0)
 	granted := 0
 	for i, p := range pools {
 		total += maxInt(p.Physical, 0)
 		granted += grants[i]
 	}
-	freeAfter := maxInt(lim.MaxRunners-total-granted, 0)
+	free := maxInt(lim.MaxRunners-total-granted, 0)
+	probeBudget := maxInt(lim.MaxProbeSlots, 0)
+	if lim.MaxRunners-total < 0 || lim.Blocked {
+		probeBudget = 0
+	}
+	if lim.Blocked {
+		free = 0
+	}
+	budget := free + probeBudget
+
 	base := make([]int, n)
-	room := make([]int, n)
-	head := make([]int, n)
+	held := make([]int, n)
+	extra := make([]int, n) // advertised admission beyond base
+	committed := 0
 	for i, p := range pools {
 		base[i] = minInt(p.cap(), maxInt(p.Serving, 0)+grants[i])
-		if p.Advertisable {
-			room[i] = p.cap() - base[i]
+		if p.Polling {
+			held[i] = maxInt(p.Polled-base[i], 0)
+			a.Outstanding += maxInt(p.Polled, 0)
 		}
+		if p.DemandKnown {
+			unserved := maxInt(minInt(p.cap(), p.Assigned)-base[i], 0)
+			extra[i] = unserved
+			a.Unserved += maxInt(p.Assigned-maxInt(p.Serving, 0)-grants[i], 0)
+		}
+		committed += maxInt(held[i], extra[i])
 	}
-	for freeAfter > 0 {
-		progress := false
-		for k := 0; k < n && freeAfter > 0; k++ {
-			i := (cursor + k) % n
-			if room[i]-head[i] > 0 {
-				head[i]++
-				freeAfter--
-				progress = true
+	a.Budget = budget
+	a.Excess = maxInt(committed-budget, 0)
+
+	// cost of advertising one more slot for pool i: commitments only grow
+	// when the advertisement exceeds what the outstanding poll holds.
+	cost := func(i int) int {
+		return maxInt(held[i], extra[i]+1) - maxInt(held[i], extra[i])
+	}
+	room := func(i int) bool { return pools[i].Advertisable && base[i]+extra[i] < pools[i].cap() }
+	order := func(start int, pick func(int) bool) []int {
+		var out []int
+		for k := 0; k < n; k++ {
+			if i := (start + k) % n; pick(i) {
+				out = append(out, i)
 			}
 		}
-		if !progress {
-			break
+		return out
+	}
+
+	if a.Excess == 0 && free > 0 {
+		// 2. Free shares, one slot per visit, waiting scale sets first.
+		for _, tier := range [][]int{
+			order(cursor, func(i int) bool { return pools[i].Waiting }),
+			order(cursor, func(i int) bool { return !pools[i].Waiting }),
+		} {
+			for {
+				progress := false
+				for _, i := range tier {
+					if !room(i) {
+						continue
+					}
+					c := cost(i)
+					if c > 0 && committed+c > free {
+						continue
+					}
+					extra[i]++
+					committed += c
+					progress = true
+				}
+				if !progress {
+					break
+				}
+			}
 		}
 	}
+
+	if a.Excess == 0 && probeBudget > 0 {
+		// 3. Probes: lease holders first, then waiting scale sets, then the
+		// others, rotating from the probe cursor.
+		candidate := func(i int) bool { return pools[i].ProbeEligible && extra[i] == 0 && room(i) }
+		probes := 0
+		last := -1
+		for _, tier := range [][]int{
+			order(probeCursor, func(i int) bool { return pools[i].ProbeHeld }),
+			order(probeCursor, func(i int) bool { return !pools[i].ProbeHeld && pools[i].Waiting }),
+			order(probeCursor, func(i int) bool { return !pools[i].ProbeHeld && !pools[i].Waiting }),
+		} {
+			for _, i := range tier {
+				if probes >= probeBudget || !candidate(i) {
+					continue
+				}
+				c := cost(i)
+				if committed+c > budget {
+					continue
+				}
+				extra[i]++
+				committed += c
+				a.probes[i] = true
+				probes++
+				if !pools[i].ProbeHeld {
+					last = i
+				}
+			}
+		}
+		a.Probes = probes
+		if last >= 0 {
+			a.probeCursor = (last + 1) % n
+		}
+	}
+
 	for i, p := range pools {
-		extra := head[i]
-		if extra == 0 && p.Advertisable && p.cap() > base[i] {
-			extra = 1
+		a.out[i] = base[i]
+		if p.Advertisable {
+			a.out[i] = minInt(p.cap(), base[i]+extra[i])
 		}
-		out[i] = minInt(p.cap(), base[i]+extra)
+		a.Advertised += a.out[i]
 	}
-	return out
+	a.Committed = committed
+	return a
 }
+
+// ProbeLeases keeps a demand-discovery probe with the scale set it was
+// granted to until that scale set completed a long poll issued while it held
+// the probe (or maxAge passed), so probes rotate at long-poll granularity: a
+// probe that moved on every scheduling pass would never be carried by a poll.
+// Expired holders are not preferred again, and the probe cursor already moved
+// past them, so a probe that did not produce an assignment rotates to the
+// next waiting scale set. The zero value is ready to use; it is owned by the
+// caller's event loop.
+type ProbeLeases struct {
+	leases map[string]probeLease
+}
+
+type probeLease struct {
+	polls   uint64 // completed polls of the holder when the lease began
+	granted int64  // unix nanoseconds
+}
+
+// Held reports whether id holds an unexpired lease, given the number of long
+// polls it has completed so far. A lease expires once two more polls
+// completed (the one possibly outstanding at grant time, then one issued
+// with the probe) or after maxAge.
+func (l *ProbeLeases) Held(id string, polls uint64, nowUnixNano int64, maxAge int64) bool {
+	ls, ok := l.leases[id]
+	if !ok {
+		return false
+	}
+	if polls >= ls.polls+2 || nowUnixNano-ls.granted >= maxAge {
+		delete(l.leases, id)
+		return false
+	}
+	return true
+}
+
+// Update records the probes of a pass: new probe holders start a lease,
+// scale sets that no longer advertise a probe lose theirs.
+func (l *ProbeLeases) Update(ids []string, probes []bool, polls []uint64, nowUnixNano int64) {
+	if l.leases == nil {
+		l.leases = map[string]probeLease{}
+	}
+	for i, id := range ids {
+		if !probes[i] {
+			delete(l.leases, id)
+			continue
+		}
+		if _, ok := l.leases[id]; !ok {
+			l.leases[id] = probeLease{polls: polls[i], granted: nowUnixNano}
+		}
+	}
+}
+
+// Count returns the number of active leases.
+func (l *ProbeLeases) Count() int { return len(l.leases) }
 
 func minInt(a, b int) int {
 	if a < b {

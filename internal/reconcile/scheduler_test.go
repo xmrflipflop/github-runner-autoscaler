@@ -8,8 +8,13 @@ import (
 func pool(id string, maxRunners, assigned int) PoolState {
 	return PoolState{
 		ID: id, MaxRunners: maxRunners, MaxConcurrentProvisioning: 10,
-		Assigned: assigned, DemandKnown: true, Eligible: true, Advertisable: true,
+		Assigned: assigned, DemandKnown: true, Eligible: true, Advertisable: true, ProbeEligible: true,
 	}
+}
+
+// probeLimits returns global limits with the default probe budget (1).
+func probeLimits(maxRunners, maxConcurrent int) GlobalLimits {
+	return GlobalLimits{MaxRunners: maxRunners, MaxConcurrentProvisioning: maxConcurrent, MaxProbeSlots: 1}
 }
 
 func sum(v []int) int {
@@ -167,8 +172,8 @@ func TestScheduleDrainingScaleSet(t *testing.T) {
 }
 
 // TestScheduleAdvertisement verifies sessions never jointly advertise the
-// global capacity more than once: free capacity is shared, and each scale
-// set without a share gets at most one probe slot.
+// global capacity more than once: free capacity is shared, and probes beyond
+// it are bounded by the global probe budget, not one per scale set.
 func TestScheduleAdvertisement(t *testing.T) {
 	// Single scale set: advertises its whole limit, like 1.x did.
 	single := Schedule([]PoolState{pool("only", 2, 0)}, GlobalLimits{MaxRunners: 2, MaxConcurrentProvisioning: 2}, 0)
@@ -181,44 +186,58 @@ func TestScheduleAdvertisement(t *testing.T) {
 	if got := sum(plan.Advertise); got != 4 {
 		t.Fatalf("idle sessions advertise %v (sum %d), want the free capacity 4 shared, not 6", plan.Advertise, got)
 	}
-	// All capacity in use by a: the others advertise one probe slot each.
+	// All capacity in use: one probe slot in total (the budget), not one
+	// per scale set; without a budget no probe at all.
 	pools[0].Physical, pools[0].Serving, pools[0].Assigned = 3, 3, 3
 	pools[1].Physical, pools[1].Serving, pools[1].Assigned = 1, 1, 1
+	plan = Schedule(pools, probeLimits(4, 4), 0)
+	if plan.Advertise[0] != 3 || sum(plan.Advertise) != 5 || plan.Admission.Probes != 1 {
+		t.Fatalf("advertise = %v probes=%d, want [3 ...] summing to 4 runners + 1 probe", plan.Advertise, plan.Admission.Probes)
+	}
 	plan = Schedule(pools, GlobalLimits{MaxRunners: 4, MaxConcurrentProvisioning: 4}, 0)
-	if plan.Advertise[0] != 3 || plan.Advertise[1] != 2 || plan.Advertise[2] != 1 {
-		t.Fatalf("advertise = %v, want [3 2 1] (existing runners + one probe each)", plan.Advertise)
+	if sum(plan.Advertise) != 4 || plan.Admission.Probes != 0 {
+		t.Fatalf("advertise = %v with max_probe_slots 0, want exactly the 4 runners", plan.Advertise)
 	}
 	// Runners being cleaned up cannot serve jobs and are not advertised.
 	c := pool("c", 2, 0)
 	c.Physical, c.Serving = 2, 0
-	plan = Schedule([]PoolState{c}, GlobalLimits{MaxRunners: 2, MaxConcurrentProvisioning: 2}, 0)
+	plan = Schedule([]PoolState{c}, probeLimits(2, 2), 0)
 	if plan.Advertise[0] != 1 {
 		t.Fatalf("advertise = %v, want only the probe while both runners are cleaned up", plan.Advertise)
 	}
 }
 
 // TestScheduleInvariantsRandomised checks the hard invariants for random
-// inputs.
+// inputs, including outstanding polls, unserved jobs, probe leases, blocked
+// accounting and reduced limits.
 func TestScheduleInvariantsRandomised(t *testing.T) {
 	rng := rand.New(rand.NewSource(42)) //nolint:gosec // deterministic test data
-	for iter := 0; iter < 20000; iter++ {
-		n := 1 + rng.Intn(5)
-		lim := GlobalLimits{MaxRunners: 1 + rng.Intn(8), MaxConcurrentProvisioning: 1 + rng.Intn(4), Unattributed: rng.Intn(2)}
+	for iter := 0; iter < 50000; iter++ {
+		n := 1 + rng.Intn(6)
+		lim := GlobalLimits{
+			MaxRunners: 1 + rng.Intn(8), MaxConcurrentProvisioning: 1 + rng.Intn(4), Unattributed: rng.Intn(2),
+			MaxProbeSlots: rng.Intn(3), Blocked: rng.Intn(8) == 0,
+		}
 		pools := make([]PoolState, n)
 		for i := range pools {
 			maxR := rng.Intn(5)
 			phys := rng.Intn(maxR + 3)
 			inflight := rng.Intn(phys + 1)
 			idle := rng.Intn(phys - inflight + 1)
+			adv := rng.Intn(4) > 0
 			pools[i] = PoolState{
 				MaxRunners: maxR, MinIdleRunners: rng.Intn(maxR + 1), MaxConcurrentProvisioning: 1 + rng.Intn(3),
 				Physical: phys, InFlight: inflight, Serving: phys - rng.Intn(phys+1-inflight), Idle: idle,
-				Assigned: rng.Intn(8), DemandKnown: rng.Intn(5) > 0, Eligible: rng.Intn(4) > 0, Advertisable: rng.Intn(4) > 0,
+				Assigned: rng.Intn(8), DemandKnown: rng.Intn(5) > 0, Eligible: rng.Intn(4) > 0, Advertisable: adv,
+				Polling: adv && rng.Intn(2) == 0, Polled: rng.Intn(6), Waiting: rng.Intn(3) == 0,
+				ProbeEligible: adv && rng.Intn(4) > 0, ProbeHeld: rng.Intn(5) == 0,
+			}
+			if lim.Blocked {
+				pools[i].Eligible = false
 			}
 		}
-		plan := Schedule(pools, lim, rng.Intn(10))
+		plan := ScheduleRotating(pools, lim, rng.Intn(10), rng.Intn(10))
 		total, inflight := lim.Unattributed, 0
-		probes := 0
 		for i, p := range pools {
 			total += p.Physical
 			inflight += p.InFlight
@@ -238,9 +257,8 @@ func TestScheduleInvariantsRandomised(t *testing.T) {
 			if plan.Advertise[i] > maxInt(p.MaxRunners, 0) || plan.Advertise[i] < 0 {
 				t.Fatalf("iter %d: pool %d advertises %d above its limit %d", iter, i, plan.Advertise[i], p.MaxRunners)
 			}
-			base := minInt(p.MaxRunners, p.Serving+g)
-			if plan.Advertise[i] > base {
-				probes++
+			if plan.Probes[i] && (!p.ProbeEligible || !p.Advertisable) {
+				t.Fatalf("iter %d: pool %d received a probe while not probe-eligible", iter, i)
 			}
 		}
 		granted := sum(plan.Grants)
@@ -250,15 +268,49 @@ func TestScheduleInvariantsRandomised(t *testing.T) {
 		if granted > 0 && inflight+granted > lim.MaxConcurrentProvisioning {
 			t.Fatalf("iter %d: global concurrency exceeded", iter)
 		}
-		// Advertised headroom beyond existing runners is bounded by the
-		// free capacity plus one probe per scale set.
-		headroom := 0
-		for i, p := range pools {
-			headroom += plan.Advertise[i] - minInt(p.MaxRunners, p.Serving+plan.Grants[i])
-		}
+
+		// Admission: commitments (max of outstanding poll and advertisement
+		// beyond base, and unserved assigned jobs) never exceed free
+		// capacity plus the probe budget, unless commitments made earlier
+		// already did - then nothing new is admitted.
 		free := maxInt(lim.MaxRunners-total-granted, 0)
-		if headroom > free+probes || headroom > free+n {
-			t.Fatalf("iter %d: advertised headroom %d exceeds free %d + probes %d", iter, headroom, free, probes)
+		probeBudget := lim.MaxProbeSlots
+		if lim.MaxRunners-total < 0 || lim.Blocked {
+			probeBudget = 0
+		}
+		if lim.Blocked {
+			free = 0
+		}
+		before, after, probes := 0, 0, 0
+		for i, p := range pools {
+			base := minInt(p.MaxRunners, p.Serving+plan.Grants[i])
+			held := 0
+			if p.Polling {
+				held = maxInt(p.Polled-base, 0)
+			}
+			unserved := 0
+			if p.DemandKnown {
+				unserved = maxInt(minInt(p.MaxRunners, p.Assigned)-base, 0)
+			}
+			extra := maxInt(plan.Advertise[i]-base, 0)
+			before += maxInt(held, unserved)
+			after += maxInt(held, maxInt(extra, unserved))
+			if plan.Probes[i] {
+				probes++
+			}
+		}
+		if probes > probeBudget {
+			t.Fatalf("iter %d: %d probes exceed the budget %d", iter, probes, probeBudget)
+		}
+		if before <= free+probeBudget {
+			if after > free+probeBudget {
+				t.Fatalf("iter %d: commitments %d exceed free %d + probe budget %d", iter, after, free, probeBudget)
+			}
+		} else if after != before {
+			t.Fatalf("iter %d: new admission (%d -> %d) while earlier commitments exceed the budget %d", iter, before, after, free+probeBudget)
+		}
+		if plan.Admission.Excess != maxInt(before-free-probeBudget, 0) {
+			t.Fatalf("iter %d: excess %d, want %d", iter, plan.Admission.Excess, maxInt(before-free-probeBudget, 0))
 		}
 	}
 }
@@ -298,7 +350,7 @@ func TestScheduleNoStarvation(t *testing.T) {
 			pools[i] = pool(string(rune('a'+i)), 4, assigned)
 			pools[i].Physical, pools[i].Serving = s.running, s.running
 		}
-		plan := Schedule(pools, GlobalLimits{MaxRunners: 4, MaxConcurrentProvisioning: 4}, cursor)
+		plan := Schedule(pools, probeLimits(4, 4), cursor)
 		cursor = plan.Cursor
 		for i, s := range sims {
 			s.adv = plan.Advertise[i]

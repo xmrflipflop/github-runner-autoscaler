@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/actions/scaleset"
 	"github.com/docker/docker/api/types/container"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
+	"github.com/xmrflipflop/github-runner-autoscaler/internal/docker"
 	gh "github.com/xmrflipflop/github-runner-autoscaler/internal/github"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/reconcile"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/security"
@@ -76,6 +78,17 @@ type fakeProvisioner struct {
 	// counter, when set, is shared by the fakes of several scale sets to
 	// observe the number of containers alive across all of them.
 	counter *liveCounter
+
+	// strict, when set, classifies containers with the production
+	// ownership rules (docker.ClassifyLabels) against this identity and the
+	// known remote ID (resolved, else expected); created containers then
+	// carry the complete identity.
+	strict     *docker.Owner
+	resolvedID int
+	expectedID int
+	// createHook, when set, runs inside CreateRunner (for example to model
+	// a container appearing late after an ambiguous creation).
+	createHook func(name string) (string, error, bool)
 }
 
 // liveCounter counts containers alive across several fakes (one shared
@@ -106,13 +119,42 @@ func (l *liveCounter) max() int {
 
 // Owns implements RunnerProvisioner.Owns.
 func (f *fakeProvisioner) Owns(labels map[string]string) bool {
+	o := f.Classify(labels)
+	return o == docker.Owned || o == docker.Unverified
+}
+
+// Classify implements RunnerProvisioner.Classify.
+func (f *fakeProvisioner) Classify(labels map[string]string) docker.Ownership {
+	f.mu.Lock()
+	strict, known := f.strict, f.resolvedID
+	if known == 0 {
+		known = f.expectedID
+	}
+	f.mu.Unlock()
+	if strict != nil {
+		return docker.ClassifyLabels(labels, testInstance, *strict, known)
+	}
 	if labels[testLabelManaged] != testTrue {
-		return false
+		return docker.NotOwned
 	}
-	if f.localID == "" {
-		return true
+	if f.localID == "" || labels[testLabelLocalID] == f.localID {
+		return docker.Owned
 	}
-	return labels[testLabelLocalID] == f.localID
+	return docker.NotOwned
+}
+
+// SetScaleSetIdentity mirrors docker.ScaleSetProvisioner.
+func (f *fakeProvisioner) SetScaleSetIdentity(id int, _ string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resolvedID = id
+}
+
+// SetExpectedScaleSetID mirrors docker.ScaleSetProvisioner.
+func (f *fakeProvisioner) SetExpectedScaleSetID(id int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.expectedID = id
 }
 
 // ListAll implements DockerDaemon for single-scale-set tests.
@@ -134,6 +176,11 @@ func (f *fakeProvisioner) CreateRunner(_ context.Context, name, _, _ string) (st
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.events = append(f.events, "create")
+	if f.createHook != nil {
+		if id, err, handled := f.createHook(name); handled {
+			return id, err
+		}
+	}
 	if f.createErr != nil && !f.startFails {
 		return "", f.createErr
 	}
@@ -142,10 +189,7 @@ func (f *fakeProvisioner) CreateRunner(_ context.Context, name, _, _ string) (st
 	if f.startFails {
 		state = "created"
 	}
-	labels := managedLabels(name)
-	if f.localID != "" {
-		labels[testLabelLocalID] = f.localID
-	}
+	labels := f.labelsLocked(name)
 	f.containers[id] = container.Summary{ID: id, State: state, Labels: labels}
 	f.counter.add(1)
 	if len(f.containers) > f.maxLive {
@@ -156,6 +200,31 @@ func (f *fakeProvisioner) CreateRunner(_ context.Context, name, _, _ string) (st
 	}
 	f.created[name] = id
 	return id, nil
+}
+
+// labelsLocked returns the labels of a container created for name.
+// Callers hold f.mu.
+func (f *fakeProvisioner) labelsLocked(name string) map[string]string {
+	labels := managedLabels(name)
+	if f.localID != "" {
+		labels[testLabelLocalID] = f.localID
+	}
+	if f.strict != nil {
+		labels[testLabelLocalID] = f.strict.LocalID
+		labels[docker.LabelGitHubURL] = f.strict.GitHubURL
+		labels[docker.LabelScaleSet] = strconv.Itoa(max(f.resolvedID, 1))
+		labels[docker.LabelScaleSetName] = f.strict.Name
+	}
+	return labels
+}
+
+// addContainer adds a container to a live fake (for example one that
+// appears late after an ambiguous creation).
+func (f *fakeProvisioner) addContainer(id, name string, state container.ContainerState) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.containers[id] = container.Summary{ID: id, State: state, Labels: f.labelsLocked(name)}
+	f.counter.add(1)
 }
 
 func (f *fakeProvisioner) Remove(_ context.Context, containerID string) error {
@@ -169,6 +238,19 @@ func (f *fakeProvisioner) Remove(_ context.Context, containerID string) error {
 	defer f.mu.Unlock()
 	if f.removeErr != nil {
 		return f.removeErr
+	}
+	if s, ok := f.containers[containerID]; ok && f.strict != nil {
+		known := f.resolvedID
+		if known == 0 {
+			known = f.expectedID
+		}
+		switch docker.ClassifyLabels(s.Labels, testInstance, *f.strict, known) {
+		case docker.Owned:
+		case docker.Unverified:
+			return docker.ErrOwnershipUnverified
+		default:
+			return errors.New("refusing to remove a container not owned by this scale set")
+		}
 	}
 	f.removed = append(f.removed, containerID)
 	if _, ok := f.containers[containerID]; ok {
@@ -333,6 +415,9 @@ func newTestManager(t *testing.T, cfg *config.Config, scaleSets ...config.ScaleS
 		c.SetRunnerRegistry(&fakeRegistry{def: onlineIdle})
 		c.scaleSetID = 1
 	}
+	// As after Manager.recover: the startup inventory established global
+	// accounting.
+	m.inventoryOK = true
 	return m, fakes
 }
 
@@ -597,7 +682,7 @@ func TestRecoverPreservesRunningContainers(t *testing.T) {
 		},
 	}
 
-	if err := c.recover(context.Background()); err != nil {
+	if err := recoverFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.removed) != 0 {
@@ -620,16 +705,16 @@ func TestRecoverRemovesStaleContainers(t *testing.T) {
 	c, fake := testController(t)
 	fake.listResult = []container.Summary{
 		{
-			ID:     "cid-dead",
+			ID:     cidDead,
 			State:  testStateExited,
 			Labels: managedLabels("runner-dead"),
 		},
 	}
 
-	if err := c.recover(context.Background()); err != nil {
+	if err := recoverFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(fake.removed) != 1 || fake.removed[0] != "cid-dead" {
+	if len(fake.removed) != 1 || fake.removed[0] != cidDead {
 		t.Fatalf("stale container should be removed, got %v", fake.removed)
 	}
 }
@@ -672,9 +757,20 @@ func TestFailedProvisioningReleasesCapacity(t *testing.T) {
 		t.Fatalf("ambiguous creation must hold capacity until confirmed, physical = %d", c.tracker.Physical())
 	}
 
-	// Reconciliation finds no container carrying the runner name: the
-	// creation is confirmed absent and capacity is released.
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	// One listing without the container is not proof of absence: the
+	// daemon may still be creating it, so the reservation is held.
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c.tracker.Physical() != 1 {
+		t.Fatalf("ambiguous creation released after one listing, physical = %d", c.tracker.Physical())
+	}
+	// After the hold window and repeated complete inventories without the
+	// container, the creation is confirmed absent and capacity is released.
+	for name := range c.tracker.All() {
+		c.tracker.AgeAmbiguous(name, ambiguousCreateHold)
+	}
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if c.tracker.Physical() != 0 {
@@ -817,7 +913,7 @@ func TestRecoverDropsStaleStateRecords(t *testing.T) {
 	c2, _ := testController(t)
 	useStore(c2, c.mgr.store)
 
-	if err := c2.recover(context.Background()); err != nil {
+	if err := recoverFromDocker(c2, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := c2.tracker.Get("stale-runner"); ok {
@@ -837,7 +933,7 @@ func TestRecoverUnknownRunningContainerIsNeverRemoved(t *testing.T) {
 			Labels: managedLabels("runner-unknown"),
 		},
 	}
-	if err := c.recover(context.Background()); err != nil {
+	if err := recoverFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	r, ok := c.tracker.Get("runner-unknown")
@@ -848,7 +944,7 @@ func TestRecoverUnknownRunningContainerIsNeverRemoved(t *testing.T) {
 		t.Fatalf("phase = %s, want unknown", r.Phase)
 	}
 	// A reconcile pass must not remove the unknown running container.
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.removed) != 0 {
@@ -885,7 +981,7 @@ func TestReconcileDockerRemovesExitedRunner(t *testing.T) {
 			Labels: managedLabels(runnerName),
 		},
 	}
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := c.tracker.Get(runnerName); ok {
@@ -933,7 +1029,7 @@ func TestReconcileDockerPreservesRunningRunner(t *testing.T) {
 			Labels: managedLabels(runnerName),
 		},
 	}
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := c.tracker.Get(runnerName); !ok {
@@ -986,7 +1082,7 @@ func TestReconcileDockerBoundedExitRecovery(t *testing.T) {
 		{ID: containerID, State: testStateExited, Labels: managedLabels(runnerName)},
 	}
 	fake.listResult = exited
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.removed) != 0 {
@@ -1002,7 +1098,7 @@ func TestReconcileDockerBoundedExitRecovery(t *testing.T) {
 	// A second pass inside the grace window must not remove or extend the
 	// window: the deadline stays anchored to the first observation.
 	first := r.ExitObservedAt
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.removed) != 0 {
@@ -1017,7 +1113,7 @@ func TestReconcileDockerBoundedExitRecovery(t *testing.T) {
 	// removes the runner even without a completion event.
 	c.tracker.AgeExitObservation(runnerName, exitedGrace+time.Minute)
 
-	if err := c.reconcileDocker(context.Background()); err != nil {
+	if err := reconcileFromDocker(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	// The fake records every Remove call; a confirmed removal must happen

@@ -35,6 +35,7 @@ type fakeAPI struct {
 	probeStdout  string
 	createdCfg   *container.Config
 	createdHC    *container.HostConfig
+	createErr    error
 	removed      []string
 	// existing containers by ID (Inspect and List)
 	existing map[string]map[string]string
@@ -62,6 +63,9 @@ func (f *fakeAPI) ImagePull(context.Context, string, image.PullOptions) (io.Read
 
 func (f *fakeAPI) ContainerCreate(_ context.Context, cfg *container.Config, hc *container.HostConfig, _ *network.NetworkingConfig, _ *ocispec.Platform, _ string) (container.CreateResponse, error) {
 	f.calls = append(f.calls, "create")
+	if f.createErr != nil {
+		return container.CreateResponse{}, f.createErr
+	}
 	f.createdCfg, f.createdHC = cfg, hc
 	return container.CreateResponse{ID: "cid-0123456789abcdef"}, nil
 }
@@ -255,7 +259,9 @@ func TestCreateRunnerStartFailureReturnsContainerID(t *testing.T) {
 	api := &fakeAPI{imagePresent: true, startErr: errors.New("start failed")}
 	p := newTestProvisioner(testConfig(t))
 	p.client = api
-	id, err := p.ForScaleSet(Owner{LocalID: localA, GitHubURL: urlA}).CreateRunner(context.Background(), "runner-x", "jit-secret", "")
+	view := p.ForScaleSet(Owner{LocalID: localA, GitHubURL: urlA, Name: "ci"})
+	view.SetScaleSetIdentity(7, "ci")
+	id, err := view.CreateRunner(context.Background(), "runner-x", "jit-secret", "")
 	if err == nil {
 		t.Fatal("start failure must be reported")
 	}

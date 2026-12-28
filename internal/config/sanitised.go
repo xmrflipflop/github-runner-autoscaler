@@ -81,6 +81,7 @@ func (c *Config) Sanitised() map[string]any {
 			keyMaxRunners:                    c.Global.MaxRunners,
 			keyMaxConcurrentProvisioning:     c.Global.MaxConcurrentProvisioning,
 			"scheduling":                     c.Global.Scheduling,
+			"admission":                      map[string]any{"max_probe_slots": c.Global.MaxProbeSlots},
 			"sum_of_scale_set_max_runners":   sumMax,
 			"sum_of_scale_set_min_idle":      sumMinIdle,
 			"scale_set_limits_exceed_global": sumMax > c.Global.MaxRunners,

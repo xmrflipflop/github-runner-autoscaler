@@ -14,6 +14,7 @@ import (
 	"github.com/actions/scaleset"
 	"github.com/docker/docker/api/types/container"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
+	"github.com/xmrflipflop/github-runner-autoscaler/internal/docker"
 	gh "github.com/xmrflipflop/github-runner-autoscaler/internal/github"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/reconcile"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/state"
@@ -182,10 +183,25 @@ func TestMultiAmbiguousAndFailedProvisioningCapacity(t *testing.T) {
 	if got := physical(m); got[0] != 1 || got[1] != 0 {
 		t.Fatalf("allocation = %v, want the ambiguous creation to hold the only slot", got)
 	}
-	// Reconciliation confirms no container exists: capacity is released and
-	// the identity GitHub may have created is released.
+	// One listing without the container is not proof of absence: the slot
+	// stays held.
 	fakes[0].createErr = nil
-	if err := a.reconcileDocker(ctx); err != nil {
+	if err := reconcileFromDocker(a, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.schedule(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := physical(m); got[0] != 1 || got[1] != 0 {
+		t.Fatalf("allocation = %v, want the ambiguous creation still holding the slot", got)
+	}
+	// After the hold window and repeated inventories without it, the
+	// creation is confirmed absent: capacity and the identity GitHub may
+	// have created are released, and the slot is reused.
+	for name := range a.tracker.All() {
+		a.tracker.AgeAmbiguous(name, ambiguousCreateHold)
+	}
+	if err := reconcileFromDocker(a, ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.schedule(ctx); err != nil {
@@ -632,7 +648,7 @@ func TestMultiRecoveryAcrossScaleSets(t *testing.T) {
 	store.ScaleSet("repo-a").Upsert(state.RunnerRecord{Name: "runner-a", ContainerID: cidA, JobID: "j", Phase: state.PhaseRunning, StartedAt: started})
 	store.ScaleSet("repo-b").Upsert(state.RunnerRecord{Name: "runner-b1", ContainerID: "cid-b1", Phase: state.PhaseCleaning})
 	store.ScaleSet("repo-b").Upsert(state.RunnerRecord{Name: "runner-b2", Phase: state.PhaseProvisioning}) // crash during provisioning
-	store.ScaleSet("repo-b").AddPendingDeregistration("runner-gone")
+	store.ScaleSet("repo-b").AddPendingDeregistration(runnerGone)
 	fakes[0].listResult = []container.Summary{{ID: cidA, State: stateRunning, Labels: labelsFor("repo-a", "runner-a")}}
 	fakes[1].listResult = []container.Summary{{ID: "cid-b1", State: stateRunning, Labels: labelsFor("repo-b", "runner-b1")}}
 	regA, regB := &fakeRegistry{def: absent}, &fakeRegistry{def: absent}
@@ -651,14 +667,21 @@ func TestMultiRecoveryAcrossScaleSets(t *testing.T) {
 	if r, ok := b.tracker.Get("runner-b1"); !ok || r.Phase != reconcile.PhaseCleaning {
 		t.Fatalf("crash during cleanup not resumed: %+v", r)
 	}
-	// The provisioning record without a container was released through
-	// repo-b's own registry during recovery, and the pending deregistration
-	// resumes on the first tick; repo-a's registry was never used for them.
+	// The provisioning record without a container is an unresolved
+	// creation: it holds capacity across the restart.
+	if r, ok := b.tracker.Get("runner-b2"); !ok || r.Phase != reconcile.PhaseProvisioning || b.tracker.Physical() != 2 {
+		t.Fatalf("unresolved provisioning intent not held: %+v physical=%d", r, b.tracker.Physical())
+	}
+	// Once confirmed absent it is released through repo-b's own registry,
+	// and the pending deregistration resumes on the first tick; repo-a's
+	// registry was never used for them.
+	m.tick(context.Background())
+	b.tracker.AgeAmbiguous("runner-b2", ambiguousCreateHold)
 	m.tick(context.Background())
 	if len(regA.deregs()) != 0 {
 		t.Fatalf("repo-a deregistered %v", regA.deregs())
 	}
-	want := map[string]bool{"runner-b2": true, "runner-gone": true}
+	want := map[string]bool{"runner-b2": true, runnerGone: true}
 	for _, n := range regB.deregs() {
 		delete(want, n)
 	}
@@ -673,7 +696,7 @@ func TestMultiRecoveryAcrossScaleSets(t *testing.T) {
 func TestMultiStartupRefusesRemovedScaleSetWithRunners(t *testing.T) {
 	t.Run("state", func(t *testing.T) {
 		m, _ := threeRepos(t)
-		m.store.ScaleSet("removed").Upsert(state.RunnerRecord{Name: "runner-x", ContainerID: cidX, Phase: state.PhaseRunning})
+		m.store.ScaleSet("removed").Upsert(state.RunnerRecord{Name: runnerX, ContainerID: cidX, Phase: state.PhaseRunning})
 		err := m.recover(context.Background())
 		if err == nil || !strings.Contains(err.Error(), `scale set "removed", which is no longer configured`) || !strings.Contains(err.Error(), "max_runners: 0") {
 			t.Fatalf("recover = %v, want an actionable refusal", err)
@@ -681,7 +704,7 @@ func TestMultiStartupRefusesRemovedScaleSetWithRunners(t *testing.T) {
 	})
 	t.Run("container", func(t *testing.T) {
 		m, _ := threeRepos(t)
-		m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: cidX, State: stateRunning, Labels: labelsFor("removed", "runner-x")}}
+		m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: cidX, State: stateRunning, Labels: labelsFor("removed", runnerX)}}
 		if err := m.recover(context.Background()); err == nil || !strings.Contains(err.Error(), "no longer configured") {
 			t.Fatalf("recover = %v", err)
 		}
@@ -696,15 +719,18 @@ func TestMultiStartupRefusesRemovedScaleSetWithRunners(t *testing.T) {
 			t.Fatal("empty section of a removed scale set not dropped")
 		}
 	})
-	t.Run("runtime orphan blocks provisioning", func(t *testing.T) {
+	t.Run("runtime orphan holds global capacity", func(t *testing.T) {
 		m, _ := threeRepos(t)
-		m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: cidX, State: stateRunning, Labels: labelsFor("removed", "runner-x")}}
+		m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: cidX, State: stateRunning, Labels: labelsFor("removed", runnerX)}}
 		for _, c := range m.pools {
 			demand(c, 5)
 		}
 		m.tick(context.Background())
-		if got := physical(m); got[0]+got[1]+got[2] != 0 {
-			t.Fatalf("allocation = %v, want no provisioning while accounting is incomplete", got)
+		// The quarantined container counts against global capacity (4): the
+		// configured scale sets share the remaining 3; it claims none of
+		// them, so none of them is blocked.
+		if got := physical(m); got[0]+got[1]+got[2] != 3 {
+			t.Fatalf("allocation = %v, want 3 (global 4 minus the quarantined container)", got)
 		}
 		if m.ReadinessDetails()[ReadyScheduler] {
 			t.Fatal("scheduler readiness must drop")
@@ -723,9 +749,9 @@ func TestMultiIdentityChangeNeverTransfersOwnership(t *testing.T) {
 	m, fakes := threeRepos(t)
 	labels := labelsFor("repo-a", "runner-a")
 	labels["io.github-runner-autoscaler.github-url"] = "https://github.com/owner/elsewhere"
-	// The fake's Owns models only the local ID; the real view also checks
-	// the scope label. Model the real view's refusal here.
-	fakes[0].localID = "repo-a-scope-mismatch"
+	labels[docker.LabelScaleSet], labels[docker.LabelScaleSetName] = "7", testScaleSetName
+	// Production ownership rules: the scope label conflicts.
+	fakes[0].strict = &docker.Owner{LocalID: "repo-a", GitHubURL: m.pools[0].ss.Scope.Key(), Name: testScaleSetName}
 	m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: cidA, State: stateRunning, Labels: labels}}
 	if err := m.recover(context.Background()); err == nil || !strings.Contains(err.Error(), "never transfers ownership") {
 		t.Fatalf("recover = %v, want refusal for a re-identified container", err)
@@ -752,7 +778,7 @@ func TestMultiResolveRefusesReplacedRemoteScaleSet(t *testing.T) {
 	labels := labelsFor("repo-a", "runner-l")
 	labels["io.github-runner-autoscaler.scale-set-id"] = "3"
 	fakes[0].listResult = []container.Summary{{ID: "cid-l", State: stateRunning, Labels: labels}}
-	if err := c.resolve(context.Background(), &scaleset.RunnerScaleSet{ID: 8, Name: testScaleSetName}); err == nil || !strings.Contains(err.Error(), "labelled for remote scale set 3") {
+	if err := c.resolve(context.Background(), &scaleset.RunnerScaleSet{ID: 8, Name: testScaleSetName}); err == nil || !strings.Contains(err.Error(), `labelled for remote scale set "3"`) {
 		t.Fatalf("resolve = %v", err)
 	}
 	fakes[0].listResult = nil
@@ -788,7 +814,7 @@ func TestMultiLegacyMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 		useStore(c, store)
-		fake.listResult = []container.Summary{{ID: "cid-old", State: stateRunning, Labels: managedLabels("runner-old")}}
+		fake.listResult = []container.Summary{{ID: cidOld, State: stateRunning, Labels: managedLabels("runner-old")}}
 		reg := &fakeRegistry{def: absent}
 		c.SetRunnerRegistry(reg)
 		if err := c.mgr.recover(context.Background()); err != nil {
@@ -798,7 +824,7 @@ func TestMultiLegacyMigration(t *testing.T) {
 			t.Fatalf("active 1.x runner not preserved: %+v", r)
 		}
 		c.mgr.tick(context.Background())
-		if len(reg.deregs()) != 1 || reg.deregs()[0] != "runner-gone" {
+		if len(reg.deregs()) != 1 || reg.deregs()[0] != runnerGone {
 			t.Fatalf("pending 1.x deregistration not resumed: %v", reg.deregs())
 		}
 		reloaded, _ := state.Open(dir, testInstance)
@@ -833,7 +859,7 @@ func TestMultiLegacyMigration(t *testing.T) {
 
 	t.Run("legacy container without adopter fails closed", func(t *testing.T) {
 		m, _ := threeRepos(t)
-		m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: "cid-old", State: stateRunning, Labels: managedLabels("runner-old")}}
+		m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: cidOld, State: stateRunning, Labels: managedLabels("runner-old")}}
 		if err := m.recover(context.Background()); err == nil || !strings.Contains(err.Error(), "single-scale-set (1.x)") {
 			t.Fatalf("recover = %v", err)
 		}
@@ -851,7 +877,7 @@ func TestMultiCrossScaleSetDeregistrationUsesOwnClient(t *testing.T) {
 	b.SetRunnerRegistry(regB)
 	name, id := provisionOne(t, a, fakes[0])
 	fakes[0].listResult = []container.Summary{{ID: id, State: testStateExited, Labels: labelsFor("repo-a", name)}}
-	if err := a.reconcileDocker(ctx); err != nil {
+	if err := reconcileFromDocker(a, ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := regA.deregs(); len(got) != 1 || got[0] != name {

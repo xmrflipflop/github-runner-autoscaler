@@ -2,9 +2,11 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,10 +20,62 @@ type Owner struct {
 	LocalID string
 	// GitHubURL is the normalised registration scope (config.Scope.Key).
 	GitHubURL string
+	// Name is the configured remote scale set name. Containers must carry
+	// it (compared case-insensitively, like GitHub does).
+	Name string
 	// AdoptLegacy lets this scale set own legacy containers created by a
 	// 1.x controller, which carry no local ID or scope label.
 	AdoptLegacy bool
 }
+
+// Ownership classifies a container against one scale set's identity.
+type Ownership int
+
+const (
+	// NotOwned: the container does not claim this scale set (another
+	// instance, another local ID, unmanaged, or a legacy container while
+	// this scale set does not adopt legacy runners).
+	NotOwned Ownership = iota
+	// Owned: the complete ownership identity is present and verified:
+	// managed, instance, local ID, normalised scope, remote scale set ID
+	// and name, runner name (legacy containers: everything but local ID and
+	// scope, for the adopter only).
+	Owned
+	// Unverified: every label matches the local identity, but the remote
+	// scale set identity is not known yet (neither resolved from GitHub nor
+	// recorded in persistent state). The container is tracked and counted,
+	// but never removed until the remote identity is established.
+	Unverified
+	// Conflict: the container claims this scale set but a required label
+	// is missing or contradicts the identity (another scope, another remote
+	// scale set, another name, or a current-format container without a
+	// local ID). It is quarantined: counted, never adopted, never removed.
+	Conflict
+)
+
+func (o Ownership) String() string {
+	switch o {
+	case Owned:
+		return "owned"
+	case Unverified:
+		return "unverified"
+	case Conflict:
+		return "conflict"
+	default:
+		return "not-owned"
+	}
+}
+
+// ErrOwnershipUnverified is returned by Remove for a container whose remote
+// scale set identity is not established yet; the caller retries later.
+var ErrOwnershipUnverified = errors.New("container ownership is not verified yet (remote scale set identity unknown)")
+
+// ErrCreateRejected marks a container creation the daemon definitively
+// rejected (invalid request, missing image): no container was created. Any
+// other failure (timeout, cancellation, connection loss, server error) is
+// ambiguous: the daemon may still create the container after the client
+// gave up, so the caller must find it through its labels or hold capacity.
+var ErrCreateRejected = errors.New("container creation rejected by the daemon")
 
 // IsLegacy reports whether a container carries no local scale set ID, i.e.
 // was created by a single-scale-set 1.x controller.
@@ -40,6 +94,9 @@ type ScaleSetProvisioner struct {
 	mu           sync.Mutex
 	scaleSetID   int
 	scaleSetName string
+	// expectedID is the remote scale set ID recorded in persistent state,
+	// used to verify ownership before the remote scale set is resolved.
+	expectedID int
 }
 
 // ForScaleSet returns the provisioner view of one scale set.
@@ -59,36 +116,87 @@ func (s *ScaleSetProvisioner) SetScaleSetIdentity(id int, name string) {
 	s.scaleSetName = name
 }
 
+// SetExpectedScaleSetID records the remote scale set ID persisted by an
+// earlier run, so ownership can be verified at startup before the remote
+// scale set is resolved again.
+func (s *ScaleSetProvisioner) SetExpectedScaleSetID(id int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expectedID = id
+}
+
 func (s *ScaleSetProvisioner) remote() (int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.scaleSetID, s.scaleSetName
 }
 
-// Owns reports whether a container with these labels belongs to this scale
-// set: managed by this instance, carrying this scale set's local ID (or, for
-// the legacy adopter only, no local ID), no conflicting scope, and no
-// conflicting remote scale set ID once that is known.
+// knownID is the remote scale set ID ownership is verified against: the
+// resolved one, else the persisted one (0 = unknown).
+func (s *ScaleSetProvisioner) knownID() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.scaleSetID != 0 {
+		return s.scaleSetID
+	}
+	return s.expectedID
+}
+
+// Classify classifies a container with these labels against this scale
+// set's ownership identity (see Ownership). Missing labels are never
+// accepted because other labels match: a current-format container must
+// carry the complete identity, and a container without a local ID is only
+// a legacy (1.x) container if it also carries no scope label.
+func (s *ScaleSetProvisioner) Classify(labels map[string]string) Ownership {
+	return ClassifyLabels(labels, s.p.instance, s.owner, s.knownID())
+}
+
+// ClassifyLabels is Classify for an explicit instance, identity and known
+// remote scale set ID (0 = unknown).
+func ClassifyLabels(labels map[string]string, instance string, owner Owner, knownID int) Ownership {
+	if labels[LabelManaged] != "true" || labels[LabelInstance] != instance {
+		return NotOwned
+	}
+	local := labels[LabelLocalID]
+	switch {
+	case local != "" && local != owner.LocalID:
+		return NotOwned
+	case local == "" && !owner.AdoptLegacy:
+		return NotOwned
+	case local != "" && labels[LabelGitHubURL] != owner.GitHubURL:
+		// Missing scope, or a local ID re-bound to another scope: an
+		// identity change never transfers ownership.
+		return Conflict
+	case local == "" && labels[LabelGitHubURL] != "":
+		// A current-format container that lost its local ID is malformed,
+		// never a legacy container.
+		return Conflict
+	}
+	if labels[LabelRunner] == "" {
+		return Conflict
+	}
+	if name := labels[LabelScaleSetName]; name == "" || (owner.Name != "" && !strings.EqualFold(name, owner.Name)) {
+		return Conflict
+	}
+	id, err := strconv.Atoi(labels[LabelScaleSet])
+	if err != nil || id <= 0 {
+		return Conflict
+	}
+	if knownID == 0 {
+		return Unverified
+	}
+	if id != knownID {
+		return Conflict
+	}
+	return Owned
+}
+
+// Owns reports whether a container with these labels is attributed to this
+// scale set for tracking and capacity accounting: Owned or Unverified.
+// Destructive operations additionally require Owned (see Remove).
 func (s *ScaleSetProvisioner) Owns(labels map[string]string) bool {
-	if labels[LabelManaged] != "true" || labels[LabelInstance] != s.p.instance {
-		return false
-	}
-	if local := labels[LabelLocalID]; local != "" {
-		if local != s.owner.LocalID {
-			return false
-		}
-	} else if !s.owner.AdoptLegacy {
-		return false
-	}
-	if u := labels[LabelGitHubURL]; u != "" && u != s.owner.GitHubURL {
-		return false
-	}
-	if id, _ := s.remote(); id != 0 {
-		if l := labels[LabelScaleSet]; l != "" && l != strconv.Itoa(id) {
-			return false
-		}
-	}
-	return true
+	o := s.Classify(labels)
+	return o == Owned || o == Unverified
 }
 
 // EnsureImage delegates to the shared provisioner.
@@ -114,6 +222,16 @@ func (s *ScaleSetProvisioner) CreateRunner(ctx context.Context, runnerName, jitC
 	// so it is not retained for the whole process lifetime.
 	p.registry.AddTransient(jitConfig)
 
+	id, name := s.remote()
+	if id == 0 {
+		// A container without the remote identity could never be verified
+		// (Classify would quarantine it): refuse before creating anything.
+		return "", fmt.Errorf("refusing to create runner container %q: %w: the remote scale set is not resolved", runnerName, ErrCreateRejected)
+	}
+	if name == "" {
+		name = s.owner.Name
+	}
+
 	env := []string{
 		"RUNNER_MANUALLY_TRAP_SIG=1",
 		"ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1",
@@ -128,10 +246,7 @@ func (s *ScaleSetProvisioner) CreateRunner(ctx context.Context, runnerName, jitC
 		LabelLocalID:   s.owner.LocalID,
 		LabelGitHubURL: s.owner.GitHubURL,
 		LabelRunner:    runnerName,
-	}
-	id, name := s.remote()
-	if id != 0 {
-		labels[LabelScaleSet] = strconv.Itoa(id)
+		LabelScaleSet:  strconv.Itoa(id),
 	}
 	if name != "" {
 		labels[LabelScaleSetName] = name
@@ -151,6 +266,11 @@ func (s *ScaleSetProvisioner) CreateRunner(ctx context.Context, runnerName, jitC
 		p.runnerHostConfig(), nil, nil, runnerName,
 	)
 	if err != nil {
+		if errdefs.IsInvalidArgument(err) || errdefs.IsNotFound(err) {
+			// The daemon answered with a definitive rejection; container
+			// creation rolls back on such errors, so nothing exists.
+			return "", fmt.Errorf("failed to create runner container %q: %w: %w", runnerName, ErrCreateRejected, p.registry.RedactError(err))
+		}
 		return "", fmt.Errorf("failed to create runner container %q: %w", runnerName, p.registry.RedactError(err))
 	}
 
@@ -180,9 +300,16 @@ func (s *ScaleSetProvisioner) Remove(ctx context.Context, containerID string) er
 		}
 		return p.registry.RedactError(err)
 	}
-	if insp.Config == nil || !s.Owns(insp.Config.Labels) {
-		return fmt.Errorf("refusing to remove container %s: it is not owned by scale set %q of instance %q",
-			shortID(containerID), s.owner.LocalID, p.instance)
+	if insp.Config == nil {
+		return fmt.Errorf("refusing to remove container %s: it carries no ownership labels", shortID(containerID))
+	}
+	switch o := s.Classify(insp.Config.Labels); o {
+	case Owned:
+	case Unverified:
+		return fmt.Errorf("refusing to remove container %s: %w", shortID(containerID), ErrOwnershipUnverified)
+	default:
+		return fmt.Errorf("refusing to remove container %s: it is not owned by scale set %q of instance %q (%s)",
+			shortID(containerID), s.owner.LocalID, p.instance, o)
 	}
 
 	timeout := 10

@@ -150,6 +150,7 @@ func cmdRun(args []string) int {
 		view := provisioner.ForScaleSet(docker.Owner{
 			LocalID:     ss.ID,
 			GitHubURL:   ss.Scope.Key(),
+			Name:        ss.Name,
 			AdoptLegacy: ss.AdoptLegacyRunners,
 		})
 		deps.ScaleSets = append(deps.ScaleSets, controller.ScaleSetDeps{Config: ss, GitHub: client, Provisioner: view})
