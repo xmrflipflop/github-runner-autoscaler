@@ -134,3 +134,21 @@ func TestEndedSessionDemandInvalidatedAtOnce(t *testing.T) {
 		t.Fatal("ended session's demand used")
 	}
 }
+
+// TestWarmPoolReplacedWhileSessionPolls mirrors live E2E
+// TestStaleRunnerRecovery: a single scale set with min_idle_runners 1 whose
+// idle session advertises the free slot in an outstanding poll must still
+// provision its warm runner (its own poll commitment must not block it).
+func TestWarmPoolReplacedWhileSessionPolls(t *testing.T) {
+	c, fake := testController(t)
+	c.ss.MinIdleRunners = 1
+	fake.live = true
+	c.setSession(newFakeSession(nil))
+	demand(c, 0)
+	c.setAdvertised(1)
+	c.beginPoll() // the idle long poll holds the free share
+	c.mgr.tick(context.Background())
+	if fake.createdCount() != 1 {
+		t.Fatalf("created %d warm runners while the session polls, want 1", fake.createdCount())
+	}
+}

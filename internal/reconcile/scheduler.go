@@ -285,21 +285,53 @@ func ScheduleRotating(pools []PoolState, lim GlobalLimits, cursor, probeCursor i
 	}
 
 	// 2. Warm pools, from capacity not reserved for remaining job demand
-	// nor committed to outstanding long polls (GitHub may still assign jobs
-	// against those, and they must find capacity).
+	// nor committed to OTHER scale sets' outstanding long polls (GitHub may
+	// still assign jobs against those, and they must find capacity). A
+	// scale set's own poll commitment does not block its own warm runner:
+	// that runner serves exactly the job its poll may receive, so granting
+	// it turns the commitment into a runner instead of adding to it.
 	reserved := 0
+	slack := make([]int, n)
 	for i, p := range pools {
 		if p.Eligible {
 			reserved += remaining[i]
 		}
 		if p.Polling {
 			served := minInt(p.cap(), maxInt(p.Serving, 0)+plan.JobGrants[i])
-			reserved += maxInt(p.Polled-served-remaining[i], 0)
+			slack[i] = maxInt(p.Polled-served-remaining[i], 0)
 		}
 	}
+	totalSlack := 0
+	for _, x := range slack {
+		totalSlack += x
+	}
+	shared := free - granted - reserved - totalSlack // capacity committed to nobody
 	if free-granted-reserved > 0 {
 		warm := append([]int(nil), warmGap...)
-		roundRobin(warm, free-reserved, false)
+		for {
+			progress := false
+			for k := 0; k < n; k++ {
+				i := (cursor + k) % n
+				if !pools[i].Eligible || warm[i] <= 0 || poolConc(i) <= 0 || concFree-granted <= 0 || free-granted-reserved <= 0 {
+					continue
+				}
+				switch {
+				case slack[i] > 0:
+					slack[i]--
+				case shared > 0:
+					shared--
+				default:
+					continue
+				}
+				warm[i]--
+				plan.Grants[i]++
+				granted++
+				progress = true
+			}
+			if !progress {
+				break
+			}
+		}
 	}
 
 	// 3. Demand accounting and warm-pool yielding.

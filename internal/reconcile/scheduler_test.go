@@ -395,3 +395,27 @@ func TestScheduleRoundRobinRotates(t *testing.T) {
 		t.Fatalf("grants per scale set over 30 passes = %v, want 10 each", counts)
 	}
 }
+
+// TestScheduleOwnPollDoesNotBlockOwnWarmPool: a scale set's own outstanding
+// poll (advertising the free slot) must not block its own warm-pool runner
+// (live E2E TestStaleRunnerRecovery deadlocked: desired 1, physical 0,
+// polled 1, never granted), while another scale set's poll commitment still
+// reserves capacity against warm pools.
+func TestScheduleOwnPollDoesNotBlockOwnWarmPool(t *testing.T) {
+	p := pool("only", 2, 0)
+	p.MinIdleRunners = 1
+	p.Polling, p.Polled = true, 2 // its idle poll advertises both free slots
+	plan := Schedule([]PoolState{p}, probeLimits(2, 2), 0)
+	if plan.Grants[0] != 1 {
+		t.Fatalf("grants = %v, want the warm runner despite its own outstanding poll", plan.Grants)
+	}
+
+	other := pool("other", 2, 0)
+	other.Polling, other.Polled = true, 1 // holds the only free slot
+	warm := pool("warm", 2, 0)
+	warm.MinIdleRunners = 1
+	plan = Schedule([]PoolState{other, warm}, probeLimits(1, 1), 0)
+	if plan.Grants[1] != 0 {
+		t.Fatalf("grants = %v, want the slot committed to the other scale set's poll kept", plan.Grants)
+	}
+}
