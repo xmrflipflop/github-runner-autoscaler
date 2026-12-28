@@ -90,6 +90,10 @@ type Manager struct {
 	// slow scope cannot monopolise the shared loop.
 	githubPassBudget time.Duration
 
+	// admission serialises poll commitments with the scheduler's
+	// advertisement updates (see admissionCoordinator).
+	admission admissionCoordinator
+
 	// Owned by the event loop.
 	cursor      int
 	probeCursor int
@@ -717,6 +721,7 @@ func (m *Manager) poolState(c *Controller) reconcile.PoolState {
 	c.mu.Lock()
 	resolved := c.scaleSetID != 0
 	sessionDown := c.sessionDown
+	advertised := c.advertised
 	c.mu.Unlock()
 	polling, polled, polls := c.pollState()
 	shutdown := m.ShutdownRequested()
@@ -741,6 +746,7 @@ func (m *Manager) poolState(c *Controller) reconcile.PoolState {
 		Advertisable:  advertisable,
 		Polling:       polling,
 		Polled:        polled,
+		Advertised:    advertised,
 		ProbeEligible: advertisable && stats != nil && !backingOff,
 		ProbeHeld:     m.leases.Held(c.ss.ID, polls, time.Now().UnixNano(), int64(probeLeaseMax)),
 	}
@@ -789,6 +795,13 @@ func (m *Manager) poolStates() []reconcile.PoolState {
 // physical) before the next decision, so concurrent listener messages can
 // never reserve the same capacity twice. Global and per-scale-set limits
 // are decided in the same pure computation from the same snapshot.
+//
+// Job admission is atomic as well: listeners issue long polls concurrently
+// with the loop, so the advertisement step (snapshot of poll commitments,
+// plan, update of every scale set's advertisement) runs under the
+// admission coordinator, which every poll commitment change also takes;
+// warm-pool grants treat standing advertisements as committed because they
+// are provisioned outside it.
 //
 // Before granting anything, a pass that did not take a Docker inventory
 // itself refreshes global accounting from a fresh one; if that fails,
@@ -868,8 +881,16 @@ func (m *Manager) schedule(ctx context.Context) error {
 	}
 
 	// Advertise from the state after this pass (grants that failed are not
-	// counted).
+	// counted). Snapshot, plan and update are one atomic step with respect
+	// to every poll commitment change (admissionCoordinator): no listener
+	// can start a poll with an advertisement this step replaces, so the
+	// capacity it moves between scale sets is never committed twice. Only
+	// in-memory work happens while the coordinator is held.
+	m.admission.lock()
 	states = m.poolStates()
+	if m.admission.planned != nil {
+		m.admission.planned()
+	}
 	adv := reconcile.AdvertiseRotating(states, m.limits(), m.cursor, m.probeCursor)
 	m.probeCursor = adv.ProbeCursor
 	ids := make([]string, len(m.pools))
@@ -877,9 +898,10 @@ func (m *Manager) schedule(ctx context.Context) error {
 	for i, c := range m.pools {
 		ids[i] = c.ss.ID
 		_, _, polls[i] = c.pollState()
-		c.setAdvertised(adv.Advertise[i])
+		c.setAdvertisedLocked(adv.Advertise[i])
 	}
 	m.leases.Update(ids, adv.Probes, polls, time.Now().UnixNano())
+	m.admission.unlock()
 	if adv.Admission.Excess > 0 {
 		m.logger.Warn("job admission commitments exceed free capacity plus the probe budget (capacity was consumed after a long poll was issued, or the limit was reduced); nothing new is admitted until outstanding polls return",
 			slog.Int("committed", adv.Admission.Committed),

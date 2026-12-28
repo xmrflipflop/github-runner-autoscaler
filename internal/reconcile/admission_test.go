@@ -81,7 +81,7 @@ func (s *admissionSim) states() []PoolState {
 			Physical: phys, Serving: phys,
 			Assigned: phys + len(p.unserved), DemandKnown: !p.unhealthy,
 			Eligible: !p.unhealthy, Advertisable: !p.unhealthy, ProbeEligible: !p.unhealthy,
-			Polling: p.polling, Polled: p.polled,
+			Polling: p.polling, Polled: p.polled, Advertised: p.adv,
 			Waiting:   s.waitingSignal && p.queued > 0,
 			ProbeHeld: s.leases.Held(p.id, p.polls, int64(s.step), 1<<62),
 		}

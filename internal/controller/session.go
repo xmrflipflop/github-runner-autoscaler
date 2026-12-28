@@ -211,7 +211,10 @@ func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 // initial statistics were processed by the event loop. Physical runner
 // accounting and provisioning records are untouched. The session is
 // reported healthy only once those initial statistics were processed.
+// The outstanding poll commitment ends (through the admission coordinator).
 func (c *Controller) setSession(s listener.Client) uint64 {
+	c.mgr.admission.lock()
+	defer c.mgr.admission.unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.session = s
@@ -236,6 +239,8 @@ func (c *Controller) setSession(s listener.Client) uint64 {
 // cached demand is invalidated (no new scheduling decision may use it);
 // existing runners and reservations are preserved.
 func (c *Controller) markSessionDown(err error) {
+	c.mgr.admission.lock()
+	defer c.mgr.admission.unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sessionDown = true
@@ -250,9 +255,14 @@ func (c *Controller) markSessionDown(err error) {
 
 // beginPoll is called when a long poll is issued: it returns the capacity
 // to advertise (the scheduler's latest decision) and records it as the
-// outstanding poll's commitment, atomically, so the scheduler never misses
-// a poll that is being issued with an older advertisement.
+// outstanding poll's commitment. Both happen under the admission
+// coordinator, so a poll never starts between a scheduling pass's snapshot
+// and its advertisement update: it either is in the snapshot (and its
+// capacity stays committed) or carries the new advertisement. The long
+// poll itself runs after the coordinator was released.
 func (c *Controller) beginPoll() int {
+	c.mgr.admission.lock()
+	defer c.mgr.admission.unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.polling = true
@@ -263,6 +273,8 @@ func (c *Controller) beginPoll() int {
 // endPoll records that the outstanding long poll returned without a
 // message: its commitment ends.
 func (c *Controller) endPoll() {
+	c.mgr.admission.lock()
+	defer c.mgr.admission.unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.polling {
@@ -277,6 +289,8 @@ func (c *Controller) endPoll() {
 // statistics then account the jobs GitHub assigned against it); until then
 // another scale set's pass must not reuse that capacity.
 func (c *Controller) pollDelivered() {
+	c.mgr.admission.lock()
+	defer c.mgr.admission.unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.polling {
@@ -286,8 +300,8 @@ func (c *Controller) pollDelivered() {
 	c.polls++
 }
 
-// messageProcessed ends the commitment of a delivered poll. Callers hold
-// c.mu.
+// messageProcessedLocked ends the commitment of a delivered poll. Callers
+// hold the admission coordinator and c.mu.
 func (c *Controller) messageProcessedLocked() {
 	if c.delivering {
 		c.delivering = false
@@ -322,9 +336,19 @@ func (c *Controller) setAdvertiser(a interface{ SetMaxRunners(int) }) {
 }
 
 // setAdvertised records the capacity this scale set's session advertises
-// and applies it to the running listener (listener.SetMaxRunners is safe to
-// call while the listener runs; it takes effect on the next poll).
+// (outside a scheduling pass; see setAdvertisedLocked).
 func (c *Controller) setAdvertised(n int) {
+	c.mgr.admission.lock()
+	defer c.mgr.admission.unlock()
+	c.setAdvertisedLocked(n)
+}
+
+// setAdvertisedLocked records the capacity this scale set's session
+// advertises and applies it to the running listener (listener.SetMaxRunners
+// is a lock-free atomic store, safe while the listener runs; it is only
+// informational, observedSession sends the recorded value). The caller
+// holds the admission coordinator.
+func (c *Controller) setAdvertisedLocked(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.advertised = n

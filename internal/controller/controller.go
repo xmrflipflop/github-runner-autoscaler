@@ -332,8 +332,9 @@ func (c *Controller) recordSessionPoll(err error) {
 // It also makes the advertised capacity of every poll a fresh admission
 // decision: the capacity sent (X-ScaleSetMaxCapacity) is the scheduler's
 // latest advertisement, read and recorded as the outstanding poll's
-// commitment atomically (beginPoll), instead of the value the listener
-// loaded earlier.
+// commitment atomically with every scheduling pass (beginPoll, under the
+// admission coordinator), instead of the value the listener loaded
+// earlier.
 type observedSession struct {
 	listener.Client
 	ctrl *Controller
@@ -729,6 +730,8 @@ func (c *Controller) handleMessageGen(ctx context.Context, gen uint64, msg *scal
 	}
 	c.startPass()
 
+	// Ending the delivered poll's commitment is an admission change.
+	c.mgr.admission.lock()
 	c.mu.Lock()
 	current := gen == c.sessionGen
 	if current {
@@ -746,6 +749,7 @@ func (c *Controller) handleMessageGen(ctx context.Context, gen uint64, msg *scal
 	stats := c.lastStats
 	allowance := max(c.lastPolled, c.advertised)
 	c.mu.Unlock()
+	c.mgr.admission.unlock()
 	if !current && msg != nil && msg.Statistics != nil {
 		c.logger.Info("ignoring statistics of a superseded message session")
 	}

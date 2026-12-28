@@ -46,6 +46,14 @@ type PoolState struct {
 	// advertisement (listener.SetMaxRunners only affects the next poll).
 	Polling bool
 	Polled  int
+	// Advertised is the scale set's standing advertisement: the capacity
+	// its next long poll carries until a scheduling pass replaces it. The
+	// replacement is atomic with poll creation (the controller's admission
+	// coordinator), but grants are provisioned with network calls in
+	// between, while a poll may start with the standing value at any
+	// moment. Warm-pool grants therefore treat it as committed, like an
+	// outstanding poll.
+	Advertised int
 	// Waiting reports that GitHub's statistics show jobs matching the scale
 	// set that are not assigned to it yet (TotalAvailableJobs > 0). It only
 	// orders demand discovery (free shares and probes); it never creates a
@@ -285,21 +293,25 @@ func ScheduleRotating(pools []PoolState, lim GlobalLimits, cursor, probeCursor i
 	}
 
 	// 2. Warm pools, from capacity not reserved for remaining job demand
-	// nor committed to OTHER scale sets' outstanding long polls (GitHub may
-	// still assign jobs against those, and they must find capacity). A
-	// scale set's own poll commitment does not block its own warm runner:
-	// that runner serves exactly the job its poll may receive, so granting
-	// it turns the commitment into a runner instead of adding to it.
+	// nor committed to OTHER scale sets' admission: their outstanding long
+	// polls and their standing advertisements, which a poll may carry
+	// before this pass replaces them (GitHub may assign jobs against both,
+	// and those jobs must find capacity). A scale set's own commitment does
+	// not block its own warm runner: that runner serves exactly the job its
+	// poll may receive, so granting it turns the commitment into a runner
+	// instead of adding to it.
 	reserved := 0
 	slack := make([]int, n)
 	for i, p := range pools {
 		if p.Eligible {
 			reserved += remaining[i]
 		}
+		commit := maxInt(p.Advertised, 0)
 		if p.Polling {
-			served := minInt(p.cap(), maxInt(p.Serving, 0)+plan.JobGrants[i])
-			slack[i] = maxInt(p.Polled-served-remaining[i], 0)
+			commit = maxInt(commit, p.Polled)
 		}
+		served := minInt(p.cap(), maxInt(p.Serving, 0)+plan.JobGrants[i])
+		slack[i] = maxInt(commit-served-remaining[i], 0)
 	}
 	totalSlack := 0
 	for _, x := range slack {
