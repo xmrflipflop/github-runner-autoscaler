@@ -117,6 +117,7 @@ type runRef struct {
 // runningController is one in-process controller instance.
 type runningController struct {
 	mgr     *controller.Manager
+	metrics *telemetry.Metrics
 	ctrl    *controller.Controller // primary scale set
 	store   *state.Store
 	prov    *docker.Provisioner
@@ -292,7 +293,7 @@ func (h *harness) startController() *runningController {
 			release()
 			t.Fatalf("GitHub client for scale set %q: %v", ss.ID, err)
 		}
-		view := prov.ForScaleSet(docker.Owner{LocalID: ss.ID, GitHubURL: ss.Scope.Key(), AdoptLegacy: ss.AdoptLegacyRunners})
+		view := prov.ForScaleSet(docker.Owner{LocalID: ss.ID, GitHubURL: ss.Scope.Key(), Name: ss.Name, AdoptLegacy: ss.AdoptLegacyRunners})
 		deps.ScaleSets = append(deps.ScaleSets, controller.ScaleSetDeps{Config: ss, GitHub: client, Provisioner: view})
 	}
 	mgr, err := controller.NewManager(deps)
@@ -305,6 +306,7 @@ func (h *harness) startController() *runningController {
 	runCtx, cancel := context.WithCancel(context.Background())
 	rc := &runningController{
 		mgr:     mgr,
+		metrics: deps.Metrics,
 		ctrl:    primary,
 		store:   store,
 		prov:    prov,
@@ -887,18 +889,31 @@ type testLogWriter struct {
 	t      *testing.T
 	mu     sync.Mutex
 	closed bool
+	// cancelledAssignments counts job completions GitHub reported as
+	// cancelled (an assignment that timed out and was requeued, or a
+	// cancelled run).
+	cancelledAssignments int
 }
 
 func (w *testLogWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	line := strings.TrimRight(string(p), "\n")
+	if strings.Contains(line, `"msg":"job completed"`) && strings.Contains(line, `"result":"canceled"`) {
+		w.cancelledAssignments++
+	}
 	if w.closed {
 		fmt.Fprintln(os.Stderr, "[controller, after test]", line)
 	} else {
 		w.t.Log("[controller]", line)
 	}
 	return len(p), nil
+}
+
+func (w *testLogWriter) cancelled() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cancelledAssignments
 }
 
 func (w *testLogWriter) close() {

@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/xmrflipflop/github-runner-autoscaler/internal/config"
 )
 
 // Environment contract of the E2E suite. The package documentation in
@@ -31,6 +33,12 @@ const (
 	// two scale sets in the first repository and reports cross-repository
 	// validation as not executed.
 	envSecondGitHubURL = "E2E_SECOND_GITHUB_URL"
+	// envRequireCrossRepo makes cross-repository validation mandatory:
+	// E2E_SECOND_GITHUB_URL must name a distinct repository, and the
+	// multi-scale-set tests fail (never skip or downgrade to one
+	// repository) unless jobs executed in both repositories. Release
+	// qualification runs with it set.
+	envRequireCrossRepo = "E2E_REQUIRE_CROSS_REPOSITORY"
 
 	defaultWorkflowFile = "e2e-job.yaml"
 	defaultWorkflowRef  = "main"
@@ -70,6 +78,9 @@ type e2eSettings struct {
 	SecondGitHubURL string
 	SecondOwner     string
 	SecondRepo      string
+	// RequireCrossRepo (envRequireCrossRepo) makes the second repository
+	// and executed jobs in both repositories mandatory.
+	RequireCrossRepo bool
 }
 
 var (
@@ -161,6 +172,25 @@ func evaluateEnv(lookup func(string) (string, bool), environ []string) (e2eSetti
 			s.SecondOwner, s.SecondRepo = owner, repo
 		}
 	}
+	if raw := get(envRequireCrossRepo); raw != "" {
+		req, err := strconv.ParseBool(raw)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s=%q is not a boolean", envRequireCrossRepo, raw))
+		}
+		s.RequireCrossRepo = req
+	}
+	if s.RequireCrossRepo {
+		switch {
+		case s.SecondGitHubURL == "":
+			problems = append(problems, fmt.Sprintf("%s=true requires %s: URL of a SECOND dedicated test repository on the same host, covered by the same GitHub App installation and token", envRequireCrossRepo, envSecondGitHubURL))
+		case s.SecondOwner == "":
+			// already reported above (invalid, other host or same repository)
+		default:
+			if a, b := normalisedScope(s.GitHubURL), normalisedScope(s.SecondGitHubURL); a == "" || a == b {
+				problems = append(problems, fmt.Sprintf("%s and %s must name distinct repositories after normalisation (%q, %q)", envGitHubURL, envSecondGitHubURL, a, b))
+			}
+		}
+	}
 	if s.AppInstallationID != "" {
 		if id, err := strconv.ParseInt(s.AppInstallationID, 10, 64); err != nil || id <= 0 {
 			problems = append(problems, fmt.Sprintf("%s=%q must be a positive integer", envAppInstallationID, s.AppInstallationID))
@@ -176,6 +206,17 @@ func evaluateEnv(lookup func(string) (string, bool), environ []string) (e2eSetti
 		problems = append(problems, fmt.Sprintf("%s=%q must be a branch or tag name", envWorkflowRef, s.WorkflowRef))
 	}
 	return s, true, problems
+}
+
+// normalisedScope returns the controller's normalised registration scope
+// key of a repository URL ("" when invalid), the same normalisation that
+// decides whether two scale sets share a remote identity.
+func normalisedScope(raw string) string {
+	scope, err := config.ParseScope(raw)
+	if err != nil {
+		return ""
+	}
+	return scope.Key()
 }
 
 // parseRepoURL extracts owner and repository from a repository URL and

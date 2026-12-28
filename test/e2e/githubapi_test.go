@@ -72,12 +72,15 @@ type workflowRun struct {
 
 // workflowJob is the subset of the workflow job object the suite uses.
 type workflowJob struct {
-	ID         int64    `json:"id"`
-	Name       string   `json:"name"`
-	Status     string   `json:"status"`
-	Conclusion string   `json:"conclusion"`
-	RunnerName string   `json:"runner_name"`
-	Labels     []string `json:"labels"`
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Status      string    `json:"status"`
+	Conclusion  string    `json:"conclusion"`
+	RunnerName  string    `json:"runner_name"`
+	Labels      []string  `json:"labels"`
+	CreatedAt   time.Time `json:"created_at"`
+	StartedAt   time.Time `json:"started_at"`
+	CompletedAt time.Time `json:"completed_at"`
 }
 
 // errRunNotCancellable is returned by cancelRun when GitHub reports the run

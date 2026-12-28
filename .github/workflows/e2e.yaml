@@ -21,14 +21,17 @@ name: E2E tests
 #     E2E_RUNNER_IMAGE                ghcr.io/actions/actions-runner@sha256:...
 #     E2E_WORKFLOW_FILE               optional, default e2e-job.yaml
 #     E2E_WORKFLOW_REF                optional, default main
-#     E2E_SECOND_GITHUB_URL           optional second TEST repository on the
-#                                     same host, covered by the same App
+#     E2E_SECOND_GITHUB_URL           second TEST repository on the same
+#                                     host, covered by the same App
 #                                     installation and E2E_GITHUB_TOKEN. The
-#                                     multi-scale-set test then places its
-#                                     second scale set there; without it,
+#                                     multi-scale-set tests place their second
+#                                     scale set there. REQUIRED unless the run
+#                                     is dispatched with
+#                                     require_cross_repository=false (a
+#                                     development run: both scale sets then
+#                                     live in E2E_GITHUB_URL and
 #                                     cross-repository validation is reported
-#                                     NOT EXECUTED and both scale sets live in
-#                                     E2E_GITHUB_URL.
+#                                     NOT EXECUTED).
 #
 # The test repositories must contain examples/workflows/e2e-job.yaml as
 # .github/workflows/<E2E_WORKFLOW_FILE> on <E2E_WORKFLOW_REF>.
@@ -39,9 +42,18 @@ name: E2E tests
 #
 # E2E_REQUIRED=true: every missing prerequisite fails the suite; the summary
 # step additionally fails when any test skipped or no test executed.
+# E2E_REQUIRE_CROSS_REPOSITORY=true (default): E2E_SECOND_GITHUB_URL must be
+# a distinct repository and jobs must execute in both repositories; the
+# summary records the CROSS-REPOSITORY VALIDATION markers and fails without
+# an EXECUTED one. v1.1.0+ release qualification requires such a run.
 
 on:
   workflow_dispatch:
+    inputs:
+      require_cross_repository:
+        description: "Require live cross-repository validation (release qualification). false = development run in one repository."
+        type: boolean
+        default: true
   # Uncomment to collect evidence periodically once the test installation
   # is configured:
   # schedule:
@@ -177,6 +189,8 @@ jobs:
           E2E_WORKFLOW_FILE: ${{ vars.E2E_WORKFLOW_FILE }}
           E2E_WORKFLOW_REF: ${{ vars.E2E_WORKFLOW_REF }}
           E2E_SECOND_GITHUB_URL: ${{ vars.E2E_SECOND_GITHUB_URL }}
+          # Fail closed: only an explicit false relaxes it.
+          E2E_REQUIRE_CROSS_REPOSITORY: ${{ format('{0}', inputs.require_cross_repository) != 'false' }}
           E2E_GITHUB_APP_CLIENT_ID: ${{ secrets.E2E_GITHUB_APP_CLIENT_ID }}
           E2E_GITHUB_APP_INSTALLATION_ID: ${{ secrets.E2E_GITHUB_APP_INSTALLATION_ID }}
           E2E_GITHUB_TOKEN: ${{ secrets.E2E_GITHUB_TOKEN }}
@@ -194,6 +208,7 @@ jobs:
             -e E2E_DOCKER_HOST=unix:///run/ci-docker/docker.sock \
             -e E2E_GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/e2e-app.pem \
             -e E2E_GITHUB_URL -e E2E_RUNNER_IMAGE -e E2E_WORKFLOW_FILE -e E2E_WORKFLOW_REF -e E2E_SECOND_GITHUB_URL \
+            -e E2E_REQUIRE_CROSS_REPOSITORY \
             -e E2E_GITHUB_APP_CLIENT_ID -e E2E_GITHUB_APP_INSTALLATION_ID -e E2E_GITHUB_TOKEN \
             -e HOME=/tmp -e GOCACHE=/tmp/go-cache -e GOMODCACHE=/tmp/go-mod \
             -e GOFLAGS=-mod=readonly -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
@@ -219,6 +234,7 @@ jobs:
         if: always() && steps.suite.outcome == 'success'
         env:
           EXIT_CODE: ${{ steps.suite.outputs.exit_code }}
+          REQUIRE_CROSS: ${{ format('{0}', inputs.require_cross_repository) != 'false' }}
         run: |
           f="$RUNNER_TEMP/e2e.json"
           # Count top-level and subtests by final action.
@@ -236,8 +252,19 @@ jobs:
             echo
             echo "Checks that could not run are reported as failures with \`NOT EXECUTED: <reason>\`:"
             jq -r -s '.[] | select(.Action == "output" and (.Output | test("NOT EXECUTED"))) | "- `\(.Test)`: \(.Output | gsub("^\\s+|\\s+$"; ""))"' "$f" || true
+            echo
+            echo "### Cross-repository validation (required: $REQUIRE_CROSS)"
+            jq -r -s '.[] | select(.Action == "output" and (.Output | test("CROSS-REPOSITORY VALIDATION"))) | "- \(.Output | sub("^.*CROSS-REPOSITORY"; "CROSS-REPOSITORY") | gsub("\\s+$"; ""))"' "$f" || true
+            echo
+            echo "### Admission under saturation"
+            jq -r -s '.[] | select(.Action == "output" and (.Output | test("SATURATION RESULT"))) | "- \(.Output | sub("^.*SATURATION RESULT"; "SATURATION RESULT") | gsub("\\s+$"; ""))"' "$f" || true
           } >> "$GITHUB_STEP_SUMMARY"
           rc=0
+          executed="$(jq -s '[.[] | select(.Action == "output" and (.Output | test("CROSS-REPOSITORY VALIDATION: EXECUTED")))] | length' "$f")"
+          if [ "$REQUIRE_CROSS" = "true" ] && [ "$executed" -eq 0 ]; then
+            echo "::error::cross-repository validation is required but no test executed jobs in both repositories"
+            rc=1
+          fi
           if [ "$EXIT_CODE" != "0" ]; then
             echo "::error::go test exited with status $EXIT_CODE"
             rc=1

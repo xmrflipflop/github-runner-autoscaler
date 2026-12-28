@@ -72,7 +72,11 @@ func testEnv(t *testing.T) (*config.Config, string) {
 }
 
 // integrationOwner is the scale set identity of the single-scale-set tests.
-var integrationOwner = docker.Owner{LocalID: "integration", GitHubURL: "https://github.com/integration/test"}
+var integrationOwner = docker.Owner{LocalID: "integration", GitHubURL: "https://github.com/integration/test", Name: "docker-ci"}
+
+// integrationRemoteID is the remote scale set identity of integrationOwner;
+// containers are only created with a resolved identity.
+const integrationRemoteID = 1
 
 // newDaemon connects the shared provisioner to the daemon under test.
 func newDaemon(t *testing.T, cfg *config.Config) *docker.Provisioner {
@@ -94,7 +98,9 @@ func newDaemon(t *testing.T, cfg *config.Config) *docker.Provisioner {
 // tests.
 func newProvisioner(t *testing.T, cfg *config.Config) *docker.ScaleSetProvisioner {
 	t.Helper()
-	return newDaemon(t, cfg).ForScaleSet(integrationOwner)
+	v := newDaemon(t, cfg).ForScaleSet(integrationOwner)
+	v.SetScaleSetIdentity(integrationRemoteID, integrationOwner.Name)
+	return v
 }
 
 func TestContainerCreationAndRemoval(t *testing.T) {
@@ -266,6 +272,7 @@ func TestStrictModeResourceLimits(t *testing.T) {
 	t.Log("RESULT: daemon enforces per-runner limits; strict mode verified them inside the probe container")
 
 	v := p.ForScaleSet(integrationOwner)
+	v.SetScaleSetIdentity(integrationRemoteID, integrationOwner.Name)
 	id, err := v.CreateRunner(ctx, "integration-runner-strict", "jit", "job-strict")
 	if err != nil {
 		t.Fatalf("CreateRunner: %v", err)
