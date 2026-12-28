@@ -22,12 +22,7 @@ func validEnv(t *testing.T) Env {
 	t.Helper()
 	dir := t.TempDir()
 	keyPath := filepath.Join(dir, "github-app.pem")
-	// A real PKCS8 ED25519 private key so PEM validation passes.
-	pemData := []byte(`-----BEGIN PRIVATE KEY-----
-MC4CAQAwBQYDK2VwBCIEIBtFesZ2NhWFDPd2Kg74YW2XKNcGWncwLqH+IPbStiCH
------END PRIVATE KEY-----
-`)
-	if err := os.WriteFile(keyPath, pemData, 0o600); err != nil {
+	if err := os.WriteFile(keyPath, testKeyPEM(t), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return Env{
