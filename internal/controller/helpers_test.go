@@ -40,4 +40,5 @@ const (
 	cidOld     = "cid-old"
 	runnerGone = "runner-gone"
 	runnerX    = "runner-x"
+	cidBad     = "cid-bad"
 )

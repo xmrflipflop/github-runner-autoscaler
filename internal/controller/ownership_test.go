@@ -220,7 +220,7 @@ func TestLegacyAdoptionRequiresMatchingIdentity(t *testing.T) {
 		m, fakes := strictManager(t, testConfig(2, 2), testScaleSet(config.LegacyScaleSetID, 2))
 		l := legacy()
 		l[docker.LabelGitHubURL] = m.pools[0].ss.Scope.Key() // scope label but no local ID
-		fakes[0].listResult = []container.Summary{{ID: "cid-bad", State: stateRunning, Labels: l}}
+		fakes[0].listResult = []container.Summary{{ID: cidBad, State: stateRunning, Labels: l}}
 		if err := m.recover(context.Background()); err == nil {
 			t.Fatal("malformed container adopted as legacy")
 		}
@@ -239,7 +239,7 @@ func TestRuntimeQuarantineRetainsCapacity(t *testing.T) {
 	}
 	a, b := m.pools[0], m.pools[1]
 	bad := without(fullLabels(a, "runner-bad", 1), docker.LabelGitHubURL)
-	m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: "cid-bad", State: testStateExited, Labels: bad}}
+	m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: cidBad, State: testStateExited, Labels: bad}}
 	demand(a, 2)
 	demand(b, 3)
 	m.tick(context.Background())

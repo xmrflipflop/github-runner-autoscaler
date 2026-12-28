@@ -72,7 +72,7 @@ func TestQuarantinedScaleSetAdmitsNothing(t *testing.T) {
 	}
 	a := m.pools[0]
 	bad := without(fullLabels(a, "runner-bad", 1), docker.LabelGitHubURL)
-	m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: "cid-bad", State: stateRunning, Labels: bad}}
+	m.daemon.(*fakeDaemon).extra = []container.Summary{{ID: cidBad, State: stateRunning, Labels: bad}}
 	demand(a, 0)
 	demand(m.pools[1], 0)
 	m.tick(context.Background())
