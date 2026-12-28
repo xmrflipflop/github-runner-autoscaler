@@ -198,7 +198,9 @@ Renovate (`renovate.json`) proposes dependency updates as pull requests:
 Go modules, GitHub Actions (SHA-pinned), Dockerfile base images (`ARG
 GO_BUILDER` / `ARG RUNTIME_BASE`), and `RUNNER_IMAGE`, `DIND_IMAGE` and
 `CONTROLLER_IMAGE` in `examples/*/.env.example` (readable tag and digest in
-the same PR).
+the same PR). `CONTROLLER_IMAGE` updates use the hidden `docs(examples)`
+commit type, so pinning a new controller release in the examples does not
+itself cut a release.
 
 **Renovate only runs if the hosted Mend Renovate GitHub App
 (<https://github.com/apps/renovate>) is installed and has access to this
