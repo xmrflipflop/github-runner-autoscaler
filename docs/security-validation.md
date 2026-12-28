@@ -120,9 +120,9 @@ gh attestation verify --owner xmrflipflop \
 | Suite | Command | What it exercises | Where it runs | Latest successful run |
 | - | - | - | - | - |
 | Unit + race | `go test ./...`, `go test -race ./...` | Capacity accounting, lifecycle graph, event-loop serialisation (real `serve`/event loop goroutines with fakes), ambiguous provisioning, cleanup retries, retirement revalidation and withdrawal, continuous not-ready window, identity cleanup and its persistence, shutdown ordering, strict-limit probe parsing, API version negotiation | CI on every PR | CI on every PR and push to `main` |
-| Integration | `INTEGRATION_REQUIRED=true go test -tags integration ./test/integration/...` | Real container create/label/remove, refusal to remove unmanaged containers, failed-startup cleanup, strict mode (enforced, or refused naming the resource); multi-scale-set ownership on the shared daemon (identical names and remote IDs, cross-scale-set removal refused, legacy adoption); the real controller with three scale sets and simulated GitHub (global and per-scale-set limits sampled on the daemon, restart recovery into the right scale sets, refused startup for a removed scale set owning runners) | `integration.yaml`, a matrix over both Compose stacks (`rootless-dind`, `multi-scale-set`) started from empty volumes; the multi-scale-set leg also runs `validate-config`, `preflight` and the legacy-variable rejection through the stack's hardened controller service (image built from the tested commit); release gate in `publish.yaml`. Required mode fails on any skip or when nothing executed. | 52120940154 (multi-scale-set branch, tree of `3e52112`): both stacks 20 executed, 20 passed, 0 skipped. Previous: 51932933378 (`7013bd1`): 18/18 |
+| Integration | `INTEGRATION_REQUIRED=true go test -tags integration ./test/integration/...` | Real container create/label/remove, refusal to remove unmanaged containers, failed-startup cleanup, strict mode (enforced, or refused naming the resource); multi-scale-set ownership on the shared daemon (identical names and remote IDs, cross-scale-set removal refused, legacy adoption); the real controller with three scale sets and simulated GitHub (global and per-scale-set limits sampled on the daemon, restart recovery into the right scale sets, refused startup for a removed scale set owning runners) | `integration.yaml`, a matrix over both Compose stacks (`rootless-dind`, `multi-scale-set`) started from empty volumes; the multi-scale-set leg also runs `validate-config`, `preflight` and the legacy-variable rejection through the stack's hardened controller service (image built from the tested commit); release gate in `publish.yaml`. Required mode fails on any skip or when nothing executed. | 52223901637 (remediation branch, `bd12cd2`): both stacks 22 executed, 22 passed, 0 skipped (adds `TestAmbiguousIntentAndQuarantineOnRealDaemon`, `TestStateFailureBlocksProvisioningOnRealDaemon`). Previous: 52120940154 (`3e52112`): 20/20; `main` run 52188538089 failed on a test race fixed by the remediation (see below) |
 | Resource limits | `resource-limits.yaml` (aggregate DinD budget; strict `-tags "integration limits"` on a host rootless daemon with delegated cgroups) | Limits enforced under load in both modes | push/PR touching limits | 51706263559 (`cc331a0`): both jobs passed |
-| E2E | `go test -tags e2e ./test/e2e/...` | Real GitHub jobs on the official runner image: dispatch and completion, scale to zero, `MAX_RUNNERS` under load, cancellation, controller restart mid-job, stale runner recovery, effective in-runner security controls, unconnectable runner never ready, restart with a warm idle runner (scale-down through withdrawal), restart during registration (all in legacy environment mode); `TestMultiScaleSetLive` from a `CONFIG_FILE`: three scale sets under a global limit of 3 (limits 3/2, one with broken credentials), simultaneous dispatch, spare capacity, restart with active jobs in two scale sets, cancellation, isolated failure as degraded readiness, runner scope (labels and GitHub registration), in-runner security, return to zero and identity cleanup | `e2e.yaml` (manual `workflow_dispatch`) against a dedicated test installation; see the workflow header for required secrets | 52183388844 (multi-scale-set branch, `b79c94d`): 11/11 live tests passed (10 legacy-mode + `TestMultiScaleSetLive` with 6/6 scenarios), 0 skipped, **cross-repository**: scale set a in `github-runner-autoscaler-e2e-test`, scale set b in `github-runner-autoscaler-e2e-test-2` (one App installation, `E2E_SECOND_GITHUB_URL`); sampled maximum 3 runners globally, 3 and 2 per scale set. Previous: 52120443748 (`a7a2f8e`), 11/11 with both scale sets in one repository. Earlier: 51932930687 (`7013bd1`, this remediation): 10/10 live tests passed, 0 skipped; the logs show surplus retirement withdrawing the identity before container removal and the fresh pre-removal check on the not-ready path; previous: 51709657101 (`b81ae2b`), 10/10 live tests passed, 0 skipped |
+| E2E | `go test -tags e2e ./test/e2e/...` | Real GitHub jobs on the official runner image: dispatch and completion, scale to zero, `MAX_RUNNERS` under load, cancellation, controller restart mid-job, stale runner recovery, effective in-runner security controls, unconnectable runner never ready, restart with a warm idle runner (scale-down through withdrawal), restart during registration (all in legacy environment mode); `TestMultiScaleSetLive` from a `CONFIG_FILE`: three scale sets under a global limit of 3 (limits 3/2, one with broken credentials), simultaneous dispatch, spare capacity, restart with active jobs in two scale sets, cancellation, isolated failure as degraded readiness, runner scope (labels and GitHub registration), in-runner security, return to zero and identity cleanup | `e2e.yaml` (manual `workflow_dispatch`, `require_cross_repository=true` by default) against a dedicated test installation; see the workflow header for required secrets | 52223904830 (remediation branch, `bd12cd2`): 12/12 live tests + 12 offline unit tests passed, 0 skipped, cross-repository required and executed (`TestMultiScaleSetLive`, `TestAdmissionSaturationLive`); see "Multi-scale-set remediation validation". Previous: 52183388844 (multi-scale-set branch, `b79c94d`): 11/11 live tests passed (10 legacy-mode + `TestMultiScaleSetLive` with 6/6 scenarios), 0 skipped, **cross-repository**: scale set a in `github-runner-autoscaler-e2e-test`, scale set b in `github-runner-autoscaler-e2e-test-2` (one App installation, `E2E_SECOND_GITHUB_URL`); sampled maximum 3 runners globally, 3 and 2 per scale set. Previous: 52120443748 (`a7a2f8e`), 11/11 with both scale sets in one repository. Earlier: 51932930687 (`7013bd1`, this remediation): 10/10 live tests passed, 0 skipped; the logs show surplus retirement withdrawing the identity before container removal and the fresh pre-removal check on the not-ready path; previous: 51709657101 (`b81ae2b`), 10/10 live tests passed, 0 skipped |
 | Publish pipeline | `publish.yaml` via `edge.yaml`, `release-please.yaml`, `release-drill.yaml`, `release-recovery.yaml` | Build once, both platforms, Trivy per platform, Cosign signature + SPDX + provenance, verify, native amd64/arm64 run of the signed candidate, guarded promotion, anonymous pull + verify | GitHub Actions | Edge 51900425348 (`1a3e42d`): every job passed incl. `native` amd64+arm64 and `promote`. Drill 51781986106 (`78a34ce`). Recovery after `main` advanced 51784657575 (`3f9d5d4`) |
 | Scripts | `bash examples/rootless-dind/verify_test.sh`, `bash test/workflow/promote_test.sh`, `python3 test/workflow/publish_graph_test.py`, `shellcheck` | `verify.sh` decisions; tag promotion guards (immutable tags, `latest` monotonicity, prereleases, `edge` commit ordering); promote job graph | Security and CI workflows; publish gate | CI on every PR |
 
@@ -183,6 +183,13 @@ says so.
 | Removed or re-identified scale sets owning runners refuse startup; 1.x state migrated without loss | tested (unit, integration) | `TestMultiStartupRefusesRemovedScaleSetWithRunners`, `TestMultiIdentityChangeNeverTransfersOwnership`, `TestMultiResolveRefusesReplacedRemoteScaleSet`, `TestMultiLegacyMigration`, `TestMigrateVersion1`; integration refused-startup check |
 | Multi-scale-set Compose hardening identical to the canonical stack | tested (script, integration) | `test/compose/hardening_test.py` (CI); fresh deployment of the multi-scale-set stack in 52120940154 |
 | Cross-repository operation against real GitHub (two repositories, one App installation) | tested (E2E) | 52183388844: `TestMultiScaleSetLive` with scale sets in two private test repositories: simultaneous dispatch, shared global limit, restart with active jobs in both repositories, cancellation, runner scope checked against each repository's scale set, identity cleanup |
+| Global physical accounting from one shared inventory; untracked and quarantined containers counted once; ambiguous creations held (also across restarts) until confirmed absent; failed inventory blocks provisioning | tested (unit, integration) | `TestDelayedCreationAfterTimeoutNeverOverProvisions`, `TestContainerAppearingBetweenReconciliationAndAccountingIsCounted`, `TestOwnedContainerWithoutTrackerRecordIsCounted`, `TestUntrackedContainerCountedOnce`, `TestAmbiguousCreationSurvivesRestart`, `TestInventoryFailureBlocksProvisioning`, `TestDefiniteCreateRejectionReleasesAtOnce`; real daemon `TestAmbiguousIntentAndQuarantineOnRealDaemon` (52223901637) |
+| Globally bounded job admission: one probe budget, outstanding polls committed, offers beyond the allowance declined | tested (unit, E2E) | `TestScheduleInvariantsRandomised` (50 000 inputs incl. polls/probes/blocked), `TestAdmissionTenScaleSetsFourSlots`, `TestAdmissionFiftyScaleSetsTwoSlots`, `TestAdmissionOutstandingPollsHoldCapacity`, `TestAdmissionProbeRotation`, `TestPollCarriesFreshAdmissionDecision`, `TestDeliveredPollStaysCommittedUntilProcessed`, `TestOffersBeyondAllowanceAreDeclined`; live `TestAdmissionSaturationLive` (52223904830). Bound relies on GitHub honouring `X-ScaleSetMaxCapacity` |
+| Strict ownership: incomplete/conflicting labels quarantined or refused, unverified containers never removed, cross-scale-set removal/deregistration refused | tested (unit, integration) | `TestClassifyRequiresCompleteIdentity`, `TestLegacyAdoptionValidation`, `TestRemoveRequiresVerifiedOwnership`, `TestStartupRefusesIncompleteOwnership`, `TestUnverifiedContainersAreNotRemovedUntilResolved`, `TestRuntimeQuarantineRetainsCapacity`, `TestQuarantinedScaleSetAdmitsNothing`; real daemon quarantine (52223901637) |
+| Stale demand never used after a session ends or is replaced | tested (unit) | `TestStaleDemandAfterReconnect`, `TestStaleDemandNeverRetires`, `TestEndedSessionDemandInvalidatedAtOnce`, `TestSupersededSessionNeitherUpdatesDemandNorAcquires` |
+| State write failure: provisioning blocked, classified-safe cleanup proceeds, automatic recovery | tested (unit, integration) | `TestProvisioningFailsClosedWithoutDurableIntent`, `TestStateWriteFailureBeforeDockerCleanup`, `TestStateWriteFailureBeforeDeregistration`, `TestCrashAfterExternalCleanupRecovers`; real daemon `TestStateFailureBlocksProvisioningOnRealDaemon` (52223901637) |
+| Replaced remote scale set re-resolved; fails closed while old runners remain; drains and adopts | tested (unit) | `TestRemoteScaleSetReplacement`, `TestReplacedRemoteAfterRestartDrains`, `TestVerifyResult`. Not exercised live (deleting the scale set mid-run) |
+| One slow scale set does not monopolise the event loop | tested (unit) | `TestSlowScaleSetDoesNotMonopoliseEventLoop` (per-pass GitHub budget; latency metrics recorded) |
 | Per-scale-set runner network isolation | unsupported (documented) | Runners of all scale sets share the daemon's default bridge network (`docs/multi-scale-set.md`) |
 | Renovate tracks example image tags and digests | configured, validated | `renovate-config-validator --strict` and a local extract dry run; requires the Mend Renovate App to be installed |
 
@@ -259,6 +266,89 @@ long-running job. Cancel it, then verify:
 Use validation as evidence of the controls described in the threat model,
 not as a substitute for isolation boundaries where stronger guarantees are
 required.
+## Multi-scale-set remediation validation (pre-v1.1.0)
+
+Current results for the remediation of the multi-scale-set review
+(reviewed baseline `3230083`, remediation head `bd12cd2`, PR #14). Historical
+evidence stays in the appendix.
+
+**Regression tests against the reviewed baseline.** Baseline-compatible
+equivalents of the targeted regression tests (only APIs present at
+`3230083`) were run in a worktree of the baseline and against the
+remediation. All seven FAIL on the baseline and PASS with the remediation:
+
+| Test | Baseline `3230083` result |
+| - | - |
+| delayed creation after a timeout | 2 containers existed under `global.max_runners: 1` |
+| container visible only to the daemon-wide listing | repo-b provisioned into the only slot held by repo-a's container |
+| ambiguous creation across a restart | physical 0 after restart (intent dropped) |
+| inventory failure before a scheduling pass | 2 runners provisioned while the Docker listing failed |
+| stale demand after reconnect | 2 runners provisioned from the previous session's statistics |
+| 50 scale sets sharing 2 slots, saturated | 52 advertised (one probe per scale set), bound is 3 |
+| matching local ID, missing scope and remote ID labels | container accepted as owned |
+
+Five further defects found by an independent review of the remediation
+(untracked containers counted twice, a replaced remote identity wedging after
+a restart, quarantined scale sets still admitting jobs, a delivered poll's
+commitment released before processing, stale demand right after a session
+ended) were fixed; each fix has a test shown to fail without it.
+
+**Live E2E, warm-pool regression found and fixed.** E2E runs 52194459846
+(`b4c28f7`) and 52195988228 (`96dbfc5`) passed 23 of 24 tests and failed
+`TestStaleRunnerRecovery`: a scale set's own outstanding poll commitment
+blocked its own warm-pool runner (desired 1, physical 0, no replacement for
+8 minutes). Fixed in `bd12cd2` (`TestScheduleOwnPollDoesNotBlockOwnWarmPool`,
+`TestWarmPoolReplacedWhileSessionPolls`, both failing without the fix).
+
+**Final runs on `bd12cd2`:**
+
+| Suite | Run | Result |
+| - | - | - |
+| CI (unit, race, lint, workflow and Compose tests) | 52223910499 | passed |
+| Security (govulncheck, scanners) | 52223910463 | passed |
+| Resource limits | 52223910653 | passed |
+| Integration, both Compose stacks from fresh volumes | 52223901637 | rootless-dind 22/22, multi-scale-set 22/22, 0 skipped |
+| Live E2E, cross-repository required | 52223904830 | 12/12 live + 12/12 offline, 0 skipped |
+
+Cross-repository execution (52223904830): `TestMultiScaleSetLive` ran 3
+successful runs in `github-runner-autoscaler-e2e-test` and 3 in
+`github-runner-autoscaler-e2e-test-2`; `TestAdmissionSaturationLive` ran 4
+and 2.
+
+Admission under sustained saturation (`TestAdmissionSaturationLive`,
+global limit 2, both scale sets limit 2, `max_probe_slots` 1; two 180 s jobs
+in repository A, then two jobs each in A and B while saturated), identical
+in shape across all three live runs:
+
+| Measurement | 52223904830 |
+| - | - |
+| Maximum runner containers on the daemon (sampled every 2 s) | 2 (A 2, B 1) |
+| Maximum physical runners (metrics) | 2 |
+| Maximum sum of advertised capacity | 3 (2 runners + 1 probe) |
+| Maximum acquired-but-unserved jobs | 1 (beyond free capacity: 1 = the probe budget) |
+| Maximum probe slots advertised at once | 1 |
+| Maximum admission commitments / excess | 2 / 0 |
+| Maximum outstanding poll capacity | 3 |
+| Inventory invalid samples | 0 |
+| Assignment cancellations (requeues) | 0 |
+| Waiting time A (job created -> started) | 3 s, 3 s, 2 m 48 s, 3 m 19 s |
+| Waiting time B | 2 m 56 s, 3 m 26 s |
+| Eventual execution | all 6 runs succeeded |
+
+Integration real-daemon results (52223901637, both stacks): an unresolved
+provisioning intent was held across a restart with global limit 1 (no
+container provisioned), its late container was re-attached to the
+reservation, a container without a scope label was quarantined (counted:
+physical 2 over limit 1, not removed, not adopted, `scheduler` readiness
+false), and provisioning stayed blocked while the state directory was
+unwritable and resumed automatically.
+
+Failure-isolation measurement: unit test only (see
+`docs/architecture.md`, "Failure isolation"); no live latency measurement was
+taken. Not executed live: remote scale set deletion during a run, Docker
+inventory outage, state directory loss in a live E2E run (covered by unit and
+integration tests).
+
 ## Appendix: historical review evidence log (second and third rounds)
 
 **Historical record.** This log is kept as it was written during the
