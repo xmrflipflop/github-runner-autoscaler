@@ -27,6 +27,7 @@
   },
   "osvVulnerabilityAlerts": true,
   "internalChecksFilter": "strict",
+  "platformAutomerge": false,
   "ignorePaths": [
     "**/node_modules/**",
     "**/bower_components/**",
@@ -110,6 +111,18 @@
         "dependencies",
         "examples"
       ]
+    },
+    {
+      "description": "Automerge non-major updates once every status check on the PR passes. Renovate merges itself (platformAutomerge false): main has no required checks, so it is Renovate that waits for green CI. Major updates stay manual.",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "automerge": true,
+      "automergeType": "pr"
     },
     {
       "description": "Security updates are prioritised and never batched.",

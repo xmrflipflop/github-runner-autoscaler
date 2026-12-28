@@ -329,7 +329,8 @@ Previous immutable digests remain available for rollback (see
 
 [Renovate](renovate.json) proposes dependency updates (Go modules, GitHub
 Actions, Docker base images and the image pins in the example `.env.example`
-files) as reviewable pull requests. It runs only when the Mend Renovate
+files) as pull requests; non-major updates are automerged once CI passes,
+major updates are reviewed manually. It runs only when the Mend Renovate
 GitHub App is installed on the repository; see
 [docs/upgrades.md](docs/upgrades.md). Approved updates
 flow into subsequent releases through the normal Conventional Commit flow.
