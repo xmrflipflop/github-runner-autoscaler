@@ -652,7 +652,7 @@ IDs and fixed enumerations, never by job IDs, runner names or tokens:
 | `…_global_over_capacity_runners`, `…_global_unattributed_containers`, `…_global_quarantined_containers` | over-capacity; containers no tracker represents (quarantined + untracked); quarantined containers |
 | `…_global_inventory_valid`, `…_state_healthy`, `…_state_write_failures_total` | latest Docker inventory succeeded; persistent state writable |
 | `…_admission_advertised_capacity`, `…_admission_outstanding_poll_capacity` | sum of advertised capacities; sum of capacities of outstanding long polls |
-| `…_admission_unserved_jobs`, `…_admission_committed`, `…_admission_budget`, `…_admission_excess` | assigned jobs without a runner; commitments beyond base; free capacity + probe budget; commitments beyond the budget |
+| `…_admission_assigned_unserved_jobs`, `…_admission_committed`, `…_admission_budget`, `…_admission_excess` | jobs GitHub counts as assigned (`TotalAssignedJobs`) beyond the runners that exist or are being created for them (assigned, not necessarily acquired: GitHub counts a job as assigned before it is acquired); commitments beyond base; free capacity + probe budget; commitments beyond the budget |
 | `…_admission_probe_slots`, `…_admission_probe_slots_max` | probes advertised; configured budget |
 | `…_event_loop_operation_seconds{kind}`, `…_event_loop_queue_wait_seconds`, `…_event_loop_backlog` | event-loop latency (kind: message, tick, control), wait before an operation ran, operations waiting |
 | `…_scheduler_passes_total`, `…_scheduler_grants_total`, `…_scheduler_yields_total`, `…_scheduler_failures_total`, `…_scheduler_blocked_job_demand` | scheduler decisions and failures |
@@ -663,7 +663,7 @@ IDs and fixed enumerations, never by job IDs, runner names or tokens:
 | `…_scale_set_github_session_healthy{scale_set}`, `…_scale_set_resolved{scale_set}` | GitHub session health |
 | `…_scale_set_provisioning_failures_total`, `…_scale_set_cleanup_failures_total`, `…_scale_set_github_api_failures_total`, `…_scale_set_reconciliation_failures_total`, `…_scale_set_jobs_completed_total` | per scale set counters |
 | `…_scale_set_last_successful_reconciliation_unixtime`, `…_scale_set_pending_deregistrations` | reconciliation and identity cleanup |
-| `…_scale_set_demand_known`, `…_scale_set_probe`, `…_scale_set_outstanding_poll_capacity`, `…_scale_set_unserved_jobs`, `…_scale_set_quarantined_containers`, `…_scale_set_declined_job_offers_total` | per scale set admission and quarantine |
+| `…_scale_set_demand_known`, `…_scale_set_probe`, `…_scale_set_outstanding_poll_capacity`, `…_scale_set_assigned_unserved_jobs`, `…_scale_set_quarantined_containers`, `…_scale_set_declined_job_offers_total` | per scale set admission and quarantine |
 
 The 1.x metric names (`desired_runners`, `idle_runners`, …) remain, now as
 totals across scale sets.

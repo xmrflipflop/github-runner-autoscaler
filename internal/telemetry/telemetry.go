@@ -97,14 +97,18 @@ type GlobalSnapshot struct {
 	ScaleSets        int
 
 	// Job admission (see reconcile.Admission).
-	Advertised         int // sum of advertised capacities
-	OutstandingPolls   int // sum of capacities of outstanding long polls
-	UnservedJobs       int // assigned jobs no runner serves yet
-	AdmissionCommitted int // max(outstanding poll, advertisement) beyond base
-	AdmissionBudget    int // free capacity + probe budget
-	AdmissionExcess    int
-	ProbeSlots         int // probes advertised
-	ProbeSlotsMax      int // configured budget
+	Advertised       int // sum of advertised capacities
+	OutstandingPolls int // sum of capacities of outstanding long polls
+	// AssignedUnservedJobs counts jobs GitHub counts as assigned
+	// (TotalAssignedJobs) beyond the runners that exist or are being
+	// created for them. GitHub counts a job as assigned before it is
+	// acquired, so these are not necessarily acquired.
+	AssignedUnservedJobs int
+	AdmissionCommitted   int // max(outstanding poll, advertisement) beyond base
+	AdmissionBudget      int // free capacity + probe budget
+	AdmissionExcess      int
+	ProbeSlots           int // probes advertised
+	ProbeSlotsMax        int // configured budget
 }
 
 // New returns empty metrics.
@@ -363,7 +367,7 @@ type ScaleSetSnapshot struct {
 	DemandKnown            bool
 	Probe                  bool
 	OutstandingPoll        int // capacity of the outstanding long poll (0 if none)
-	UnservedJobs           int
+	AssignedUnservedJobs   int // assigned (not necessarily acquired) jobs beyond serving runners
 	Quarantined            int
 }
 
@@ -503,7 +507,7 @@ func (m *Metrics) Render() string {
 	add("state_write_failures_total", "counter", "", float64(m.stateWriteFailures))
 	add("admission_advertised_capacity", "gauge", "", float64(g.Advertised))
 	add("admission_outstanding_poll_capacity", "gauge", "", float64(g.OutstandingPolls))
-	add("admission_unserved_jobs", "gauge", "", float64(g.UnservedJobs))
+	add("admission_assigned_unserved_jobs", "gauge", "", float64(g.AssignedUnservedJobs))
 	add("admission_committed", "gauge", "", float64(g.AdmissionCommitted))
 	add("admission_budget", "gauge", "", float64(g.AdmissionBudget))
 	add("admission_excess", "gauge", "", float64(g.AdmissionExcess))
@@ -567,7 +571,7 @@ func (m *Metrics) Render() string {
 		add("scale_set_demand_known", "gauge", l, b2f(s.snap.DemandKnown))
 		add("scale_set_probe", "gauge", l, b2f(s.snap.Probe))
 		add("scale_set_outstanding_poll_capacity", "gauge", l, float64(s.snap.OutstandingPoll))
-		add("scale_set_unserved_jobs", "gauge", l, float64(s.snap.UnservedJobs))
+		add("scale_set_assigned_unserved_jobs", "gauge", l, float64(s.snap.AssignedUnservedJobs))
 		add("scale_set_quarantined_containers", "gauge", l, float64(s.snap.Quarantined))
 		add("scale_set_declined_job_offers_total", "counter", l, float64(s.declinedOffers))
 		add("scale_set_provisioning_failures_total", "counter", l, float64(s.provisioningFailures))

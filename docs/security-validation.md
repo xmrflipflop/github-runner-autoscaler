@@ -325,7 +325,7 @@ in shape across all three live runs:
 | Maximum runner containers on the daemon (sampled every 2 s) | 2 (A 2, B 1) |
 | Maximum physical runners (metrics) | 2 |
 | Maximum sum of advertised capacity | 3 (2 runners + 1 probe) |
-| Maximum acquired-but-unserved jobs | 1 (beyond free capacity: 1 = the probe budget) |
+| Maximum assigned-but-unserved jobs (`TotalAssignedJobs` minus serving runners; recorded under the earlier, inaccurate label "acquired-but-unserved") | 1 (beyond free capacity: 1 = the probe budget) |
 | Maximum probe slots advertised at once | 1 |
 | Maximum admission commitments / excess | 2 / 0 |
 | Maximum outstanding poll capacity | 3 |

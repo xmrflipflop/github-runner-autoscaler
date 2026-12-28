@@ -937,7 +937,7 @@ func (m *Manager) updateMetrics(states []reconcile.PoolState, adv reconcile.Adve
 		MaxRunners: m.cfg.Global.MaxRunners, Unattributed: m.unattributed, Quarantined: m.quarantined,
 		ScaleSets: len(m.pools), InventoryValid: m.inventoryValid(), StateHealthy: m.stateHealthy(),
 		Advertised: adv.Admission.Advertised, OutstandingPolls: adv.Admission.Outstanding,
-		UnservedJobs: adv.Admission.Unserved, AdmissionCommitted: adv.Admission.Committed,
+		AssignedUnservedJobs: adv.Admission.AssignedUnserved, AdmissionCommitted: adv.Admission.Committed,
 		AdmissionBudget: adv.Admission.Budget, AdmissionExcess: adv.Admission.Excess,
 		ProbeSlots: adv.Admission.Probes, ProbeSlotsMax: m.cfg.Global.MaxProbeSlots,
 	}
@@ -976,7 +976,7 @@ func (m *Manager) updateMetrics(states []reconcile.PoolState, adv reconcile.Adve
 			DemandKnown:            states[i].DemandKnown,
 			Probe:                  adv.Probes[i],
 			OutstandingPoll:        outstanding,
-			UnservedJobs:           max(states[i].Assigned-states[i].Serving, 0),
+			AssignedUnservedJobs:   max(states[i].Assigned-states[i].Serving, 0),
 			Quarantined:            c.quarantined,
 		})
 		g.Physical += states[i].Physical

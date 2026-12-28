@@ -195,7 +195,7 @@ func (s *admissionSim) check() {
 	// (a runner is provisioned by the next pass) or by a probe slot; only
 	// the latter is admitted beyond capacity.
 	if beyond := unserved - (s.maxRunners - physical); beyond > s.probeSlots {
-		s.t.Fatalf("step %d: %d acquired-but-unserved jobs beyond free capacity exceed the probe budget %d", s.step, beyond, s.probeSlots)
+		s.t.Fatalf("step %d: %d assigned-but-unserved jobs beyond free capacity exceed the probe budget %d", s.step, beyond, s.probeSlots)
 	}
 	if beyond := unserved - (s.maxRunners - physical); beyond > s.maxBeyond {
 		s.maxBeyond = beyond
@@ -225,7 +225,7 @@ func (s *admissionSim) assertProgress(maxWait int) {
 
 // TestAdmissionTenScaleSetsFourSlots: ten repositories share four runner
 // slots; repo-00 submits continuously, the others occasionally. Physical
-// capacity and acquired-but-unserved jobs stay bounded (by the global limit
+// capacity and assigned-but-unserved jobs stay bounded (by the global limit
 // and the probe budget) and every repository is served.
 func TestAdmissionTenScaleSetsFourSlots(t *testing.T) {
 	for _, waiting := range []bool{false, true} {
@@ -262,7 +262,7 @@ func TestAdmissionFiftyScaleSetsTwoSlots(t *testing.T) {
 	})
 	s.assertProgress(4000)
 	if s.maxBeyond > 1 {
-		t.Fatalf("max acquired-but-unserved beyond capacity %d, want <= 1", s.maxBeyond)
+		t.Fatalf("max assigned-but-unserved beyond capacity %d, want <= 1", s.maxBeyond)
 	}
 	t.Logf("max physical=%d max unserved=%d max committed=%d", s.maxPhysical, s.maxUnserved, s.maxCommitted)
 }

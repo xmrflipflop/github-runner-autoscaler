@@ -124,9 +124,12 @@ type Admission struct {
 	Advertised int
 	// Outstanding is the sum of the capacities of outstanding long polls.
 	Outstanding int
-	// Unserved counts jobs GitHub assigned that no runner serves yet
-	// (acquired-but-unserved), from the latest statistics.
-	Unserved int
+	// AssignedUnserved counts jobs GitHub counts as assigned to a scale set
+	// (TotalAssignedJobs, from the latest statistics) beyond the runners
+	// that exist or are being created for it. Such a job may or may not
+	// have been acquired yet: GitHub counts it before acquisition, so this
+	// is assigned-but-unserved, not acquired-but-unserved.
+	AssignedUnserved int
 	// Committed is the sum over scale sets of max(outstanding poll,
 	// advertised) beyond base: the jobs GitHub may assign without a runner.
 	Committed int
@@ -492,7 +495,7 @@ func advertise(pools []PoolState, lim GlobalLimits, cursor, probeCursor int, gra
 		if p.DemandKnown {
 			unserved := maxInt(minInt(p.cap(), p.Assigned)-base[i], 0)
 			extra[i] = unserved
-			a.Unserved += maxInt(p.Assigned-maxInt(p.Serving, 0)-grants[i], 0)
+			a.AssignedUnserved += maxInt(p.Assigned-maxInt(p.Serving, 0)-grants[i], 0)
 		}
 		committed += maxInt(held[i], extra[i])
 	}
