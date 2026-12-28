@@ -84,7 +84,7 @@ When idle, only the `docker` and `controller` containers remain running.
 | Docker API | Private Unix socket or mTLS only; plaintext TCP rejected; no host socket mounted anywhere |
 | Rootless enforcement | Controller refuses to start against a non-rootless daemon by default |
 | Image integrity | Runner image must be a digest reference when `REQUIRE_RUNNER_IMAGE_DIGEST=true` |
-| Capacity | Hard `MAX_RUNNERS` limit on runner containers that exist or may exist (including ambiguous creations and recovered containers of unknown state); capacity released only after confirmed removal; all lifecycle decisions serialised in one event loop |
+| Capacity | `MAX_RUNNERS` limit on runner containers that exist or may exist (including ambiguous creations and recovered containers of unknown state), enforced at every decision; capacity released only after confirmed removal; all lifecycle decisions serialised in one event loop. One bounded exception: a creation the daemon completes after its reservation expired (see Known limitations) |
 | Ownership | Every managed container carries `io.github-runner-autoscaler.*` labels; unmanaged resources are never deleted |
 | Secrets | Redaction registry scrubs keys, tokens and JIT configs from logs and errors |
 
@@ -351,6 +351,13 @@ validation. Rollback restores the previous approved digest.
   limits.
 - Zero-downtime upgrades are not guaranteed; see
   [docs/upgrades.md](docs/upgrades.md).
+- A timed-out container creation holds its slot for 4 minutes and two
+  Docker inventories, then the slot is reused. If the daemon still completes
+  that creation later, the runner limit is exceeded by that container until
+  it is retired (its runner identity was already removed, so it never
+  becomes ready); this is reported (`scale_set_late_creations_total`,
+  `global_over_capacity_runners`) and pauses provisioning meanwhile
+  ([details](docs/multi-scale-set.md#physical-capacity-accounting)).
 - Enterprise-level scale set registration is not validated and therefore not
   supported.
 - Scale sets in one deployment share the daemon, its aggregate resource

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/xmrflipflop/github-runner-autoscaler/internal/docker"
@@ -88,6 +89,114 @@ func TestDelayedCreationAfterTimeoutNeverOverProvisions(t *testing.T) {
 	}
 	if totalPhysical(m) != 1 || m.unattributed != 0 {
 		t.Fatalf("physical=%d unattributed=%d, want the delayed container counted exactly once", totalPhysical(m), m.unattributed)
+	}
+}
+
+// TestLateContainerAfterReservationExpiry documents the residual risk of
+// the bounded ambiguous-creation hold. The reservation is released after
+// ambiguousCreateHold and minAbsentObservations complete inventories
+// without the container, and another scale set reuses the slot; then the
+// daemon completes the creation. A finite window cannot prove absence, so
+// the global limit (1) is exceeded temporarily. What is guaranteed: the
+// late container is adopted into its own record and counted exactly once,
+// the event is reported, nothing new is provisioned or admitted beyond
+// existing runners while over capacity, and the container (whose identity
+// was deregistered at release, so it never becomes ready) is removed after
+// the registration timeout, restoring the limit.
+func TestLateContainerAfterReservationExpiry(t *testing.T) {
+	m, fakes := newTestManager(t, testConfig(1, 1), testScaleSet("repo-a", 2), testScaleSet("repo-b", 2))
+	for _, f := range fakes {
+		f.live = true
+	}
+	ctx := context.Background()
+	a, b := m.pools[0], m.pools[1]
+	regA := &fakeRegistry{def: onlineIdle}
+	a.SetRunnerRegistry(regA)
+	var delayed string
+	fakes[0].createHook = func(name string) (string, error, bool) {
+		if delayed == "" {
+			delayed = name
+			return "", fmt.Errorf("create %s: %w", name, context.DeadlineExceeded), true
+		}
+		return "", nil, false
+	}
+	demand(a, 1)
+	demand(b, 0)
+	if err := m.schedule(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if delayed == "" || totalPhysical(m) != 1 {
+		t.Fatalf("ambiguous creation must hold the only slot: physical=%d", totalPhysical(m))
+	}
+
+	// The reservation expires: the hold window passed and complete
+	// inventories keep missing the container. Repository B's job takes the
+	// released slot.
+	demand(a, 0)
+	demand(b, 1)
+	a.tracker.AgeAmbiguous(delayed, ambiguousCreateHold)
+	for range minAbsentObservations {
+		m.tick(ctx)
+	}
+	if r, ok := a.tracker.Get(delayed); !ok || r.Phase != reconcile.PhaseFailed {
+		t.Fatalf("reservation not released after the hold: %+v (tracked=%v)", r, ok)
+	}
+	if got := regA.deregs(); len(got) != 1 || got[0] != delayed {
+		t.Fatalf("identity of the released creation not deregistered: %v", got)
+	}
+	if fakes[1].createdCount() != 1 || liveContainers(fakes) != 1 {
+		t.Fatalf("released slot not reused: created b=%d live=%d", fakes[1].createdCount(), liveContainers(fakes))
+	}
+
+	// The daemon completes the creation after the expiry. Its identity is
+	// gone, so the runner never registers.
+	regA.set(delayed, absent)
+	fakes[0].addContainer("cid-"+delayed, delayed, stateRunning)
+	demand(a, 2)
+	demand(b, 2)
+	m.tick(ctx)
+	if live := liveContainers(fakes); live != 2 {
+		t.Fatalf("%d containers, want the late container next to b's runner (the documented temporary over-capacity)", live)
+	}
+	r, ok := a.tracker.Get(delayed)
+	if !ok || r.ContainerID != "cid-"+delayed || r.Phase != reconcile.PhaseUnknown {
+		t.Fatalf("late container not adopted into its own record: %+v (tracked=%v)", r, ok)
+	}
+	if totalPhysical(m) != 2 || m.unattributed != 0 {
+		t.Fatalf("physical=%d unattributed=%d, want the late container counted exactly once", totalPhysical(m), m.unattributed)
+	}
+	if got := a.metrics.LateCreations(); got != 1 {
+		t.Fatalf("late creations = %d, want 1", got)
+	}
+	g := m.metrics.Global()
+	if g.OverCapacity != 1 || g.ProbeSlots != 0 {
+		t.Fatalf("over capacity %d probes %d, want the excess reported and no probe", g.OverCapacity, g.ProbeSlots)
+	}
+	if created := fakes[0].createdCount() + fakes[1].createdCount(); created != 1 {
+		t.Fatalf("%d creations while over capacity, want none beyond b's runner", created)
+	}
+	// No free share and no probe: each scale set advertises at most its
+	// runners and the jobs GitHub already assigned to it (2 each).
+	for _, c := range []*Controller{a, b} {
+		if adv, phys := c.Advertised(), c.tracker.Physical(); adv > max(phys, 2) {
+			t.Fatalf("%s advertises %d beyond its %d runners and 2 assigned jobs while over capacity", c.ss.ID, adv, phys)
+		}
+	}
+
+	// The late runner never becomes ready: the next tick observes it absent
+	// (starting its not-ready window), and it is retired after the
+	// registration timeout (fresh lookup), restoring the limit.
+	m.tick(ctx)
+	if r, _ := a.tracker.Get(delayed); r.NotReadySince.IsZero() {
+		t.Fatalf("late runner not observed as not ready: %+v", r)
+	}
+	a.tracker.AgeNotReady(delayed, a.ss.RegistrationTimeout+time.Minute)
+	m.tick(ctx)
+	if _, ok := a.tracker.Get(delayed); ok {
+		t.Fatal("late container still tracked after the registration timeout")
+	}
+	if live := liveContainers(fakes); live != 1 || totalPhysical(m) != 1 {
+		t.Fatalf("live=%d physical=%d after the late container was retired, want 1", live, totalPhysical(m))
 	}
 }
 

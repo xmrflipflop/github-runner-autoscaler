@@ -77,11 +77,15 @@ not adopted yet) count as well, from one shared Docker inventory per pass;
 ambiguous creations hold their reservation until a bounded window passed and
 repeated complete inventories still lack the container (see
 [multi-scale-set.md](multi-scale-set.md#physical-capacity-accounting)).
+That window cannot prove absence: a container the daemon creates after it
+is adopted and counted but exceeds the limit until it is retired (the
+documented residual risk, reported by `scale_set_late_creations_total`).
 
 Job admission is separate from physical capacity: the capacity each session
 advertises (`X-ScaleSetMaxCapacity`) bounds what GitHub assigns. Every long
-poll sends the scheduler's latest advertisement (recorded atomically as the
-outstanding poll's commitment), and the sum of commitments beyond existing
+poll sends the scheduler's latest advertisement (recorded as the
+outstanding poll's commitment atomically with every scheduling pass, through
+one admission coordinator that is never held across a network call), and the sum of commitments beyond existing
 runners stays within free capacity plus a global probe budget
 (`global.admission.max_probe_slots`, default 1); see
 [multi-scale-set.md](multi-scale-set.md#job-admission-and-advertised-capacity).

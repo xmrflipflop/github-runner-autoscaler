@@ -340,6 +340,7 @@ type ScaleSetMetrics struct {
 	reconcileFailures    int
 	completedJobs        int
 	declinedOffers       int
+	lateCreations        int
 	lastReconciliation   int64
 }
 
@@ -351,6 +352,27 @@ func (s *ScaleSetMetrics) AddDeclinedOffers(n int) {
 	s.parent.mu.Lock()
 	defer s.parent.mu.Unlock()
 	s.declinedOffers += n
+}
+
+// IncLateCreation records a container of an ambiguous creation that
+// appeared after its capacity reservation had been released.
+func (s *ScaleSetMetrics) IncLateCreation() {
+	if s == nil {
+		return
+	}
+	s.parent.mu.Lock()
+	defer s.parent.mu.Unlock()
+	s.lateCreations++
+}
+
+// LateCreations returns the number of late creations (tests).
+func (s *ScaleSetMetrics) LateCreations() int {
+	if s == nil {
+		return 0
+	}
+	s.parent.mu.Lock()
+	defer s.parent.mu.Unlock()
+	return s.lateCreations
 }
 
 // ScaleSetSnapshot is the gauge view of one scale set.
@@ -574,6 +596,7 @@ func (m *Metrics) Render() string {
 		add("scale_set_assigned_unserved_jobs", "gauge", l, float64(s.snap.AssignedUnservedJobs))
 		add("scale_set_quarantined_containers", "gauge", l, float64(s.snap.Quarantined))
 		add("scale_set_declined_job_offers_total", "counter", l, float64(s.declinedOffers))
+		add("scale_set_late_creations_total", "counter", l, float64(s.lateCreations))
 		add("scale_set_provisioning_failures_total", "counter", l, float64(s.provisioningFailures))
 		add("scale_set_cleanup_failures_total", "counter", l, float64(s.cleanupFailures))
 		add("scale_set_github_api_failures_total", "counter", l, float64(s.githubFailures))
