@@ -20,6 +20,12 @@ global:
   max_concurrent_provisioning: 2
   # Work-conserving round-robin (the only supported policy).
   scheduling: round-robin
+  # Job admission: GitHub may assign at most this many jobs beyond free
+  # runner capacity, across ALL scale sets, so a scale set waiting behind
+  # busy ones can make its demand visible (a rotating "probe"). 0 admits
+  # nothing beyond free capacity.
+  admission:
+    max_probe_slots: 1
 
 # Inherited by every scale set that does not set the value itself. An
 # explicitly configured value, including 0, always wins.

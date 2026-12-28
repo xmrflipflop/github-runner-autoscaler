@@ -72,8 +72,19 @@ outcome is ambiguous, idle and running runners, and cleaning or unknown
 records that still reference a container. Only records confirmed to hold no
 container are excluded, so duplicate messages, retries, failed removals and
 recovered containers of unknown state cannot push the number of containers
-past the limit. The SDK's `X-ScaleSetMaxCapacity` mechanism is used through
-the listener's `MaxRunners` configuration.
+past the limit. Containers no tracker represents (quarantined, or owned but
+not adopted yet) count as well, from one shared Docker inventory per pass;
+ambiguous creations hold their reservation until a bounded window passed and
+repeated complete inventories still lack the container (see
+[multi-scale-set.md](multi-scale-set.md#physical-capacity-accounting)).
+
+Job admission is separate from physical capacity: the capacity each session
+advertises (`X-ScaleSetMaxCapacity`) bounds what GitHub assigns. Every long
+poll sends the scheduler's latest advertisement (recorded atomically as the
+outstanding poll's commitment), and the sum of commitments beyond existing
+runners stays within free capacity plus a global probe budget
+(`global.admission.max_probe_slots`, default 1); see
+[multi-scale-set.md](multi-scale-set.md#job-admission-and-advertised-capacity).
 
 ## Event loop
 
@@ -86,9 +97,31 @@ grant becomes a persisted provisioning record before the next decision).
 GitHub and Docker calls made from the loop are bounded by timeouts, and a
 scale set whose GitHub calls time out has them suspended briefly, so one
 slow scope cannot stall the others. The runner tracker hands out copies, never live references.
+
+**Failure isolation.** Every external call has an effective timeout (GitHub
+API calls 30 s, REST status lookups 15 s, Docker list 30 s, create 2 min,
+remove 1 min, scale set registration 2 min). On top, one scale set's
+maintenance GitHub calls (status lookups, deregistrations) are bounded by a
+per-operation budget (20 s): once spent, its remaining calls are deferred to
+a later pass (a deferred lookup is a failed lookup: nothing is inferred), so
+a degraded scale set cannot monopolise the loop; ticks visit scale sets in a
+rotating order. Cancellation (shutdown) reaches every call through the
+context. Event-loop latency is measured per operation kind
+(`event_loop_operation_seconds{kind}`, `event_loop_queue_wait_seconds`,
+`event_loop_backlog`). Measurement: in the unit test of 20 consistently slow
+(40 ms) lookups of one scale set with a 100 ms budget, a tick took at most
+the budget plus one call and another scale set's message waited under
+600 ms; without the budget the same tick would take 800 ms per pass, and up
+to 20 x 15 s with real timeouts. Residual limitation: Docker calls are
+shared by all scale sets (one daemon), so a slow daemon still delays every
+scale set; a bounded asynchronous worker model was not needed by these
+measurements and is not implemented.
+
 Each tick, independent of GitHub messages:
 
-1. reconciles Docker state: exited and vanished runners, ambiguous creations
+1. takes ONE Docker inventory of the instance, attributes every container
+   (strict ownership classification), and reconciles each scale set against
+   its share: exited and vanished runners, ambiguous creations
    (matched by runner-name label), untracked managed containers (adopted as
    unknown); running runners whose container exited are given a bounded
    grace window for the (possibly lost) GitHub completion event and are
@@ -102,8 +135,10 @@ Each tick, independent of GitHub messages:
    containers that are still running;
 4. applies idle, lifetime, not-connected and retention timers, and retries
    pending runner-identity deregistrations;
-5. re-runs capacity reconciliation from the last authoritative statistics,
-   so failed provisioning is retried without a new GitHub message.
+5. restores global physical accounting from the same inventory and re-runs
+   capacity reconciliation from the last authoritative statistics, so failed
+   provisioning is retried without a new GitHub message. A failed inventory
+   blocks provisioning and admission until one succeeds.
 
 On shutdown, provisioning stops for every scale set, the session
 supervisors close their sessions, and the loop is stopped and joined before
@@ -190,18 +225,48 @@ Requested -> Provisioning -> Registered/Idle -> Running -> Completed -> Cleaning
 
 On startup the controller:
 
-1. validates configuration and dependencies,
-2. discovers or recovers the intended scale set (never recreates it),
-3. establishes controller ownership (instance label),
-4. discovers containers carrying its ownership labels,
-5. reconciles Docker state with GitHub runner/job state,
-6. re-adopts healthy runners (idempotent),
-7. removes confirmed stale/exited containers,
-8. resumes autoscaling.
+1. validates configuration and dependencies, takes the state lock, reads
+   persistent state;
+2. takes ONE Docker inventory and classifies every container against the
+   configured identities, verified against the remote identities recorded in
+   state (no GitHub call): owned, legacy-adoptable (the adopter only),
+   unverified (remote identity not recorded yet: tracked and counted, never
+   removed), or not attributable (startup is refused with instructions,
+   nothing is removed);
+3. reconciles each scale set's persisted records against its share of that
+   inventory: re-adopts healthy runners (idempotent), holds unresolved
+   provisioning intents, removes confirmed stale/exited containers (verified
+   ownership only), resumes pending deregistrations (once the scale set is
+   resolved);
+4. restores global physical accounting from the same inventory;
+5. starts the session supervisors, which resolve (discover, or create when
+   absent; never delete) each remote scale set and verify it against the
+   containers before the scale set may provision;
+6. resumes autoscaling.
 
 Where runner state cannot be determined safely, containers are retained and
 retried rather than deleted. Healthy active jobs survive normal controller
 restarts.
+
+## State persistence failure policy
+
+| Operation | Durability requirement | On a failed write |
+| - | - | - |
+| Provisioning (JIT identity, container) | provisioning record durable BEFORE the GitHub call | nothing is created; the record is dropped; provisioning stops until a write succeeds |
+| Resolving / replacing the remote identity | identity durable before the scale set uses it | resolution fails; the supervisor retries |
+| Legacy (1.x) state migration | durable at startup | startup fails |
+| Ambiguous creation reservation | the provisioning record is already durable; the hold is re-derived from it after a restart | none needed |
+| Container removal (cleanup intent) | classified safe: idempotent, ownership-checked, re-derived from Docker inventory and the older on-disk record after a crash | removal proceeds; state marked unhealthy; provisioning blocked |
+| Identity deregistration (pending intent) | classified safe: idempotent, verified by GitHub to belong to the scale set; the older on-disk record re-derives it after a crash | deregistration proceeds; a failure stays pending in memory and is persisted with the next successful write |
+
+Any failed write marks persistent state unhealthy immediately (`state`
+readiness, `state_healthy 0`, `state_write_failures_total`), blocks new
+provisioning, preserves active jobs, and lets only the classified-safe
+cleanup continue. Each scheduling pass retries the write; the first success
+restores health and provisioning automatically. Residual: a pending
+deregistration of an untracked exited container that never reached the disk
+is lost if the process crashes before any successful write; GitHub expires
+offline ephemeral identities on its own.
 
 ## Persistence
 

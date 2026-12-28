@@ -111,6 +111,45 @@ switch to `RUNNER_RESOURCE_LIMIT_MODE=strict` with per-runner limits (see
 the `compose.runner-limits.yaml` overlay) if the nested daemon supports
 cgroup enforcement.
 
+## Provisioning paused: "Docker inventory failed" / "persistent state write failed"
+
+- `Docker inventory failed; provisioning is blocked`: the daemon did not
+  answer a listing. Running jobs are preserved; provisioning resumes after
+  the next successful listing (30 s). Check the daemon (`docker compose ps
+  docker`, its logs) and `global_inventory_valid`.
+- `persistent state write failed; new provisioning is blocked`: `STATE_DIR`
+  is unwritable (full disk, lost volume, wrong owner). Fix it; the next
+  scheduling pass writes the state and provisioning resumes
+  (`state_healthy 1`).
+
+## Container quarantined / "cannot be attributed"
+
+The container's ownership labels are incomplete or conflict with the
+configuration. It holds capacity and is never touched automatically; follow
+[operations: quarantined containers](operations.md#quarantined-containers).
+
+## Jobs wait while capacity is free / "declining job offers"
+
+- One job per `global.admission.max_probe_slots` may be admitted beyond free
+  capacity so a waiting scale set's demand becomes visible; it runs as soon
+  as a slot frees. With `0` a scale set whose demand is invisible waits
+  until free capacity is shared with it.
+- `job admission commitments exceed free capacity plus the probe budget`:
+  capacity was consumed after a long poll was issued; nothing new is
+  admitted until outstanding polls return (about a minute).
+- `declining job offers beyond the admitted capacity`: GitHub assigned more
+  jobs than advertised; the declined jobs are requeued by GitHub.
+- `ambiguous creation not visible yet; holding its capacity`: a container
+  creation timed out; the slot is held up to 4 minutes (or until the
+  container appears).
+
+## Scale set unhealthy: "remote scale set ... no longer exists"
+
+The remote scale set was deleted or recreated in GitHub. The controller
+re-resolves it (creating it again when absent) and adopts the new ID only
+after the runners of the old one drained; until then the scale set provisions
+nothing. Let running jobs finish; exited containers are removed automatically.
+
 ## Multi-scale-set deployments
 
 See the troubleshooting table in

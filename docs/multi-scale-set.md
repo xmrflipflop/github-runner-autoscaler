@@ -97,6 +97,8 @@ global:
   max_runners: 4
   max_concurrent_provisioning: 2
   scheduling: round-robin
+  admission:
+    max_probe_slots: 1
 
 defaults:
   authentication: personal-github-app
@@ -151,6 +153,7 @@ scale_sets:
 | `global.max_runners` | int > 0 | required | Hard limit on runner containers that exist or may exist across all scale sets. |
 | `global.max_concurrent_provisioning` | int > 0 | `2` | Limit on unresolved provisioning (records in the provisioning phase) across all scale sets. |
 | `global.scheduling` | string | `round-robin` | Scheduling policy; only `round-robin`. |
+| `global.admission.max_probe_slots` | int, 0..`max_runners` | `1` | Global demand-discovery probe budget: the maximum number of jobs admitted (advertised to GitHub) beyond free physical capacity across all scale sets ([admission](#job-admission-and-advertised-capacity)). `0` admits nothing beyond free capacity. |
 | `defaults.*` | | | Values inherited by scale sets (see below). |
 | `authentication.<name>.type` | string | required | `github-app` (the only type in file mode). |
 | `authentication.<name>.client_id` | string | required | GitHub App client ID (an App ID is accepted too). |
@@ -260,21 +263,71 @@ physical runners of S   <= S.max_runners          (for every scale set S)
 unresolved provisioning <= global and per-scale-set concurrency limits
 ```
 
-"Physical" counts every runner container that exists or may exist:
-provisioning records (including ambiguous creations whose Docker response was
-lost), registered idle runners, running jobs, unknown recovered runners,
-cleanup-pending containers, and managed containers that belong to no
-configured scale set. Capacity is released only after Docker confirms a
-container is absent. A scale set whose GitHub session failed keeps its
-runners counted.
+### Physical capacity accounting
+
+"Physical" counts every runner container that exists or may exist. The
+accounting keeps separate concepts:
+
+| Concept | What it counts | Counted against |
+| - | - | - |
+| Confirmed physical containers | tracker records holding a container ID: provisioning, idle, running, unknown (recovered), cleanup-pending | their scale set and global |
+| Unresolved creation reservations | provisioning records without a container ID: an intent whose creation is in flight, ambiguous (lost or timed-out Docker response), or found unresolved after a restart | their scale set and global |
+| Untracked owned containers | containers attributed to a scale set that its tracker does not represent yet (appeared after reconciliation, or cannot be adopted) | their scale set and global |
+| Quarantined containers | containers whose ownership cannot be verified (incomplete or conflicting labels, unconfigured local ID, claimed by several scale sets) | global |
+| Available capacity | `global.max_runners` minus all of the above | |
+| Inventory validity | whether the latest complete Docker inventory succeeded | gates provisioning and admission |
+
+A tracked runner and its container count once: a container is represented by
+the record carrying its ID, or by the container-less provisioning record with
+its runner name. The invariant maintained by every decision is
+
+```text
+confirmed physical containers
++ unresolved reservations not represented by containers
++ untracked and quarantined containers          <= global.max_runners
+```
+
+The only exceptions are a reduced limit (administrator) and containers
+appearing from outside the controller's decisions (quarantined, or a delayed
+creation after its reservation was released, see below); both stop further
+provisioning and admission and are reported
+(`global_over_capacity_runners`, `global_quarantined_containers`).
+
+**Shared inventory.** Every 30 s reconciliation pass lists the daemon ONCE,
+attributes each container to exactly one scale set (or quarantines it),
+reconciles every scale set against its share (in a rotating order), and
+restores global accounting from the same listing after reconciliation. A
+scheduling pass triggered by a message that would provision first refreshes
+accounting from a fresh listing. When a listing fails, the inventory is
+invalid: nothing is reconciled, nothing is inferred from the missing listing,
+existing runners are preserved, provisioning and new admission stop
+(`docker` and `scheduler` readiness drop, `global_inventory_valid 0`), and
+everything resumes automatically after the next successful listing.
+
+**Ambiguous creations.** The Docker client cancels a create request when its
+2-minute deadline expires, but the daemon does not abort or roll back a
+creation already in progress; a container can therefore appear after the
+failed call returned, and after a controller restart. Definitive absence
+cannot be established from the client side. The controller therefore:
+
+- releases the reservation at once only when the daemon definitively
+  rejected the request (invalid parameter, missing image: nothing was
+  created);
+- otherwise holds it until BOTH 4 minutes (2 x the create timeout) passed
+  AND two consecutive complete inventories did not contain a container with
+  its runner name; only then is it released (and the identity the JIT
+  configuration created is deregistered);
+- re-attaches a container that appears in time to its reservation (counted
+  once), and adopts one appearing later through its labels (counted again);
+- holds a container-less provisioning intent found in state after a restart
+  the same way, from the restart.
 
 Reservation is atomic across scale sets: the scheduling pass runs inside the
 single event loop and each grant immediately becomes a persisted provisioning
-record that counts as physical. There is no separate reservation counter, so
-nothing can be double-counted when a provisioning record turns into a
-container, and nothing leaks when provisioning fails (the record follows the
-existing failure rules: released when confirmed absent, held while
-ambiguous).
+record that counts as physical. Global and per-scale-set limits are decided by
+the same pure computation from the same snapshot. There is no separate
+reservation counter, so nothing can be double-counted when a provisioning
+record turns into a container.
 
 When limits are reduced (global or per scale set) and physical capacity
 exceeds them, provisioning stops, idle warm-pool runners are withdrawn
@@ -313,37 +366,82 @@ Limitations (by design in this release): no weights or priorities, no
 preemption, no quota hierarchy, no plugins. Fairness is per freed slot, not
 per job duration: a scale set with long jobs holds its runners longer.
 
-## Job acquisition and advertised capacity
+## Job admission and advertised capacity
 
-Each message session tells GitHub how many jobs its scale set can run
-(`maxCapacity`, sent as `X-ScaleSetMaxCapacity` on every poll); GitHub
-assigns at most that many jobs to the scale set, and a job assigned but not
-picked up in time is cancelled and requeued (up to three times). Advertising
-the whole global capacity to every session would let GitHub assign more jobs
-than the controller can run. Instead, after every scheduling pass the
-controller sets each session's capacity with the supported
-`listener.SetMaxRunners`:
+Physical runner capacity and GitHub job admission are distinct: the
+controller bounds the containers it creates, but GitHub decides which jobs it
+assigns to a scale set. Semantics of the pinned `github.com/actions/scaleset`
+v0.5.0, verified in its source and against the live service:
+
+| Question | Answer |
+| - | - |
+| `TotalAssignedJobs` | jobs assigned to the scale set, including running ones; the demand statistic. **An offered job is already counted here when its `JobAvailable` message arrives** (live E2E run 52183388844: the message carrying the offer reported `assigned_jobs 1` while no runner existed). |
+| `TotalAvailableJobs`, `TotalAcquiredJobs` | reported in every statistics object; the SDK documents neither. The controller logs them (`available_jobs`, `acquired_jobs` in `capacity check`) and uses `TotalAvailableJobs > 0` only to order demand discovery, never as demand. |
+| `X-ScaleSetMaxCapacity` | sent by `GetMessage` with each long poll (the listener reads its value when it issues the poll); GitHub assigns against it. **This is the admission decision.** |
+| Outstanding polls | `listener.SetMaxRunners` only affects the NEXT poll; a poll (held up to ~50 s by the service, at most 2 min by the client) keeps the capacity it was issued with. |
+| Selective acquisition | `AcquireJobs` takes explicit request IDs; not acquiring an offered job leaves it to GitHub, which cancels the assignment and requeues the job (README "Job Reassignment", up to three times). Because the job is already counted as assigned, declining does not reduce admission. |
+| Demand with capacity 0 | `TotalAssignedJobs` cannot grow beyond the advertised capacity, so a scale set advertising nothing shows no new demand; whether `TotalAvailableJobs` reveals queued jobs then is not documented (not relied on). |
+| Session replacement | a new session starts with fresh statistics (`Session().Statistics`, processed as the listener's initial message). |
+
+The admission policy (`reconcile.advertise`), applied after every scheduling
+pass:
 
 ```text
-advertised(S) = min(S.max_runners,
-                    runners of S that can serve a job
-                    + S's round-robin share of the free global capacity
-                    (or 1 probe slot when S has room but no share))
+base(S)       = runners of S that exist or are being created and can serve a job
+commitment(S) = max(capacity of S's outstanding poll, advertised(S)) - base(S)
+budget        = free physical capacity + global.admission.max_probe_slots
+sum over S of commitment(S) <= budget
 ```
 
-- The shares of free capacity never sum to more than the free capacity.
-- A scale set blocked behind busy ones advertises one probe slot so GitHub
-  assigns it a waiting job; without it, its demand would never become visible
-  and it could starve. Over-advertisement is therefore bounded by one job per
-  such scale set; that job waits for the next freed slot, which the
-  round-robin scheduler grants in turn.
-- A changed value takes effect on the session's next poll, so a long poll
-  already in flight still uses the previous value.
-- The controller acquires the jobs GitHub offers a session (as before); the
-  offer is already bounded by the capacity that session advertised.
-- Session failures leave no stale reservations: reservations are runner
-  records, not session state. A replaced session continues with the scale
-  set's existing runners.
+1. Jobs already assigned without a runner stay advertised (never below
+   GitHub's own count).
+2. **Free shares**: free physical capacity is advertised round-robin from the
+   cursor, scale sets whose statistics show waiting jobs first; every share is
+   backed by a free runner slot.
+3. **Probes**: up to `max_probe_slots` scale sets (default 1, in total - not
+   per scale set) that have room but no share advertise one extra slot so
+   GitHub assigns them a waiting job and their demand becomes visible.
+   Without a probe a scale set blocked behind a busy one would never show
+   demand and could starve. A probe is leased until its holder completed a
+   long poll carrying it (at most 3 minutes); then the probe cursor moves on,
+   waiting scale sets first, so probes rotate across all waiting scale sets.
+   Only healthy scale sets with current statistics that are not backing off
+   receive probes; an unhealthy scale set never holds one (its demand is
+   invalidated), and a probe-admitted job of a scale set that cannot serve it
+   is released by GitHub's assignment timeout.
+4. **Outstanding polls**: every poll sends the scheduler's latest
+   advertisement, read and recorded as the poll's commitment atomically
+   (`observedSession` wraps `GetMessage`), so capacity a poll still holds is
+   never advertised again to another scale set. When earlier commitments
+   exceed the budget (capacity consumed after a poll was issued, a reduced
+   limit, newly discovered containers), nothing new is admitted until the
+   polls return (`admission_excess`).
+5. **Acquisition check**: before acquiring offered jobs, the controller
+   compares GitHub's assigned count with the scale set's allowance (the
+   larger of the delivering poll's capacity and the current advertisement);
+   offers beyond it are declined (GitHub requeues them,
+   `scale_set_declined_job_offers_total`). Offers of a superseded session are
+   never acquired.
+6. Over a reduced global limit, or while the inventory is invalid, no share
+   and no probe is advertised; existing runners are always advertised
+   (lowering an advertisement never preempts work).
+
+**Maximum excess admission.** At most `max_probe_slots` jobs are admitted
+(assigned by GitHub) beyond free physical capacity across all scale sets,
+plus commitments made before capacity was consumed elsewhere, which drain as
+outstanding polls return. With the previous policy the excess was one job per
+scale set (48 jobs with 50 scale sets sharing 2 slots, see the regression
+test). The bound relies on GitHub honouring `X-ScaleSetMaxCapacity`; the
+controller cannot enforce GitHub-side scheduling, which is why the
+acquisition check exists. `max_probe_slots: 0` admits nothing beyond free
+capacity: a scale set whose demand is invisible then waits until free
+capacity is shared with it (it is served as soon as any slot frees, by the
+free-share rotation).
+
+Jobs admitted by a probe wait for the next freed slot, which the job-first
+round-robin grants in turn; if that takes longer than GitHub's assignment
+timeout the assignment is cancelled and the job requeued (logged as a
+`canceled` job completion; the live saturation test records them).
 
 ## Container ownership and isolation
 
@@ -359,18 +457,29 @@ Every runner container carries the full ownership identity:
 | `io.github-runner-autoscaler.scale-set-name` | remote scale set name |
 | `io.github-runner-autoscaler.runner-name` | runner name (`runner-<uuid>`, unique on the daemon) |
 
-- A scale set lists and removes only containers with its local ID, a matching
-  scope, and (once resolved) a matching remote scale set ID. The remote
-  numeric ID alone is never trusted: identical IDs in different scopes are
-  told apart by the local ID and scope labels.
-- Removal re-inspects the container and refuses any ownership mismatch.
+Ownership is a strict classification (`docker.ClassifyLabels`); missing
+labels are never accepted because other labels match:
+
+| Class | Condition | Treatment |
+| - | - | - |
+| owned | managed, instance, local ID, normalised scope, remote scale set ID equal to the resolved (or, before resolution, the persisted) ID, scale set name (case-insensitive), runner name | tracked, counted, may be removed |
+| legacy (adopter only) | no local ID AND no scope label, remote ID and name of the 1.x scale set, runner name | as owned / unverified |
+| unverified | everything matches but the remote identity is not known yet (neither resolved nor recorded in state) | tracked and counted, **never removed** until the identity is established |
+| conflict / quarantine | claims a scale set but a label is missing or contradicts it (also a current-format container without a local ID: never treated as legacy), claimed by several scale sets, or labelled for an unconfigured scale set | counted globally, never removed, never adopted |
+
+- Removal re-inspects the container and requires the owned class.
   Unmanaged containers and containers of other instances are never touched.
-- Deregistration always uses the scale set's own scoped client and verifies
-  the identity belongs to that scale set's remote ID.
-- Containers of a removed or unknown scale set stay counted against the
-  global limit; startup refuses to run with them
-  ([removing scale sets](#adding-draining-and-removing-scale-sets)), and one
-  appearing at runtime blocks provisioning and drops `scheduler` readiness.
+- Containers are only created with the resolved remote identity, so a
+  current-format container always carries it.
+- Deregistration always uses the scale set's own scoped client, only with a
+  verified remote ID (the resolved one, or one GitHub reported deleted), and
+  GitHub confirms the identity belongs to it.
+- At startup any container that cannot be attributed refuses startup with
+  an actionable list (nothing is removed). At runtime it is quarantined:
+  counted against the global limit, `scheduler` readiness drops, and
+  provisioning of the scale set it claims (if any) stops while other scale
+  sets continue within the remaining capacity. Manual recovery:
+  [operations](operations.md#quarantined-containers).
 - Runners never receive the Docker socket, controller state or credentials
   (unchanged hardened profile).
 
@@ -410,11 +519,48 @@ effects. Startup order:
 2. load the state (a file written by a newer controller is refused, never
    overwritten; a file of another instance that still references runners is
    refused);
-3. ownership checks across Docker and state (below);
-4. per scale set: reconcile persisted records against Docker containers,
-   restore job IDs, resume cleanup and pending deregistrations;
-5. only then start sessions and scheduling, so global capacity accounting is
+3. take ONE Docker inventory and classify every container against the
+   configured identities, verified against the remote identities recorded
+   in state (startup makes no GitHub call);
+4. ownership checks across Docker and state (below); anything that cannot be
+   attributed refuses startup;
+5. per scale set: reconcile persisted records against its share of the same
+   inventory, restore job IDs, resume cleanup (verified containers only) and
+   pending deregistrations (once the remote identity is resolved), hold
+   unresolved provisioning intents;
+6. restore global accounting from the same inventory;
+7. only then start sessions and scheduling, so global capacity accounting is
    complete before the first provisioning decision.
+
+**Session generations.** Every new message session starts a generation and
+invalidates the scale set's cached demand: until its initial statistics were
+processed by the event loop, the scale set's demand is unknown, so another
+scale set's scheduling pass can neither provision nor retire for it from the
+previous session's statistics, and it is not reported healthy. Delayed
+messages of a superseded session never update demand or acquire jobs (their
+job started/completed events are still applied). Physical runners and
+provisioning records are untouched by session changes.
+
+**Replaced remote scale sets.** After a session of a resolved scale set
+fails, the controller asks GitHub whether the cached remote scale set still
+exists (`GetRunnerScaleSetByID`). Only a definitive answer (HTTP 404, an
+empty response, or another name under that ID) invalidates the identity;
+network, authentication and rate-limit errors never do. An invalidated scale
+set becomes unhealthy, stops provisioning and admission, keeps its runners
+counted, and re-resolves the configured scale set (which, like at startup,
+creates it when absent). If the new remote ID differs while runners or
+pending deregistrations of the old identity remain, resolution fails closed
+and is retried; once they drained (identities of the deleted scale set are
+deregistered against it), the empty scale set adopts the replacement.
+
+**State persistence failures.** Operations are classified by durability
+requirement (see [architecture](architecture.md#state-persistence-failure-policy)):
+provisioning, identity bindings (resolution, adopting a replacement) and the
+legacy migration never proceed without a durable write; confirmed-safe
+cleanup (container removal, ownership-checked deregistration) proceeds,
+because the older on-disk record still drives recovery. Any failed write
+marks state unhealthy at once (`state` readiness, `state_healthy 0`) and
+blocks provisioning until a write succeeds again.
 
 ## Adding, draining and removing scale sets
 
@@ -493,7 +639,12 @@ IDs and fixed enumerations, never by job IDs, runner names or tokens:
 | `…_global_physical_runners`, `…_global_available_capacity` | physical runners (all scale sets) and remaining capacity (negative when over) |
 | `…_global_provisioning_reservations` | unresolved provisioning |
 | `…_global_pending_job_demand`, `…_global_active_jobs` | assigned jobs without a runner; runners executing jobs |
-| `…_global_over_capacity_runners`, `…_global_unattributed_containers` | over-capacity after a reduced limit; containers of no configured scale set |
+| `…_global_over_capacity_runners`, `…_global_unattributed_containers`, `…_global_quarantined_containers` | over-capacity; containers no tracker represents (quarantined + untracked); quarantined containers |
+| `…_global_inventory_valid`, `…_state_healthy`, `…_state_write_failures_total` | latest Docker inventory succeeded; persistent state writable |
+| `…_admission_advertised_capacity`, `…_admission_outstanding_poll_capacity` | sum of advertised capacities; sum of capacities of outstanding long polls |
+| `…_admission_unserved_jobs`, `…_admission_committed`, `…_admission_budget`, `…_admission_excess` | assigned jobs without a runner; commitments beyond base; free capacity + probe budget; commitments beyond the budget |
+| `…_admission_probe_slots`, `…_admission_probe_slots_max` | probes advertised; configured budget |
+| `…_event_loop_operation_seconds{kind}`, `…_event_loop_queue_wait_seconds`, `…_event_loop_backlog` | event-loop latency (kind: message, tick, control), wait before an operation ran, operations waiting |
 | `…_scheduler_passes_total`, `…_scheduler_grants_total`, `…_scheduler_yields_total`, `…_scheduler_failures_total`, `…_scheduler_blocked_job_demand` | scheduler decisions and failures |
 | `…_scale_sets_configured`, `…_scale_sets_healthy` | scale set health summary |
 | `…_scale_set_max_runners{scale_set}`, `…_scale_set_desired_runners{scale_set}`, `…_scale_set_physical_runners{scale_set}` | per scale set capacity |
@@ -502,6 +653,7 @@ IDs and fixed enumerations, never by job IDs, runner names or tokens:
 | `…_scale_set_github_session_healthy{scale_set}`, `…_scale_set_resolved{scale_set}` | GitHub session health |
 | `…_scale_set_provisioning_failures_total`, `…_scale_set_cleanup_failures_total`, `…_scale_set_github_api_failures_total`, `…_scale_set_reconciliation_failures_total`, `…_scale_set_jobs_completed_total` | per scale set counters |
 | `…_scale_set_last_successful_reconciliation_unixtime`, `…_scale_set_pending_deregistrations` | reconciliation and identity cleanup |
+| `…_scale_set_demand_known`, `…_scale_set_probe`, `…_scale_set_outstanding_poll_capacity`, `…_scale_set_unserved_jobs`, `…_scale_set_quarantined_containers`, `…_scale_set_declined_job_offers_total` | per scale set admission and quarantine |
 
 The 1.x metric names (`desired_runners`, `idle_runners`, …) remain, now as
 totals across scale sets.
@@ -536,11 +688,13 @@ totals across scale sets.
 | Symptom | Cause and action |
 | - | - |
 | `CONFIG_FILE is set, but legacy scale set variables are also set (…)` | Remove those variables from the controller environment. |
-| `refusing to start: runner ownership cannot be established unambiguously` | A removed or re-identified scale set, or 1.x runners without an adopter, still own runners. Follow the listed instructions (restore the entry with `max_runners: 0` and drain; set `adopt_legacy_runners`). |
+| `refusing to start: runner ownership cannot be established unambiguously` | A removed or re-identified scale set, 1.x runners without an adopter, or containers with incomplete/conflicting ownership labels. Follow the listed instructions (restore the entry with `max_runners: 0` and drain; set `adopt_legacy_runners`; [quarantined containers](operations.md#quarantined-containers)). |
 | `/readyz` `degraded: true`, `scale_sets.<id>.error` | That scale set cannot reach GitHub (credentials, installation access, permissions, label drift of an existing scale set). It retries with backoff; the others are unaffected. |
 | A scale set never gets runners while others do | Check its `…_scale_set_assigned_jobs` (GitHub assigned nothing: label/`runs-on` mismatch) and `…_scale_set_advertised_capacity`; `max_runners: 0` drains it. |
 | `physical runners exceed the global limit (reduced configuration)` | Expected after lowering a limit; it resolves as running jobs finish. |
-| `managed container belongs to no configured scale set` | A container with this instance ID but an unknown local ID appeared; provisioning is blocked until it is removed or its scale set is configured again. |
+| `container quarantined: ownership cannot be verified` | A container of this instance with an unknown local ID, incomplete or conflicting labels appeared at runtime. It holds global capacity, blocks provisioning of the scale set it claims (others continue) and is never touched automatically: [operations](operations.md#quarantined-containers). |
+| `remote scale set no longer exists` | Deleted or recreated in GitHub; re-resolved automatically, a replacement is adopted once the old runners drained. |
+| `Docker inventory failed` / `persistent state write failed` | Provisioning and new admission are paused until the daemon answers / the state is writable again; running jobs are preserved. |
 
 ## Security and resource limitations
 
