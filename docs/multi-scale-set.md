@@ -439,6 +439,15 @@ capacity: a scale set whose demand is invisible then waits until free
 capacity is shared with it (it is served as soon as any slot frees, by the
 free-share rotation).
 
+**Accounting freshness.** Provisioning always uses a fresh inventory (a
+pass that did not take one refreshes accounting before granting). Free
+shares and probes advertised by message-triggered passes between ticks use
+the accounting of the latest inventory (at most one 30 s tick old): a
+container created outside the controller in that window can be
+over-admitted until the next tick, never over-provisioned. A poll that
+returned a message keeps its capacity committed until the event loop
+processed the message.
+
 Jobs admitted by a probe wait for the next freed slot, which the job-first
 round-robin grants in turn; if that takes longer than GitHub's assignment
 timeout the assignment is cancelled and the job requeued (logged as a

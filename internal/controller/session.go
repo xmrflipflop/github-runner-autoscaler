@@ -216,12 +216,18 @@ func (c *Controller) setSession(s listener.Client) uint64 {
 	defer c.mu.Unlock()
 	c.session = s
 	c.polling = false
+	c.delivering = false
+	// Demand of the previous (or ended) session is never used again.
+	c.lastStats = nil
 	if s != nil {
 		c.sessionGen++
-		c.lastStats = nil
 		c.sessionDown = false
 		c.sessionOK = false
 		c.sessionError = ""
+	} else {
+		// The listener returned: no session until the supervisor opened a
+		// new one (Close may still take a while).
+		c.sessionDown = true
 	}
 	return c.sessionGen
 }
@@ -236,6 +242,7 @@ func (c *Controller) markSessionDown(err error) {
 	c.sessionOK = false
 	c.lastStats = nil
 	c.polling = false
+	c.delivering = false
 	if err != nil {
 		c.sessionError = c.registry.RedactError(err).Error()
 	}
@@ -253,7 +260,8 @@ func (c *Controller) beginPoll() int {
 	return c.polled
 }
 
-// endPoll records that the outstanding long poll returned.
+// endPoll records that the outstanding long poll returned without a
+// message: its commitment ends.
 func (c *Controller) endPoll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -262,6 +270,29 @@ func (c *Controller) endPoll() {
 	}
 	c.polling = false
 	c.polls++
+}
+
+// pollDelivered records that the long poll returned a message. Its capacity
+// stays committed until the event loop processed the message (whose
+// statistics then account the jobs GitHub assigned against it); until then
+// another scale set's pass must not reuse that capacity.
+func (c *Controller) pollDelivered() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.polling {
+		c.lastPolled = c.polled
+		c.delivering = true
+	}
+	c.polls++
+}
+
+// messageProcessed ends the commitment of a delivered poll. Callers hold
+// c.mu.
+func (c *Controller) messageProcessedLocked() {
+	if c.delivering {
+		c.delivering = false
+		c.polling = false
+	}
 }
 
 // pollState returns the outstanding poll (if any), its capacity, and the

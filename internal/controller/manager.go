@@ -722,7 +722,9 @@ func (m *Manager) poolState(c *Controller) reconcile.PoolState {
 	shutdown := m.ShutdownRequested()
 	untracked := m.untracked[c.ss.ID]
 	physical := c.tracker.Physical() + untracked
-	advertisable := resolved && !sessionDown && !shutdown
+	// A scale set with quarantined containers claiming it cannot provision,
+	// so it admits nothing beyond its existing runners either.
+	advertisable := resolved && !sessionDown && !shutdown && c.quarantined == 0
 	ps := reconcile.PoolState{
 		ID:                        c.ss.ID,
 		MaxRunners:                c.ss.MaxRunners,
@@ -739,7 +741,7 @@ func (m *Manager) poolState(c *Controller) reconcile.PoolState {
 		Advertisable:  advertisable,
 		Polling:       polling,
 		Polled:        polled,
-		ProbeEligible: advertisable && stats != nil && !backingOff && c.quarantined == 0,
+		ProbeEligible: advertisable && stats != nil && !backingOff,
 		ProbeHeld:     m.leases.Held(c.ss.ID, polls, time.Now().UnixNano(), int64(probeLeaseMax)),
 	}
 	if stats != nil {
@@ -759,10 +761,13 @@ func (m *Manager) limits() reconcile.GlobalLimits {
 	return reconcile.GlobalLimits{
 		MaxRunners:                m.cfg.Global.MaxRunners,
 		MaxConcurrentProvisioning: m.cfg.Global.MaxConcurrentProvisioning,
-		Unattributed:              m.unattributed,
-		MaxProbeSlots:             m.cfg.Global.MaxProbeSlots,
-		// Admission beyond existing runners requires complete accounting.
-		Blocked: !m.inventoryValid(),
+		// Untracked containers are already part of their scale set's
+		// Physical; only quarantined ones are global-only.
+		Unattributed:  m.quarantined,
+		MaxProbeSlots: m.cfg.Global.MaxProbeSlots,
+		// Admission beyond existing runners requires complete accounting
+		// and the ability to provision (durable intents).
+		Blocked: !m.inventoryValid() || !m.stateHealthy(),
 	}
 }
 
@@ -1126,6 +1131,15 @@ func (c *Controller) resolve(ctx context.Context, rs *scaleset.RunnerScaleSet) e
 	sec, _ := c.mgr.store.Section(c.ss.ID)
 	owns := c.tracker.Physical() > 0 || len(c.pendingDeregister) > 0
 	if sec.RemoteID != 0 && sec.RemoteID != rs.ID && owns {
+		// The configured scale set now has another ID: the recorded one was
+		// replaced. Its leftover identities are deregistered against it
+		// (GitHub verifies each runner belongs to it) so the scale set can
+		// drain; after a restart nothing else would record it.
+		if c.invalidatedID == 0 {
+			c.mu.Lock()
+			c.invalidatedID = sec.RemoteID
+			c.mu.Unlock()
+		}
 		return fmt.Errorf("remote scale set %q is now id %d, but this scale set still owns runners registered to id %d; "+
 			"the remote scale set was replaced. Drain the runners first (they are preserved and still counted), or remove them manually after confirming no job runs",
 			c.ss.Name, rs.ID, sec.RemoteID)

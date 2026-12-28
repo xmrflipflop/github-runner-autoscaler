@@ -157,6 +157,9 @@ type Controller struct {
 	polled     int
 	lastPolled int
 	polls      uint64
+	// delivering: the poll returned a message not yet processed by the
+	// event loop; its capacity stays committed (polling stays true).
+	delivering bool
 	// invalidatedID is the remote scale set ID GitHub definitively reported
 	// deleted or replaced while this scale set still referenced it (0 =
 	// none). Identities of runners registered to it are still deregistered
@@ -340,7 +343,11 @@ type observedSession struct {
 func (s *observedSession) GetMessage(ctx context.Context, lastMessageID, _ int) (*scaleset.RunnerScaleSetMessage, error) {
 	capacity := s.ctrl.beginPoll()
 	msg, err := s.Client.GetMessage(ctx, lastMessageID, capacity)
-	s.ctrl.endPoll()
+	if err == nil && msg != nil {
+		s.ctrl.pollDelivered()
+	} else {
+		s.ctrl.endPoll()
+	}
 	if err == nil || !errors.Is(err, context.Canceled) {
 		s.ctrl.recordSessionPoll(err)
 	}
@@ -724,6 +731,11 @@ func (c *Controller) handleMessageGen(ctx context.Context, gen uint64, msg *scal
 
 	c.mu.Lock()
 	current := gen == c.sessionGen
+	if current {
+		// The message's statistics now account the jobs GitHub assigned
+		// against the delivering poll.
+		c.messageProcessedLocked()
+	}
 	if current && msg != nil && msg.Statistics != nil {
 		c.lastStats = msg.Statistics
 		// The session is healthy once its (initial) statistics were
