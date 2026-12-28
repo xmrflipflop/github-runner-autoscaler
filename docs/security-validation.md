@@ -216,6 +216,19 @@ have run on the hardened runner container (E2E). What remains:
   controller per scale set.
 - Multiple scale sets share one daemon, its resource budget, its default
   bridge network and the host kernel (not hostile-tenant isolation).
+- A container creation the daemon completes after its ambiguous reservation
+  expired (4 minutes + two inventories) exceeds the runner limit until that
+  container is retired; it is adopted, counted, reported
+  (`scale_set_late_creations_total`) and pauses provisioning meanwhile. The
+  limit is therefore enforced at every decision, not unconditionally.
+- Job admission beyond free capacity relies on GitHub honouring
+  `X-ScaleSetMaxCapacity`; the controller can decline offers but cannot
+  prevent assignment.
+- The `e2e` environment holding the E2E credentials has no protection rules
+  or deployment-branch policy (repository setting, owner decision; see
+  `docs/operations.md`, "Release qualification").
+- Event-loop GitHub and Docker calls stay synchronous (bounded by budgets);
+  asynchronous workers are deferred to pilot measurements.
 
 ## Ephemeral state validation
 
@@ -343,6 +356,50 @@ reservation, a container without a scope label was quarantined (counted:
 physical 2 over limit 1, not removed, not adopted, `scheduler` readiness
 false), and provisioning stayed blocked while the state directory was
 unwritable and resumed automatically.
+
+### Final remediation (admission atomicity, late creations, qualification)
+
+Branch `fix/admission-atomicity-final-remediation` at `d3bdb3d`:
+
+| Suite | Run | Result |
+| - | - | - |
+| CI (unit, race, lint, workflow tests incl. `qualify_test.sh`, `e2e_credentials_test.py`) | 52232995916 | passed |
+| Security | 52232995912 | passed |
+| Resource limits | 52233066585 | passed |
+| Integration, both Compose stacks from fresh volumes, required mode | 52233060465 | rootless-dind 22/22, multi-scale-set 22/22, 0 skipped |
+| Live E2E, cross-repository required | 52233063495 | 48 passed, 0 failed, 0 skipped |
+
+Regression tests: `TestAdmissionPassIsAtomicWithPollCreation` (strict and
+bounded-probe mode, `-race`; without the admission coordinator it admitted 2
+jobs for 1 slot and 3 for 1 slot + 1 probe),
+`TestScheduleStandingAdvertisementBlocksOtherWarmPools`,
+`TestLateContainerAfterReservationExpiry`.
+
+Cross-repository execution (52233063495): `TestMultiScaleSetLive` 3
+successful runs in `github-runner-autoscaler-e2e-test` and 3 in
+`github-runner-autoscaler-e2e-test-2`; `TestAdmissionSaturationLive` 4 and 2.
+
+Admission under sustained saturation (same scenario as above). What is
+measured: runner containers on the daemon (sampled every 2 s) and the
+controller's own scheduler view sampled every 500 ms; "assigned-but-unserved"
+is `TotalAssignedJobs` minus runners that exist or are being created (GitHub
+counts a job as assigned before it is acquired, so it is not an acquisition
+count).
+
+| Measurement | 52233063495 |
+| - | - |
+| Maximum runner containers on the daemon | 2 (A 2, B 1) |
+| Maximum physical runners (metrics) | 2 |
+| Maximum sum of advertised capacity | 3 (2 runners + 1 probe) |
+| Maximum assigned-but-unserved jobs | 1 (beyond free capacity: 1 = the probe budget) |
+| Maximum probe slots advertised at once | 1 |
+| Maximum admission commitments / excess | 2 / 0 |
+| Maximum outstanding poll capacity | 3 |
+| Inventory invalid samples | 0 |
+| Cancelled assignments (requeues) | 0 |
+| Waiting time A (created -> started) | 3 s, 4 s, 2 m 50 s, 3 m 12 s |
+| Waiting time B | 2 m 56 s, 3 m 25 s |
+| Eventual execution | all 6 runs succeeded |
 
 Failure-isolation measurement: unit test only (see
 `docs/architecture.md`, "Failure isolation"); no live latency measurement was
