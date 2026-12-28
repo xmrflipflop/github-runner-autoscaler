@@ -250,9 +250,12 @@ recovery** (below), which runs the same gate.
 
 **Securing the `e2e` environment.** Its secrets are available to any
 workflow run of a branch that references the environment, so restrict who
-can obtain them in the repository settings: limit *Deployment branches* to
-`main` and the branches used for qualification, and add *Required
-reviewers*. The repository's own workflows never expose them to pull request
+can obtain them in the repository settings: limit *Deployment branches and
+tags* to `main` and the qualification refs, and add *Required reviewers*.
+This repository allows the branch `main` and the tags `v*` (release tags, for
+re-qualifying a release after `main` moved on) and requires the maintainer's
+approval of every E2E deployment; runs dispatched on other branches are
+rejected. The repository's own workflows never expose them to pull request
 code (no `pull_request_target`, `e2e.yaml` is dispatch-only; enforced by
 `e2e_credentials_test.py`).
 

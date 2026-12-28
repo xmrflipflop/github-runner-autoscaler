@@ -95,11 +95,15 @@ go mod verify
   and publish.yaml `qualify` ENFORCES it (see Release section).
   Test repos: github-runner-autoscaler-e2e-test and
   github-runner-autoscaler-e2e-test-2 (both private; the latter is set as
-  E2E_SECOND_GITHUB_URL in the `e2e` environment). As of 2026-12-28 the
-  `e2e` environment has NO protection rules and no deployment-branch policy
-  (owner decision pending; docs/operations.md recommends main-only +
-  required reviewers). All E2E runs so far were dispatched on feature
-  branches, never on main.
+  E2E_SECOND_GITHUB_URL in the `e2e` environment). Since 2026-12-28 the
+  `e2e` environment allows deployments from `main` and tags `v*` only and requires a
+  reviewer (xmrflipflop, self-review allowed: single maintainer), so E2E
+  can no longer run on feature branches; approve the pending deployment.
+- Repository rulesets on `main`: "protect main" (PR + 1 approval, no
+  deletion/force push; admins may bypass for PR merges) and "require CI and
+  Security checks" (the 3 CI + 4 Security job names, GitHub Actions app
+  15368, NO bypass). Renaming any of those jobs requires updating the
+  ruleset, otherwise every PR is blocked.
 - Compose drift: `python3 test/compose/hardening_test.py` (CI lint) keeps
   examples/multi-scale-set identical in hardening to examples/rootless-dind
   (`extends` cannot be used: Compose interpolates the whole base file).
@@ -440,7 +444,8 @@ go mod verify
 - Dependency updates use **Renovate** (`renovate.json`), not Dependabot.
   minor/patch/digest/pin updates automerge (`automergeType: pr`,
   `platformAutomerge: false`: Renovate merges only when ALL checks pass;
-  main has no required checks, so native auto-merge is not relied on).
+  native auto-merge is not relied on). The 1-approval rule on main blocks
+  Renovate's own merge unless the owner approves or exempts the app.
   Majors stay manual.
 - The old tag-based `.github/workflows/release.yaml` was removed; do not
   reintroduce a tag-push release trigger.

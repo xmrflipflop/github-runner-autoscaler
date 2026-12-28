@@ -117,7 +117,7 @@
       ]
     },
     {
-      "description": "Automerge non-major updates once every status check on the PR passes. Renovate merges itself (platformAutomerge false): main has no required checks, so it is Renovate that waits for green CI. Major updates stay manual.",
+      "description": "Automerge non-major updates once every status check on the PR passes. Renovate merges itself (platformAutomerge false) and waits for green CI; main additionally requires the CI and Security checks (repository ruleset). Major updates stay manual.",
       "matchUpdateTypes": [
         "minor",
         "patch",

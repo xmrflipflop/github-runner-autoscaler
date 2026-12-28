@@ -224,9 +224,11 @@ have run on the hardened runner container (E2E). What remains:
 - Job admission beyond free capacity relies on GitHub honouring
   `X-ScaleSetMaxCapacity`; the controller can decline offers but cannot
   prevent assignment.
-- The `e2e` environment holding the E2E credentials has no protection rules
-  or deployment-branch policy (repository setting, owner decision; see
-  `docs/operations.md`, "Release qualification").
+- The `e2e` environment holding the E2E credentials accepts deployments from
+  `main` and release tags (`v*`) only and requires a reviewer. With a single maintainer the reviewer
+  is the dispatcher (self-review allowed), so the gate prevents feature-branch
+  and unattended use, not a compromised maintainer account (see
+  `docs/operations.md`, "Securing the `e2e` environment").
 - Event-loop GitHub and Docker calls stay synchronous (bounded by budgets);
   asynchronous workers are deferred to pilot measurements.
 
