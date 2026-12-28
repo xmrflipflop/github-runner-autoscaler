@@ -438,6 +438,10 @@ go mod verify
   The Mend Renovate GitHub App must be installed; config alone never runs.
 - All GitHub Actions are pinned to full commit SHAs. Verify with actionlint.
 - Dependency updates use **Renovate** (`renovate.json`), not Dependabot.
+  minor/patch/digest/pin updates automerge (`automergeType: pr`,
+  `platformAutomerge: false`: Renovate merges only when ALL checks pass;
+  main has no required checks, so native auto-merge is not relied on).
+  Majors stay manual.
 - The old tag-based `.github/workflows/release.yaml` was removed; do not
   reintroduce a tag-push release trigger.
 

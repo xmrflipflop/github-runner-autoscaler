@@ -42,7 +42,8 @@ make fmt vet test-race govulncheck
   Release Please derives versions and `CHANGELOG.md` from them; never
   hand-edit released changelog sections.
 - Dependency updates arrive as Renovate PRs (see below) and must pass CI;
-  they are never deployed automatically.
+  non-major updates are automerged once every check passes, major updates
+  need a manual review. Nothing is ever deployed automatically.
 
 ## Dependency updates (Renovate)
 
@@ -64,6 +65,14 @@ What Renovate tracks:
   `<image>:<tag>@sha256:<digest>` so Renovate updates the readable tag and
   the immutable digest together in one PR.
 - The Go version pinned in workflows.
+
+Automerge: minor, patch, digest and pin updates are merged by Renovate itself
+(`platformAutomerge: false`) once **every** status check on the PR has
+passed; a failing or pending check blocks the merge. `main` has no branch
+protection or required checks, so GitHub native auto-merge is not used.
+Major updates are never automerged. An automerged `chore(deps)` commit
+publishes `edge` and updates the Release Please PR; stable releases still
+need the release PR merged manually and a qualifying E2E run on that tree.
 
 Commit types and releases:
 

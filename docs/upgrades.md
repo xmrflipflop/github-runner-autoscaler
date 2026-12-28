@@ -210,7 +210,9 @@ self-hosted Renovate) themselves.
 
 Dependency PRs for shipped content (Go modules, base images, example images)
 use `chore(deps)` and produce a patch release through Release Please;
-CI-only updates use `ci(deps)` and do not release. See CONTRIBUTING.md.
+CI-only updates use `ci(deps)` and do not release. Non-major updates (minor,
+patch, digest, pin) are automerged by Renovate once every PR check passes;
+major updates need manual review. See CONTRIBUTING.md.
 
 ## State backup and recovery
 
