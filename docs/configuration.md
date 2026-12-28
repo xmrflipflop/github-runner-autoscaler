@@ -63,7 +63,11 @@ probe budget, `global.admission.max_probe_slots` in the configuration file
 runners, and runners being cleaned up or in an unknown state whose container
 still exists. Capacity is released only after a container's removal is
 confirmed. Containers recovered after a restart whose state cannot be
-established therefore still count against the limit.
+established therefore still count against the limit. A creation whose
+Docker response was lost holds its slot for a bounded window (4 minutes and
+two inventories); a container the daemon creates after that is adopted and
+counted, but exceeds the limit until it is retired
+([residual risk](multi-scale-set.md#physical-capacity-accounting)).
 
 ## Images
 

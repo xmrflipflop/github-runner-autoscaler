@@ -229,7 +229,7 @@ func TestScheduleInvariantsRandomised(t *testing.T) {
 				MaxRunners: maxR, MinIdleRunners: rng.Intn(maxR + 1), MaxConcurrentProvisioning: 1 + rng.Intn(3),
 				Physical: phys, InFlight: inflight, Serving: phys - rng.Intn(phys+1-inflight), Idle: idle,
 				Assigned: rng.Intn(8), DemandKnown: rng.Intn(5) > 0, Eligible: rng.Intn(4) > 0, Advertisable: adv,
-				Polling: adv && rng.Intn(2) == 0, Polled: rng.Intn(6), Waiting: rng.Intn(3) == 0,
+				Polling: adv && rng.Intn(2) == 0, Polled: rng.Intn(6), Advertised: rng.Intn(4), Waiting: rng.Intn(3) == 0,
 				ProbeEligible: adv && rng.Intn(4) > 0, ProbeHeld: rng.Intn(5) == 0,
 			}
 			if lim.Blocked {
@@ -417,5 +417,34 @@ func TestScheduleOwnPollDoesNotBlockOwnWarmPool(t *testing.T) {
 	plan = Schedule([]PoolState{other, warm}, probeLimits(1, 1), 0)
 	if plan.Grants[1] != 0 {
 		t.Fatalf("grants = %v, want the slot committed to the other scale set's poll kept", plan.Grants)
+	}
+}
+
+// TestScheduleStandingAdvertisementBlocksOtherWarmPools: grants are
+// provisioned after the plan (with network calls), while a scale set's
+// listener may start a poll with its standing advertisement at any moment.
+// Capacity advertised to another scale set is therefore committed against
+// warm pools even when no poll is outstanding at planning time; a scale
+// set's own advertisement never blocks its own warm runner.
+func TestScheduleStandingAdvertisementBlocksOtherWarmPools(t *testing.T) {
+	other := pool("other", 2, 0)
+	other.Advertised = 1 // standing free share, between two polls
+	warm := pool("warm", 2, 0)
+	warm.MinIdleRunners = 1
+	plan := Schedule([]PoolState{other, warm}, probeLimits(1, 1), 0)
+	if plan.Grants[1] != 0 {
+		t.Fatalf("grants = %v, want the slot advertised to the other scale set kept", plan.Grants)
+	}
+
+	other.Advertised = 0
+	plan = Schedule([]PoolState{other, warm}, probeLimits(1, 1), 0)
+	if plan.Grants[1] != 1 {
+		t.Fatalf("grants = %v, want the warm runner once nothing is advertised elsewhere", plan.Grants)
+	}
+
+	warm.Advertised = 1 // its own standing advertisement
+	plan = Schedule([]PoolState{other, warm}, probeLimits(1, 1), 0)
+	if plan.Grants[1] != 1 {
+		t.Fatalf("grants = %v, want the warm runner despite its own advertisement", plan.Grants)
 	}
 }

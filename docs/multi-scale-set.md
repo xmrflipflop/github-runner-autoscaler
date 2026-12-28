@@ -150,7 +150,7 @@ scale_sets:
 | Key | Type | Default | Meaning |
 | - | - | - | - |
 | `version` | int | required | Schema version. Only `1` is supported. |
-| `global.max_runners` | int > 0 | required | Hard limit on runner containers that exist or may exist across all scale sets. |
+| `global.max_runners` | int > 0 | required | Limit on runner containers that exist or may exist across all scale sets (enforced at every decision; see [ambiguous creations](#physical-capacity-accounting) for the one bounded, reported exception). |
 | `global.max_concurrent_provisioning` | int > 0 | `2` | Limit on unresolved provisioning (records in the provisioning phase) across all scale sets. |
 | `global.scheduling` | string | `round-robin` | Scheduling policy; only `round-robin`. |
 | `global.admission.max_probe_slots` | int, 0..`max_runners` | `1` | Global demand-discovery probe budget: the maximum number of jobs admitted (advertised to GitHub) beyond free physical capacity across all scale sets ([admission](#job-admission-and-advertised-capacity)). `0` admits nothing beyond free capacity. |
@@ -323,9 +323,42 @@ cannot be established from the client side. The controller therefore:
 - holds a container-less provisioning intent found in state after a restart
   the same way, from the restart.
 
+**Residual risk: temporary over-capacity after a late creation.** The
+timed release is a deliberate trade-off, not proof of absence: a daemon that
+is still processing the request after 4 minutes and two inventories can
+create the container after its slot was given to another runner, so
+`global.max_runners` (and the scale set's `max_runners`) is then exceeded by
+that container until it is removed. Holding reservations until a container
+appears would instead lose a slot permanently (across restarts too) for
+every creation that never materialises. When it happens:
+
+- the late container is adopted through its labels (re-attached to its
+  released record, or adopted as untracked after that record was
+  garbage-collected, 10 minutes after creation) and counted exactly once;
+- it is reported: warning `container of an ambiguous creation appeared after
+  its capacity reservation was released` and
+  `scale_set_late_creations_total` (re-attached case), plus
+  `global_over_capacity_runners`;
+- while over capacity no runner is provisioned and nothing is admitted
+  beyond existing runners and already-assigned jobs (no free share, no
+  probe), and idle warm-pool runners are withdrawn;
+- the container is removed by the normal paths: its runner identity was
+  deregistered when the reservation was released, so it never becomes ready
+  and is retired after `registration_timeout` (fresh GitHub lookup), or
+  removed as soon as it exits. If that deregistration failed, the runner may
+  register and run one job before it is removed.
+
+The over-capacity is therefore bounded by the number of late creations
+(each needs a create request the daemon kept processing for more than 4
+minutes after the client gave up) and lasts at most about
+`registration_timeout` plus one reconciliation interval per late container.
+`TestLateContainerAfterReservationExpiry` reproduces it.
+
 Reservation is atomic across scale sets: the scheduling pass runs inside the
 single event loop and each grant immediately becomes a persisted provisioning
-record that counts as physical. Global and per-scale-set limits are decided by
+record that counts as physical (job admission, which listener goroutines
+commit concurrently, is made atomic separately: see
+[job admission](#job-admission-and-advertised-capacity)). Global and per-scale-set limits are decided by
 the same pure computation from the same snapshot. There is no separate
 reservation counter, so nothing can be double-counted when a provisioning
 record turns into a container.
@@ -417,13 +450,29 @@ sum over S of commitment(S) <= budget
    exceed the budget (capacity consumed after a poll was issued, a reduced
    limit, newly discovered containers), nothing new is admitted until the
    polls return (`admission_excess`).
-5. **Acquisition check**: before acquiring offered jobs, the controller
+5. **Atomic admission across scale sets**: listeners issue polls
+   concurrently with the event loop. One admission coordinator (a single
+   in-memory lock) serialises every poll commitment change (poll start,
+   return, delivery, message processing, session replacement) with the
+   pass's snapshot of all commitments, its plan and the update of every
+   scale set's advertisement. A poll therefore either is in the snapshot
+   (its capacity stays committed) or carries the new advertisement; it can
+   never start with an advertisement the pass is moving to another scale
+   set. The lock is never held across a network call: polls, GitHub and
+   Docker calls run outside it, so a session waits at most for one pass's
+   in-memory computation. Warm-pool grants, which are provisioned after
+   network calls, treat every scale set's standing advertisement (what its
+   next poll would carry) as committed, like an outstanding poll.
+   `TestAdmissionPassIsAtomicWithPollCreation` pauses a pass after its
+   snapshot and starts a poll with the previous advertisement, in strict
+   (`max_probe_slots: 0`) and bounded-probe mode.
+6. **Acquisition check**: before acquiring offered jobs, the controller
    compares GitHub's assigned count with the scale set's allowance (the
    larger of the delivering poll's capacity and the current advertisement);
    offers beyond it are declined (GitHub requeues them,
    `scale_set_declined_job_offers_total`). Offers of a superseded session are
    never acquired.
-6. Over a reduced global limit, or while the inventory is invalid, no share
+7. Over a reduced global limit, or while the inventory is invalid, no share
    and no probe is advertised; existing runners are always advertised
    (lowering an advertisement never preempts work).
 
@@ -652,7 +701,7 @@ IDs and fixed enumerations, never by job IDs, runner names or tokens:
 | `…_global_over_capacity_runners`, `…_global_unattributed_containers`, `…_global_quarantined_containers` | over-capacity; containers no tracker represents (quarantined + untracked); quarantined containers |
 | `…_global_inventory_valid`, `…_state_healthy`, `…_state_write_failures_total` | latest Docker inventory succeeded; persistent state writable |
 | `…_admission_advertised_capacity`, `…_admission_outstanding_poll_capacity` | sum of advertised capacities; sum of capacities of outstanding long polls |
-| `…_admission_unserved_jobs`, `…_admission_committed`, `…_admission_budget`, `…_admission_excess` | assigned jobs without a runner; commitments beyond base; free capacity + probe budget; commitments beyond the budget |
+| `…_admission_assigned_unserved_jobs`, `…_admission_committed`, `…_admission_budget`, `…_admission_excess` | jobs GitHub counts as assigned (`TotalAssignedJobs`) beyond the runners that exist or are being created for them (assigned, not necessarily acquired: GitHub counts a job as assigned before it is acquired); commitments beyond base; free capacity + probe budget; commitments beyond the budget |
 | `…_admission_probe_slots`, `…_admission_probe_slots_max` | probes advertised; configured budget |
 | `…_event_loop_operation_seconds{kind}`, `…_event_loop_queue_wait_seconds`, `…_event_loop_backlog` | event-loop latency (kind: message, tick, control), wait before an operation ran, operations waiting |
 | `…_scheduler_passes_total`, `…_scheduler_grants_total`, `…_scheduler_yields_total`, `…_scheduler_failures_total`, `…_scheduler_blocked_job_demand` | scheduler decisions and failures |
@@ -663,7 +712,8 @@ IDs and fixed enumerations, never by job IDs, runner names or tokens:
 | `…_scale_set_github_session_healthy{scale_set}`, `…_scale_set_resolved{scale_set}` | GitHub session health |
 | `…_scale_set_provisioning_failures_total`, `…_scale_set_cleanup_failures_total`, `…_scale_set_github_api_failures_total`, `…_scale_set_reconciliation_failures_total`, `…_scale_set_jobs_completed_total` | per scale set counters |
 | `…_scale_set_last_successful_reconciliation_unixtime`, `…_scale_set_pending_deregistrations` | reconciliation and identity cleanup |
-| `…_scale_set_demand_known`, `…_scale_set_probe`, `…_scale_set_outstanding_poll_capacity`, `…_scale_set_unserved_jobs`, `…_scale_set_quarantined_containers`, `…_scale_set_declined_job_offers_total` | per scale set admission and quarantine |
+| `…_scale_set_demand_known`, `…_scale_set_probe`, `…_scale_set_outstanding_poll_capacity`, `…_scale_set_assigned_unserved_jobs`, `…_scale_set_quarantined_containers`, `…_scale_set_declined_job_offers_total` | per scale set admission and quarantine |
+| `…_scale_set_late_creations_total{scale_set}` | containers of timed-out creations that appeared after their reservation was released (temporary over-capacity, see [physical capacity accounting](#physical-capacity-accounting)) |
 
 The 1.x metric names (`desired_runners`, `idle_runners`, …) remain, now as
 totals across scale sets.

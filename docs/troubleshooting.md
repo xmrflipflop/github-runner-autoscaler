@@ -142,6 +142,12 @@ configuration. It holds capacity and is never touched automatically; follow
 - `ambiguous creation not visible yet; holding its capacity`: a container
   creation timed out; the slot is held up to 4 minutes (or until the
   container appears).
+- `container of an ambiguous creation appeared after its capacity reservation
+  was released`: the daemon completed a timed-out creation after the hold
+  (`scale_set_late_creations_total` increments). The container is counted,
+  provisioning pauses while over capacity, and the container is retired
+  after the registration timeout. Repeated occurrences mean the daemon takes
+  minutes to create containers: check its storage driver, disk and load.
 
 ## Scale set unhealthy: "remote scale set ... no longer exists"
 

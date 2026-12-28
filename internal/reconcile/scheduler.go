@@ -46,6 +46,14 @@ type PoolState struct {
 	// advertisement (listener.SetMaxRunners only affects the next poll).
 	Polling bool
 	Polled  int
+	// Advertised is the scale set's standing advertisement: the capacity
+	// its next long poll carries until a scheduling pass replaces it. The
+	// replacement is atomic with poll creation (the controller's admission
+	// coordinator), but grants are provisioned with network calls in
+	// between, while a poll may start with the standing value at any
+	// moment. Warm-pool grants therefore treat it as committed, like an
+	// outstanding poll.
+	Advertised int
 	// Waiting reports that GitHub's statistics show jobs matching the scale
 	// set that are not assigned to it yet (TotalAvailableJobs > 0). It only
 	// orders demand discovery (free shares and probes); it never creates a
@@ -116,9 +124,12 @@ type Admission struct {
 	Advertised int
 	// Outstanding is the sum of the capacities of outstanding long polls.
 	Outstanding int
-	// Unserved counts jobs GitHub assigned that no runner serves yet
-	// (acquired-but-unserved), from the latest statistics.
-	Unserved int
+	// AssignedUnserved counts jobs GitHub counts as assigned to a scale set
+	// (TotalAssignedJobs, from the latest statistics) beyond the runners
+	// that exist or are being created for it. Such a job may or may not
+	// have been acquired yet: GitHub counts it before acquisition, so this
+	// is assigned-but-unserved, not acquired-but-unserved.
+	AssignedUnserved int
 	// Committed is the sum over scale sets of max(outstanding poll,
 	// advertised) beyond base: the jobs GitHub may assign without a runner.
 	Committed int
@@ -285,21 +296,25 @@ func ScheduleRotating(pools []PoolState, lim GlobalLimits, cursor, probeCursor i
 	}
 
 	// 2. Warm pools, from capacity not reserved for remaining job demand
-	// nor committed to OTHER scale sets' outstanding long polls (GitHub may
-	// still assign jobs against those, and they must find capacity). A
-	// scale set's own poll commitment does not block its own warm runner:
-	// that runner serves exactly the job its poll may receive, so granting
-	// it turns the commitment into a runner instead of adding to it.
+	// nor committed to OTHER scale sets' admission: their outstanding long
+	// polls and their standing advertisements, which a poll may carry
+	// before this pass replaces them (GitHub may assign jobs against both,
+	// and those jobs must find capacity). A scale set's own commitment does
+	// not block its own warm runner: that runner serves exactly the job its
+	// poll may receive, so granting it turns the commitment into a runner
+	// instead of adding to it.
 	reserved := 0
 	slack := make([]int, n)
 	for i, p := range pools {
 		if p.Eligible {
 			reserved += remaining[i]
 		}
+		commit := maxInt(p.Advertised, 0)
 		if p.Polling {
-			served := minInt(p.cap(), maxInt(p.Serving, 0)+plan.JobGrants[i])
-			slack[i] = maxInt(p.Polled-served-remaining[i], 0)
+			commit = maxInt(commit, p.Polled)
 		}
+		served := minInt(p.cap(), maxInt(p.Serving, 0)+plan.JobGrants[i])
+		slack[i] = maxInt(commit-served-remaining[i], 0)
 	}
 	totalSlack := 0
 	for _, x := range slack {
@@ -480,7 +495,7 @@ func advertise(pools []PoolState, lim GlobalLimits, cursor, probeCursor int, gra
 		if p.DemandKnown {
 			unserved := maxInt(minInt(p.cap(), p.Assigned)-base[i], 0)
 			extra[i] = unserved
-			a.Unserved += maxInt(p.Assigned-maxInt(p.Serving, 0)-grants[i], 0)
+			a.AssignedUnserved += maxInt(p.Assigned-maxInt(p.Serving, 0)-grants[i], 0)
 		}
 		committed += maxInt(held[i], extra[i])
 	}

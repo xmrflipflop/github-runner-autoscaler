@@ -91,10 +91,15 @@ go mod verify
   `E2E_REQUIRE_CROSS_REPOSITORY=true` (the workflow default,
   `require_cross_repository` input) makes it mandatory and fails without
   executed jobs in both repos (`CROSS-REPOSITORY VALIDATION: EXECUTED`
-  marker, checked by the summary step). Release qualification requires it.
+  marker, checked by the summary step). Release qualification requires it
+  and publish.yaml `qualify` ENFORCES it (see Release section).
   Test repos: github-runner-autoscaler-e2e-test and
   github-runner-autoscaler-e2e-test-2 (both private; the latter is set as
-  E2E_SECOND_GITHUB_URL in the `e2e` environment).
+  E2E_SECOND_GITHUB_URL in the `e2e` environment). As of 2026-12-28 the
+  `e2e` environment has NO protection rules and no deployment-branch policy
+  (owner decision pending; docs/operations.md recommends main-only +
+  required reviewers). All E2E runs so far were dispatched on feature
+  branches, never on main.
 - Compose drift: `python3 test/compose/hardening_test.py` (CI lint) keeps
   examples/multi-scale-set identical in hardening to examples/rootless-dind
   (`extends` cannot be used: Compose interpolates the whole base file).
@@ -126,6 +131,19 @@ go mod verify
   - base <= free + probe budget; when earlier commitments exceed it nothing
   new is admitted. `observedSession.GetMessage` sends `c.advertised` read and
   recorded atomically (`beginPoll`/`endPoll`), ignoring the listener's value.
+  `Manager.admission` (admission.go, ONE mutex, lock order before c.mu)
+  serialises every poll commitment change (beginPoll/endPoll/pollDelivered,
+  setSession/markSessionDown, handleMessageGen's messageProcessed) with
+  schedule's advertise step (poolStates snapshot -> AdvertiseRotating ->
+  setAdvertisedLocked); never held across network calls. Without it a poll
+  started with the PREVIOUS advertisement between snapshot and update
+  (`TestAdmissionPassIsAtomicWithPollCreation`, hooks `planned`/`contended`).
+  Warm-pool grants (provisioned outside the coordinator) count each scale
+  set's standing advertisement (`PoolState.Advertised`) as committed.
+  `setAdvertised` takes the coordinator; inside a pass use
+  `setAdvertisedLocked`. Metrics `admission_assigned_unserved_jobs` /
+  `scale_set_assigned_unserved_jobs` = TotalAssignedJobs - serving runners
+  (assigned, NOT acquired: GitHub counts before acquisition).
   Probe leases (`reconcile.ProbeLeases`) expire after the holder completed a
   poll carrying it (or 3 min). `admitOffers` declines offers beyond
   max(lastPolled, advertised). The provisioning record IS the reservation.
@@ -163,7 +181,14 @@ go mod verify
 - Ambiguous creations: held until `ambiguousCreateHold` (4m) AND
   `minAbsentObservations` (2) complete inventories without the container
   (`Tracker.MarkAmbiguous/ObserveAbsent/AgeAmbiguous`); container-less
-  provisioning intents in state are held from the restart.
+  provisioning intents in state are held from the restart. The timed
+  release is a documented trade-off, NOT a hard guarantee: a container the
+  daemon creates after the release exceeds the limit until retired
+  (identity deregistered at release -> never ready -> retired after the
+  registration timeout). Re-attachment to the failed record increments
+  `scale_set_late_creations_total` + warning
+  (`TestLateContainerAfterReservationExpiry`). Never claim an unconditional
+  hard limit in docs.
 - Session generations: `setSession` increments `sessionGen` and clears
   `lastStats`; `markSessionDown` clears it too; `scaler` carries the gen;
   `handleMessageGen` ignores stats/acquisition of superseded sessions;
@@ -352,6 +377,21 @@ go mod verify
   upstream result combination; runs in CI lint and the publish validation
   gate). The anonymous verify-tags/pull/cosign checks after promotion
   remain in promote.
+- Release qualification: publish.yaml `qualify` (needs prepare, no `if:`,
+  contents+actions read, workflow token only) runs
+  `.github/scripts/qualify-release.sh COMMIT CHANNEL PRERELEASE`; promote
+  requires `needs.qualify.result == 'success'`. Stable releases (normal and
+  recovery) need a successful e2e.yaml run whose commit's tree == the
+  release tree via local two-dot `git diff` ignoring `**/*.md` and
+  `.release-please-manifest.json` (NOT the compare API: merge-base
+  semantics), plus its `e2e-go-test-json` artifact (30-day retention): no
+  fail/skip, TestMultiScaleSetLive + TestAdmissionSaturationLive passed,
+  CROSS-REPOSITORY EXECUTED + SATURATION RESULT markers. Edge/prerelease =
+  no-op. Callers grant `actions: read`. Tests: `qualify_test.sh` (fake
+  `fake-gh-qualify.sh`), `publish_graph_test.py`, `e2e_credentials_test.py`
+  (E2E secrets/environment only in dispatch-only e2e.yaml; no
+  pull_request_target). Failed qualification -> run E2E on that tree, then
+  release-recovery.yaml.
 - Release recovery (`release-recovery.yaml` -> publish.yaml `recovery=true`)
   runs from main only (guard job) and works after main advanced: only in
   recovery may commit_sha != github.sha; prepare requires tag `v<version>`

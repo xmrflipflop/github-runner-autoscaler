@@ -13,7 +13,10 @@ import (
 )
 
 // admissionSample records the admission metrics observed during a live
-// saturation scenario.
+// saturation scenario. Every value is the controller's own scheduler view
+// (telemetry.GlobalSnapshot, refreshed by every scheduling pass), sampled
+// every 500ms; physical runner containers are sampled separately on the
+// Docker daemon.
 type admissionSample struct {
 	mu                                          sync.Mutex
 	samples                                     int
@@ -28,8 +31,8 @@ func (a *admissionSample) observe(g telemetry.GlobalSnapshot) {
 	a.samples++
 	a.maxPhysical = max(a.maxPhysical, g.Physical)
 	a.maxAdvertised = max(a.maxAdvertised, g.Advertised)
-	a.maxUnserved = max(a.maxUnserved, g.UnservedJobs)
-	a.maxUnservedBeyond = max(a.maxUnservedBeyond, g.UnservedJobs-max(g.Available, 0))
+	a.maxUnserved = max(a.maxUnserved, g.AssignedUnservedJobs)
+	a.maxUnservedBeyond = max(a.maxUnservedBeyond, g.AssignedUnservedJobs-max(g.Available, 0))
 	a.maxProbes = max(a.maxProbes, g.ProbeSlots)
 	a.maxCommitted = max(a.maxCommitted, g.AdmissionCommitted)
 	a.maxExcess = max(a.maxExcess, g.AdmissionExcess)
@@ -49,11 +52,24 @@ func (a *admissionSample) observe(g telemetry.GlobalSnapshot) {
 //     to A; they wait long enough to expose assignment waiting behaviour.
 //  3. Every job eventually runs and succeeds.
 //
-// It records the maximum physical runner count, advertised capacity,
-// acquired-but-unserved jobs (in total and beyond free capacity), probe
-// slots, admission commitments, assignment cancellations (requeues) and the
-// waiting time of every job, and asserts the hard bounds: physical <= 2,
-// probes <= 1, and acquired-but-unserved jobs beyond free capacity <= 1.
+// What it measures, precisely:
+//   - runner containers on the Docker daemon (sampled every 2s, in total and
+//     per scale set) and the controller's physical accounting;
+//   - the controller's admission view: advertised capacity, outstanding
+//     poll capacity, probe slots, commitments and excess;
+//   - assigned-but-unserved jobs: GitHub's TotalAssignedJobs (from the
+//     latest statistics of each scale set) minus the runners that exist or
+//     are being created for it, in total and beyond free capacity. GitHub
+//     counts a job as assigned before the controller acquires it, so this
+//     is NOT a count of acquired jobs (the controller does not account
+//     acquisitions separately; offers beyond the allowance are declined and
+//     counted in scale_set_declined_job_offers_total);
+//   - job completions GitHub reported as cancelled (requeued assignments or
+//     cancelled runs) and the queue time (started - created) of every job.
+//
+// It asserts the hard bounds: containers and physical accounting <= 2,
+// probes <= 1, and assigned-but-unserved jobs beyond free capacity <= 1
+// (the probe budget), and that every job of both repositories succeeds.
 func TestAdmissionSaturationLive(t *testing.T) {
 	const check = "bounded job admission under saturation"
 	h := newMultiHarness(t, multiOptions{
@@ -129,7 +145,7 @@ func TestAdmissionSaturationLive(t *testing.T) {
 	cancelled := h.ctrl.logw.cancelled()
 	h.mu.Unlock()
 	t.Logf("SATURATION RESULT: daemon samples=%d max containers=%d per scale set %v; metric samples=%d max physical=%d max advertised=%d "+
-		"max acquired-but-unserved=%d (beyond free capacity %d) max probes=%d max committed=%d max excess=%d max outstanding poll capacity=%d "+
+		"max assigned-but-unserved=%d (beyond free capacity %d) max probes=%d max committed=%d max excess=%d max outstanding poll capacity=%d "+
 		"inventory invalid samples=%d cancelled assignments=%d waits a=%v b=%v",
 		samples, maxCount, maxBy, stats.samples, stats.maxPhysical, stats.maxAdvertised,
 		stats.maxUnserved, stats.maxUnservedBeyond, stats.maxProbes, stats.maxCommitted, stats.maxExcess, stats.maxOutstanding,
@@ -144,7 +160,7 @@ func TestAdmissionSaturationLive(t *testing.T) {
 		t.Errorf("%d probe slots advertised at once, budget 1", stats.maxProbes)
 	}
 	if stats.maxUnservedBeyond > 1 {
-		t.Errorf("%d acquired-but-unserved jobs beyond free capacity, want <= the probe budget 1", stats.maxUnservedBeyond)
+		t.Errorf("%d assigned-but-unserved jobs beyond free capacity, want <= the probe budget 1", stats.maxUnservedBeyond)
 	}
 	if len(waits["b"]) == 0 {
 		t.Error("no job of scale set b ran")

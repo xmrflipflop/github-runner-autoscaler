@@ -9,6 +9,7 @@ name: Publish image
 #   prepare ─┬─> test ────────┬─> build ─> scan (amd64, arm64) ─> sign ─> verify ─┬─> native (amd64, arm64) ─> promote
 #            └─> integration ─┘                                                       │
 #   (recovery) prepare ─> verify_recovered ───────────────────────────────────────────┘
+#   prepare ─> qualify ──────────────────────────────────────────────────────────────────────────────> promote
 #
 #   prepare      resolve COMMIT_SHA once (inputs.commit_sha || github.sha),
 #                validate channel/version/prerelease, compute image names.
@@ -36,6 +37,11 @@ name: Publish image
 #                failed architecture leaves every consumer tag (latest,
 #                <major>, <major.minor>, <version>, edge, sha-...) unchanged
 #                (test/workflow/publish_graph_test.py).
+#   qualify      stable releases only (normal and recovery): a successful
+#                live cross-repository E2E run must have tested the release
+#                source tree (.github/scripts/qualify-release.sh; workflow
+#                token with actions: read, no E2E credentials). A no-op for
+#                edge builds and prereleases.
 #   promote      .github/scripts/promote.sh: plan all tags first (immutable
 #                sha-/version tags never overwritten, latest/major/minor
 #                monotonic, edge only moves forward along the commit
@@ -288,9 +294,11 @@ jobs:
         run: |
           set -euo pipefail
           command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck; }
-          shellcheck -x .github/scripts/promote.sh test/workflow/*.sh
+          shellcheck -x .github/scripts/promote.sh .github/scripts/qualify-release.sh test/workflow/*.sh
           bash test/workflow/promote_test.sh
+          bash test/workflow/qualify_test.sh
           python3 test/workflow/publish_graph_test.py
+          python3 test/workflow/e2e_credentials_test.py
 
   # ---------------------------------------------------------------------------
   # Gate: Docker integration tests in required (fail-closed) mode against
@@ -307,6 +315,40 @@ jobs:
     with:
       required: true
       ref: ${{ needs.prepare.outputs.commit_sha }}
+
+  # ---------------------------------------------------------------------------
+  # Gate: stable releases need live E2E evidence for their source tree.
+  # ---------------------------------------------------------------------------
+  # A stable release (release channel, not a prerelease; normal path and
+  # recovery alike) is promoted only when a successful e2e.yaml run with
+  # required cross-repository validation tested a commit whose tree equals
+  # the release commit's apart from Markdown and the Release Please manifest
+  # (.github/scripts/qualify-release.sh). It reads run metadata and
+  # artifacts with the workflow token only (actions: read): E2E credentials
+  # never reach this workflow. Edge builds and prereleases pass at once.
+  # When it fails, the signed candidate is kept: run E2E on that tree, then
+  # promote it with release-recovery.yaml (docs/operations.md).
+  qualify:
+    name: Release qualification (live E2E evidence)
+    runs-on: ubuntu-latest
+    needs: prepare
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require E2E evidence for the release source tree
+        env:
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          CHANNEL: ${{ inputs.channel }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/qualify-release.sh "$COMMIT_SHA" "$CHANNEL" "$PRERELEASE"
 
   # ---------------------------------------------------------------------------
   # Build ONCE and push ONCE to a unique candidate tag. The resulting index
@@ -779,13 +821,15 @@ jobs:
   promote:
     name: Promote tags
     runs-on: ubuntu-latest
-    needs: [prepare, build, verify, verify_recovered, native]
+    needs: [prepare, build, verify, verify_recovered, native, qualify]
     # In recovery mode build/verify are skipped and the digest comes from
     # the recovery input; verify_recovered then gates the promotion. In the
     # normal path the promotion runs only after build and verify succeeded.
-    # On both paths both native architecture legs must have succeeded.
+    # On both paths both native architecture legs and the release
+    # qualification (a no-op for edge builds and prereleases) must have
+    # succeeded.
     if: |
-      !cancelled() && needs.native.result == 'success' && (
+      !cancelled() && needs.native.result == 'success' && needs.qualify.result == 'success' && (
         (needs.prepare.outputs.recovery != 'true'
           && needs.build.result == 'success'
           && needs.verify.result == 'success')

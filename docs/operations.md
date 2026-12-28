@@ -210,6 +210,52 @@ lines and the `SATURATION RESULT` of the bounded-admission scenario.
 `require_cross_repository=false` is for development runs only. The workflow
 is dispatch-only and never runs on pull request code.
 
+### Release qualification
+
+The requirement is enforced: `publish.yaml` job `qualify`
+(`.github/scripts/qualify-release.sh`) gates `promote` for every stable
+release, including release recovery. It looks for a successful `e2e.yaml`
+run of this repository whose commit has the **same source tree as the
+release commit**, ignoring only Markdown files (`*.md`, which neither the
+image, see `.dockerignore`, nor any test reads: this covers Release Please's
+`CHANGELOG.md` and the commit that records E2E results) and
+`.release-please-manifest.json`. Everything else must be identical,
+including `e2e.yaml` and `test/e2e`, so the evidence came from exactly the
+reviewed workflow and tests, whichever branch it was dispatched from. The
+run's `e2e-go-test-json` artifact (kept 30 days) must show no failed or
+skipped test, `TestMultiScaleSetLive` and `TestAdmissionSaturationLive`
+passed, and the `CROSS-REPOSITORY VALIDATION: EXECUTED` and
+`SATURATION RESULT` markers. The job uses the workflow token with
+`actions: read` only; E2E credentials never reach `publish.yaml`
+(`test/workflow/e2e_credentials_test.py` keeps them confined to the
+dispatch-only `e2e.yaml`). Edge builds and prereleases (including release
+drills) do not require qualification. The job summary names the qualifying
+run.
+
+Procedure for a stable release:
+
+1. Merge the changes to `main`. Run E2E on the merged commit (or on the
+   pull request branch when merging it leaves the source tree unchanged,
+   e.g. a branch up to date with `main`).
+2. Record the results in `docs/security-validation.md` if desired (Markdown
+   does not invalidate the evidence).
+3. Merge the Release Please pull request. `qualify` finds the run and the
+   release is promoted.
+
+If `qualify` fails (no run, a source change after the run, an expired
+artifact), nothing is promoted and the signed candidate stays in the
+registry: dispatch `e2e.yaml` on a commit with the release's source tree
+(for example the release tag), then promote the candidate with **Release
+recovery** (below), which runs the same gate.
+
+**Securing the `e2e` environment.** Its secrets are available to any
+workflow run of a branch that references the environment, so restrict who
+can obtain them in the repository settings: limit *Deployment branches* to
+`main` and the branches used for qualification, and add *Required
+reviewers*. The repository's own workflows never expose them to pull request
+code (no `pull_request_target`, `e2e.yaml` is dispatch-only; enforced by
+`e2e_credentials_test.py`).
+
 ## Release recovery and drills
 
 When a release publish fails after its candidate was built, signed and
@@ -227,7 +273,9 @@ runs before a consumer tag is written:
 - the Cosign signature and SPDX SBOMs carry the `publish.yaml@refs/heads/main`
   identity and workflow SHA `<commit>`; the provenance's source digest is
   `<commit>`;
-- the candidate passes the native amd64/arm64 tests.
+- the candidate passes the native amd64/arm64 tests;
+- release qualification: live E2E evidence for the release source tree (see
+  [Release qualification](#release-qualification)).
 
 Promotion scripts and guards come from the current `main`. A recovery and a
 normal release publish never run concurrently: both call `publish.yaml` with

@@ -55,8 +55,14 @@ jobs:
       - name: Promotion guard tests
         run: bash test/workflow/promote_test.sh
 
+      - name: Release qualification gate tests
+        run: bash test/workflow/qualify_test.sh
+
       - name: Publish job-graph tests
         run: python3 test/workflow/publish_graph_test.py
+
+      - name: E2E credential scope test
+        run: python3 test/workflow/e2e_credentials_test.py
 
       - name: Compose hardening drift test (single- and multi-scale-set stacks)
         run: python3 test/compose/hardening_test.py

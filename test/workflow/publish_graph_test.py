@@ -11,7 +11,11 @@ architecture validation of the signed candidate leaves every consumer tag
     path (evaluated for every combination of upstream results);
   * `native` tests the exact candidate digest on native linux/amd64 and
     linux/arm64 runners without registry credentials, and only runs after
-    the candidate's signature and attestations were verified.
+    the candidate's signature and attestations were verified;
+  * `promote` needs the `qualify` job (stable release qualification: live
+    E2E evidence for the release source tree) and never runs unless it
+    succeeded; `qualify` runs on both paths, with read-only permissions and
+    the workflow token only (no E2E credentials).
 
 Run: python3 test/workflow/publish_graph_test.py [path/to/publish.yaml]
 Requires: python3 with PyYAML (preinstalled on GitHub-hosted Ubuntu runners).
@@ -96,9 +100,26 @@ def main():
     native_needs = set(native.get("needs") or [])
     check({"verify", "verify_recovered"} <= native_needs, f"native must need verify and verify_recovered, got {sorted(native_needs)}")
 
+    # --- qualify: stable release qualification, read-only -------------------
+    qualify = jobs.get("qualify")
+    if not check(qualify is not None, "publish.yaml has no `qualify` job (stable releases need live E2E evidence)"):
+        qualify = {}
+    qneeds = qualify.get("needs") or []
+    qneeds = {qneeds} if isinstance(qneeds, str) else set(qneeds)
+    check(qneeds == {"prepare"}, f"qualify must need only prepare, got {qualify.get('needs')!r}")
+    check("if" not in qualify, "qualify must run on every path (the script decides when evidence is required)")
+    check((qualify.get("permissions") or {}) == {"contents": "read", "actions": "read"},
+          f"qualify must have exactly contents: read + actions: read, got {qualify.get('permissions')!r}")
+    qtext = steps_text(qualify) + yaml.safe_dump(qualify)
+    check("qualify-release.sh" in qtext, "qualify must run .github/scripts/qualify-release.sh")
+    for needle in ("needs.prepare.outputs.commit_sha", "inputs.channel", "needs.prepare.outputs.prerelease"):
+        check(needle in qtext, f"qualify must pass {needle}")
+    check("secrets." not in qtext, "qualify must not use any secret (workflow token only, no E2E credentials)")
+
     # --- promote: the only consumer-tag writer, gated on native -------------
     promote = jobs["promote"]
     check("native" in set(promote.get("needs") or []), "promote must need native")
+    check("qualify" in set(promote.get("needs") or []), "promote must need qualify")
     writers = []
     for name, job in jobs.items():
         t = steps_text(job)
@@ -110,7 +131,7 @@ def main():
     check(writers == ["promote"], f"only promote may write consumer tags, writers: {writers}")
 
     # --- semantic gating: evaluate the `if:` expressions --------------------
-    upstream = ("build", "verify", "verify_recovered", "native")
+    upstream = ("build", "verify", "verify_recovered", "native", "qualify")
     for recovery in (False, True):
         for combo in itertools.product(RESULTS, repeat=len(upstream)):
             results = dict(zip(upstream, combo))
@@ -122,10 +143,12 @@ def main():
                 return
             if results["native"] != "success":
                 check(not runs, f"promote would run with native={results['native']} (recovery={recovery}, {results})")
+            if results["qualify"] != "success":
+                check(not runs, f"promote would run with qualify={results['qualify']} (recovery={recovery}, {results})")
             ok_normal = not recovery and results["build"] == "success" and results["verify"] == "success"
             ok_recovery = recovery and results["verify_recovered"] == "success"
-            if results["native"] == "success" and (ok_normal or ok_recovery):
-                check(runs, f"promote must run when native and the verification path succeeded (recovery={recovery}, {results})")
+            if results["native"] == "success" and results["qualify"] == "success" and (ok_normal or ok_recovery):
+                check(runs, f"promote must run when native, qualify and the verification path succeeded (recovery={recovery}, {results})")
             if runs:
                 check(ok_normal or ok_recovery, f"promote would run without a verified candidate (recovery={recovery}, {results})")
 
@@ -137,7 +160,7 @@ def main():
                     recovery and results["verify_recovered"] == "success")
                 check(runs == verified, f"native.if must run exactly after a verified candidate (recovery={recovery}, {results}, runs={runs})")
         # A cancelled workflow never promotes.
-        results = {"prepare": "success", "build": "success", "verify": "success", "verify_recovered": "success", "native": "success"}
+        results = {"prepare": "success", "build": "success", "verify": "success", "verify_recovered": "success", "native": "success", "qualify": "success"}
         check(not evaluate(str(promote.get("if", "success()")), recovery, results, cancelled=True), "promote must not run when the workflow is cancelled")
 
     if failures:
@@ -148,7 +171,7 @@ def main():
         if len(unique) > 15:
             print(f"  ... and {len(unique) - 15} more")
         sys.exit(1)
-    print(f"ok   {WORKFLOW}: promote is the only consumer-tag writer and requires native amd64+arm64 success on both paths")
+    print(f"ok   {WORKFLOW}: promote is the only consumer-tag writer and requires native amd64+arm64 and release qualification success on both paths")
 
 
 if __name__ == "__main__":

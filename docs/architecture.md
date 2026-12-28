@@ -77,11 +77,15 @@ not adopted yet) count as well, from one shared Docker inventory per pass;
 ambiguous creations hold their reservation until a bounded window passed and
 repeated complete inventories still lack the container (see
 [multi-scale-set.md](multi-scale-set.md#physical-capacity-accounting)).
+That window cannot prove absence: a container the daemon creates after it
+is adopted and counted but exceeds the limit until it is retired (the
+documented residual risk, reported by `scale_set_late_creations_total`).
 
 Job admission is separate from physical capacity: the capacity each session
 advertises (`X-ScaleSetMaxCapacity`) bounds what GitHub assigns. Every long
-poll sends the scheduler's latest advertisement (recorded atomically as the
-outstanding poll's commitment), and the sum of commitments beyond existing
+poll sends the scheduler's latest advertisement (recorded as the
+outstanding poll's commitment atomically with every scheduling pass, through
+one admission coordinator that is never held across a network call), and the sum of commitments beyond existing
 runners stays within free capacity plus a global probe budget
 (`global.admission.max_probe_slots`, default 1); see
 [multi-scale-set.md](multi-scale-set.md#job-admission-and-advertised-capacity).
@@ -116,6 +120,16 @@ to 20 x 15 s with real timeouts. Residual limitation: Docker calls are
 shared by all scale sets (one daemon), so a slow daemon still delays every
 scale set; a bounded asynchronous worker model was not needed by these
 measurements and is not implemented.
+
+**Deferred: asynchronous workers.** Moving GitHub and Docker calls out of the
+event loop is deliberately deferred to pilot deployment measurements; the
+maintenance budgets and latency metrics above stay as they are. Decide with
+production data: sustained `event_loop_queue_wait_seconds` in the
+multi-second buckets, a growing `event_loop_backlog`, or a
+`event_loop_operation_seconds{kind="message"}` tail approaching the long
+poll's message handling time would justify bounded workers; short waits
+with occasional slow ticks would not. The admission coordinator is
+independent of this choice: it guards in-memory bookkeeping only.
 
 Each tick, independent of GitHub messages:
 

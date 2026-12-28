@@ -332,8 +332,9 @@ func (c *Controller) recordSessionPoll(err error) {
 // It also makes the advertised capacity of every poll a fresh admission
 // decision: the capacity sent (X-ScaleSetMaxCapacity) is the scheduler's
 // latest advertisement, read and recorded as the outstanding poll's
-// commitment atomically (beginPoll), instead of the value the listener
-// loaded earlier.
+// commitment atomically with every scheduling pass (beginPoll, under the
+// admission coordinator), instead of the value the listener loaded
+// earlier.
 type observedSession struct {
 	listener.Client
 	ctrl *Controller
@@ -421,8 +422,20 @@ const (
 // controller restart. Definitive absence cannot be established from the
 // client side: the reservation is released only after this window AND at
 // least minAbsentObservations consecutive complete inventories without the
-// container. A container appearing later is still adopted through its
-// labels and counted.
+// container.
+//
+// The release is a deliberate trade-off, NOT proof of absence: holding
+// forever would turn every creation that never materialises into a
+// permanently lost slot (held across restarts too). Residual risk: a daemon
+// still processing the request after the window creates the container
+// after its slot was reused, and capacity is exceeded temporarily. Such a
+// late container is adopted through its labels (re-attached to its failed
+// record, else adopted as untracked), counted against both limits (which
+// pauses provisioning and new admission while over capacity), reported
+// (scale_set_late_creations_total and a warning), and removed by the normal
+// paths: its identity was deregistered at release, so it never becomes
+// ready and is retired after the registration timeout, or removed once it
+// exits.
 const ambiguousCreateHold = 2 * dockerCreateTimeout
 
 // minAbsentObservations is the number of consecutive complete Docker
@@ -656,6 +669,16 @@ func (c *Controller) reconcileContainerless(ctx context.Context, r reconcile.Run
 		return
 	}
 
+	if r.Phase == reconcile.PhaseFailed && !r.AmbiguousSince.IsZero() {
+		// The residual risk of the bounded hold (ambiguousCreateHold): the
+		// daemon completed the creation after the reservation was released,
+		// so capacity may be exceeded until this container is gone.
+		c.metrics.IncLateCreation()
+		c.logger.Warn("reconciliation: container of an ambiguous creation appeared after its capacity reservation was released; adopting and counting it (capacity may exceed the limit until it is removed)",
+			slog.String("runner", r.Name),
+			slog.String("container", shortID(summary.ID)),
+			slog.String("ambiguous_for", time.Since(r.AmbiguousSince).Round(time.Second).String()))
+	}
 	started := time.Time{}
 	if summary.State == stateRunning {
 		if t, err := c.provision.StartedAt(ctx, summary.ID); err == nil {
@@ -729,6 +752,8 @@ func (c *Controller) handleMessageGen(ctx context.Context, gen uint64, msg *scal
 	}
 	c.startPass()
 
+	// Ending the delivered poll's commitment is an admission change.
+	c.mgr.admission.lock()
 	c.mu.Lock()
 	current := gen == c.sessionGen
 	if current {
@@ -746,6 +771,7 @@ func (c *Controller) handleMessageGen(ctx context.Context, gen uint64, msg *scal
 	stats := c.lastStats
 	allowance := max(c.lastPolled, c.advertised)
 	c.mu.Unlock()
+	c.mgr.admission.unlock()
 	if !current && msg != nil && msg.Statistics != nil {
 		c.logger.Info("ignoring statistics of a superseded message session")
 	}
