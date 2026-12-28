@@ -65,6 +65,8 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+      # publish.yaml `qualify` reads E2E run metadata and artifacts.
+      actions: read
     uses: ./.github/workflows/publish.yaml
     with:
       channel: release

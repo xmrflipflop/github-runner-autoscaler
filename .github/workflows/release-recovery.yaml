@@ -23,7 +23,9 @@ name: Release recovery
 #   - Cosign signature and SPDX SBOMs (index + platforms) carry the publish
 #     workflow identity on main and workflow SHA <commit_sha>; the build
 #     provenance's source digest is <commit_sha>;
-#   - the candidate runs on native amd64 and arm64 (publish.yaml `native`).
+#   - the candidate runs on native amd64 and arm64 (publish.yaml `native`);
+#   - live E2E evidence exists for the release source tree (publish.yaml
+#     `qualify`): recovery is also the path after a failed qualification.
 #
 # Usage: Actions -> Release recovery -> Run workflow (on main), with the
 # commit SHA of the failed release, the candidate digest reported by that
@@ -79,6 +81,8 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+      # publish.yaml `qualify` reads E2E run metadata and artifacts.
+      actions: read
     uses: ./.github/workflows/publish.yaml
     with:
       channel: release

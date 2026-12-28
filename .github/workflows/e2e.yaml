@@ -45,7 +45,11 @@ name: E2E tests
 # E2E_REQUIRE_CROSS_REPOSITORY=true (default): E2E_SECOND_GITHUB_URL must be
 # a distinct repository and jobs must execute in both repositories; the
 # summary records the CROSS-REPOSITORY VALIDATION markers and fails without
-# an EXECUTED one. v1.1.0+ release qualification requires such a run.
+# an EXECUTED one. v1.1.0+ release qualification requires such a run:
+# publish.yaml `qualify` refuses to promote a stable release without a
+# successful run of this workflow whose source tree equals the release's
+# (Markdown aside) and whose e2e-go-test-json artifact carries those
+# markers (docs/operations.md, "Release qualification").
 
 on:
   workflow_dispatch:
