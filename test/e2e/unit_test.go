@@ -16,10 +16,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/actions/scaleset"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/strslice"
 )
@@ -436,5 +439,110 @@ func TestUnitEvaluateEnvRequireCrossRepository(t *testing.T) {
 	lookup, environ := lookupFrom(completeEnv())
 	if _, _, problems := evaluateEnv(lookup, environ); len(problems) != 0 {
 		t.Fatalf("problems = %v without the requirement", problems)
+	}
+}
+
+// registrationTokenServer is a loopback GitHub Enterprise Server API that
+// answers every runner registration-token request with status, like
+// github.com did for E2E run 52314221031 after the App secrets were replaced.
+func registrationTokenServer(t *testing.T, status int) (url string, hits *atomic.Int32) {
+	t.Helper()
+	hits = &atomic.Int32{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v3/repos/acme/e2e-test/actions/runners/registration-token" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, `{"message":"`+http.StatusText(status)+`","status":"`+strconv.Itoa(status)+`"}`)
+	}))
+	t.Cleanup(ts.Close)
+	return ts.URL + "/acme/e2e-test", hits
+}
+
+// TestUnitAccessPreflightFailsFastOnDefinitiveAnswer drives the probe the
+// harness uses (ListRunnerScaleSets through the real SDK client) against a
+// registration-token endpoint answering 404 or 401: the check must fail at
+// once with a diagnosis instead of retrying for its budget (which the
+// controller's readiness wait did for 15m per test), and later tests must
+// fail without another request.
+func TestUnitAccessPreflightFailsFastOnDefinitiveAnswer(t *testing.T) {
+	for status, hint := range map[int]string{
+		http.StatusNotFound:     "does not include this repository",
+		http.StatusUnauthorized: "do not belong to the same App installation",
+	} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			url, hits := registrationTokenServer(t, status)
+			client, err := scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
+				GitHubConfigURL: url, PersonalAccessToken: "ghp_test",
+			}, scaleset.WithRetry(scaleset.DefaultRetryConfig()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			probes := 0
+			probe := func(ctx context.Context) error {
+				probes++
+				_, err := client.ListRunnerScaleSets(ctx, 1)
+				return err
+			}
+			p := &accessPreflight{budget: 5 * time.Second, interval: 5 * time.Second, results: map[string]error{}}
+			start := time.Now()
+			err = p.check(context.Background(), "repo", probe)
+			if err == nil || !definitiveAccessError(err) {
+				t.Fatalf("check = %v, want a definitive access error", err)
+			}
+			if probes != 1 || time.Since(start) >= p.budget {
+				t.Fatalf("probes = %d after %s, want one probe and no retry wait", probes, time.Since(start))
+			}
+			if h := accessHint(err); !strings.Contains(h, hint) {
+				t.Fatalf("hint = %q, want %q", h, hint)
+			}
+			requests := hits.Load()
+			again := p.check(context.Background(), "repo", probe)
+			if again == nil || !strings.Contains(again.Error(), "failed earlier") || !definitiveAccessError(again) {
+				t.Fatalf("second check = %v, want the remembered definitive failure", again)
+			}
+			if probes != 1 || hits.Load() != requests {
+				t.Fatalf("second check probed again (probes %d, requests %d -> %d)", probes, requests, hits.Load())
+			}
+		})
+	}
+}
+
+// TestUnitAccessPreflightRetriesTransientFailures: failures without a
+// definitive answer are retried within the budget, and a check that ran out
+// of budget is not remembered (the next test checks again), while a success
+// is remembered per key.
+func TestUnitAccessPreflightRetriesTransientFailures(t *testing.T) {
+	p := &accessPreflight{budget: 200 * time.Millisecond, interval: time.Millisecond, results: map[string]error{}}
+	transient := errors.New("HTTP 503")
+
+	calls := 0
+	flaky := func(context.Context) error {
+		calls++
+		if calls < 3 {
+			return transient
+		}
+		return nil
+	}
+	if err := p.check(context.Background(), "a", flaky); err != nil || calls != 3 {
+		t.Fatalf("check = %v after %d calls, want success on the third", err, calls)
+	}
+	if err := p.check(context.Background(), "a", flaky); err != nil || calls != 3 {
+		t.Fatalf("remembered success: check = %v, calls = %d", err, calls)
+	}
+
+	down := 0
+	failing := func(context.Context) error { down++; return transient }
+	err := p.check(context.Background(), "b", failing)
+	if !errors.Is(err, transient) || !strings.Contains(err.Error(), "no successful answer within") || down < 2 {
+		t.Fatalf("check = %v after %d calls, want retries until the budget ran out", err, down)
+	}
+	before := down
+	if err := p.check(context.Background(), "b", failing); err == nil || down == before {
+		t.Fatalf("an exhausted budget must not be remembered: check = %v, calls %d -> %d", err, before, down)
 	}
 }

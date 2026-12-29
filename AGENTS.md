@@ -99,6 +99,15 @@ go mod verify
   `e2e` environment allows deployments from `main` and tags `v*` only and requires a
   reviewer (xmrflipflop, self-review allowed: single maintainer), so E2E
   can no longer run on feature branches; approve the pending deployment.
+- E2E GitHub access preflight (`test/e2e/preflight_test.go`): before any
+  controller starts, each harness lists the Default group's scale sets
+  through the scale set's own client (registration token -> Actions
+  service); 404/401 fail at once with a diagnosis and are remembered per
+  (repository, App, installation), other errors retry for 2 min. Without
+  it, run 52314221031 (App secrets replaced 2026-12-28 13:30 UTC; the new
+  installation did not cover the test repository -> 404 on
+  `registration-token`) burned 15m readiness per test into the 120m
+  `go test` timeout. CI runs the offline `TestUnit*` E2E helper tests.
 - Repository rulesets on `main`: "protect main" (PR + 1 approval, no
   deletion/force push; admins may bypass for PR merges) and "require CI and
   Security checks" (the 3 CI + 4 Security job names, GitHub Actions app

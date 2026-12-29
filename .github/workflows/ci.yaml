@@ -37,6 +37,11 @@ jobs:
       - name: go test -race
         run: go test -race ./...
 
+      - name: E2E harness unit tests (offline)
+        # TestUnit* need no E2E environment, Docker or GitHub (loopback
+        # httptest only); the live tests are not selected.
+        run: go test -race -tags e2e -count=1 -run '^TestUnit' ./test/e2e/...
+
       - name: govulncheck
         uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
         with:
