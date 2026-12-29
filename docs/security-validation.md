@@ -409,6 +409,48 @@ taken. Not executed live: remote scale set deletion during a run, Docker
 inventory outage, state directory loss in a live E2E run (covered by unit and
 integration tests).
 
+### v1.1.0 release
+
+Failed E2E run 52314221031 (main `391f60b`) was caused by the E2E credentials,
+not by the controller. The `e2e` environment's App secrets were replaced on
+2026-12-28 at 13:31 UTC, and the new installation did not cover the test
+repository. Every scale set registration therefore got HTTP 404 from
+`POST /repos/<owner>/github-runner-autoscaler-e2e-test/actions/runners/registration-token`.
+Eight tests each failed after the 15-minute readiness wait, and
+`TestUnconnectableRunnerIsNeverReady` was killed by the 120-minute
+`go test` timeout. PR #22 (`11fdb51`) adds a GitHub access preflight to the
+harness: an HTTP 404 or 401 now fails each test immediately with a
+diagnosis instead of a 15-minute wait. Its regression test is
+`TestUnitAccessPreflightFailsFastOnDefinitiveAnswer`. The installation was
+then fixed to cover both test repositories.
+
+| Step | Run / evidence | Result |
+| - | - | - |
+| CI / Security, main `836df24` | 52464816049 / 52464816083 | passed |
+| Live E2E, cross-repository required, main `836df24` | 52464894096 | 52 passed, 0 failed, 0 skipped |
+| Release PR #13 CI / Security (`feeb87c`, approved `action_required` runs) | 52464923231 / 52464923253 | passed |
+| Release Please + publish (qualification, both integration stacks, build, Trivy, sign, verify, native amd64/arm64, promote) | 52469507813 | passed |
+
+Cross-repository execution (52464894096): `TestMultiScaleSetLive` ran 3 runs in
+each repository; `TestAdmissionSaturationLive` ran 4 and 2. Saturation:
+maximum 2 runner containers, 3 advertised (2 + 1 probe), 1
+assigned-but-unserved job, 0 excess commitments, 0 invalid inventory samples,
+0 cancelled assignments; all 6 runs succeeded.
+
+Published image (verified anonymously after promotion):
+`ghcr.io/xmrflipflop/github-runner-autoscaler@sha256:f38da0e279f1609aef667a3afda01a4637ccbf0b6bd73a53f9cf715c92baccfd`.
+The tags `1.1.0`, `1.1`, `1`, `latest` and
+`sha-b16f05399ff086bddcb4be987c496c40c7bee550` all resolve to this digest.
+The index contains exactly linux/amd64 and linux/arm64. Both images carry the
+OCI labels version `1.1.0` and revision `b16f053`, and run as user 65532.
+Verification covered:
+
+- the cosign signature and SPDX attestation, bound to `publish.yaml@refs/heads/main` and workflow SHA `b16f053`;
+- the SLSA v1 build provenance (`release-please.yaml`, source commit `b16f053`).
+
+The examples pin this digest in a hidden `docs(examples)` commit, which
+does not trigger another release.
+
 ## Appendix: historical review evidence log (second and third rounds)
 
 **Historical record.** This log is kept as it was written during the
