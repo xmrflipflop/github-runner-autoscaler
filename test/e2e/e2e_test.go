@@ -36,6 +36,12 @@
 // containers afterwards. Never point this suite at production scale sets or
 // shared infrastructure.
 //
+// Before a harness starts a controller it checks once per repository, App
+// and installation that the Scale Set API answers (preflight_test.go): an
+// installation that does not cover a test repository (HTTP 404) or
+// mismatched App credentials (HTTP 401) fail every test immediately with a
+// diagnosis instead of the controller's readiness timeout.
+//
 // # Running
 //
 //	make test-e2e      # go test -tags e2e -count=1 -timeout 60m ./test/e2e/...

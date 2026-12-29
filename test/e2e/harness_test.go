@@ -232,6 +232,11 @@ func (h *harness) addScaleSets(apis map[string]*actionsAPI, broken map[string]bo
 			expectHealthy: !broken[ss.ID],
 		})
 	}
+	for _, ss := range h.scaleSets {
+		if ss.expectHealthy {
+			h.requireGitHubAccess(ss)
+		}
+	}
 	primary := h.scaleSets[0]
 	h.scaleSetName, h.api, h.admin = primary.name, primary.api, primary.admin
 }
