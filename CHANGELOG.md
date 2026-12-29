@@ -9,6 +9,35 @@ released sections by hand; instead, write Conventional Commit messages
 (`feat:`, `fix:`, `feat!:` …) and Release Please will assemble the next
 release. The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0](https://github.com/xmrflipflop/github-runner-autoscaler/compare/v1.0.0...v1.1.0) (2026-12-29)
+
+
+### Features
+
+* **examples:** add a multi-scale-set Compose deployment and validate both modes ([6edcf61](https://github.com/xmrflipflop/github-runner-autoscaler/commit/6edcf616a4270a6c618da10d057d8a3d1273f298))
+* manage multiple runner scale sets with a global runner budget ([c38a853](https://github.com/xmrflipflop/github-runner-autoscaler/commit/c38a8538246d068a6836f323ea011465e34b1015))
+
+
+### Bug Fixes
+
+* **admission:** make job admission atomic across concurrent long polls ([8db7897](https://github.com/xmrflipflop/github-runner-autoscaler/commit/8db78979cb8088687c5267fd28399653b76604cc))
+* **config:** migrate the configuration parser to go.yaml.in/yaml/v4 ([f6a2620](https://github.com/xmrflipflop/github-runner-autoscaler/commit/f6a2620ae7853db6ba33c449a15be39fe6bb5761))
+* **controller:** address review findings in accounting, admission and replacement ([3936be1](https://github.com/xmrflipflop/github-runner-autoscaler/commit/3936be199a15482f881e6b20365c6e5248d33172))
+* **controller:** conservative capacity accounting, bounded job admission and strict ownership ([9e54b65](https://github.com/xmrflipflop/github-runner-autoscaler/commit/9e54b652b8ed24198221ad636d5c942b2e0fea16))
+* **controller:** report late containers of expired ambiguous creations ([c159a89](https://github.com/xmrflipflop/github-runner-autoscaler/commit/c159a89e81c1e05f60555d80042f32ee3d87f4d0))
+* final multi-scale-set remediation before v1.1.0 (admission atomicity, late creations, release qualification) ([12506bd](https://github.com/xmrflipflop/github-runner-autoscaler/commit/12506bd597c672fd7a923bdb87b0b26afa2ee6ce))
+* **scheduler:** a scale set's own poll commitment never blocks its warm pool ([bd12cd2](https://github.com/xmrflipflop/github-runner-autoscaler/commit/bd12cd268dc990954d89f092fc375dab59ab5410))
+* **telemetry:** name assigned-but-unserved job metrics accurately ([e45d3f6](https://github.com/xmrflipflop/github-runner-autoscaler/commit/e45d3f6e7897d1f3478604c29f366c374d7fd8a4))
+
+
+### Dependencies
+
+* **deps:** remove unused go.yaml.in/yaml/v4 requirement ([546c6b3](https://github.com/xmrflipflop/github-runner-autoscaler/commit/546c6b3de93555047cf55dc09589973f6473379c))
+* **deps:** update ghcr.io/xmrflipflop/github-runner-autoscaler docker tag to v0.1.1 ([5aa7b57](https://github.com/xmrflipflop/github-runner-autoscaler/commit/5aa7b5762815bcf485a8b45d4d30977bb51386d2))
+* **deps:** update ghcr.io/xmrflipflop/github-runner-autoscaler docker tag to v0.1.1 ([9491f8a](https://github.com/xmrflipflop/github-runner-autoscaler/commit/9491f8ab3ad3ee4d387c52c99212317bdb57a5cb))
+* **deps:** update go modules to v4 ([fe05067](https://github.com/xmrflipflop/github-runner-autoscaler/commit/fe05067acf5c93a0305d5d09f326111675cb6203))
+* **deps:** update go modules to v4 ([f81d951](https://github.com/xmrflipflop/github-runner-autoscaler/commit/f81d95169767252b005c01bf0398b67b8bb3af87))
+
 ## [1.0.0](https://github.com/xmrflipflop/github-runner-autoscaler/compare/v0.1.1...v1.0.0) (2026-12-26)
 
 
